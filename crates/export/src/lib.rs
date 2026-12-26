@@ -201,7 +201,21 @@ mod tests {
             "Preferred base 0x140001000",
             "Target RVA 0x1000",
             "Target RVA 1000",
+            "140001250",
+            "0000000140001250",
+            "180004560",
+            "7ff612345678",
+            "MyHook140001250",
+            "MyFunc140001250",
+            "MyHook140001250Bar",
+            "MyClass140001250",
+            "MyHook_2345678",
+            "MyHook2345678",
+            "MyHook0x1250",
+            "RenderPatch_123456",
+            "hook_12a0",
             "Symbol sub_1234 failed",
+            "Symbol sub_abc1 failed",
             "Ghidra fn FUN_140001250",
             "Ghidra data DAT_140002000",
             "Ghidra label LAB_140001250",
@@ -212,6 +226,7 @@ mod tests {
             "Hook label MyHook_0x1250",
             "Custom label MySym_140001250",
             "Custom hex suffix Custom_1a2b3c",
+            "Custom trailing hex Custom_12345a",
             "Vtable vtbl_140005000",
             "Analyzed in ghidra script",
             "Exported from IDA Pro database",
@@ -241,7 +256,8 @@ mod tests {
             "InlineDetour5B InlineDetour14B VtableSwap CallsitePatch IatHook",
             "Xdata XdataChained Leaf ExternalModule V2 V5 1.0.0.0",
             "Primary slots: 6, secondary vtables: 1, delta +1",
-            "hook_clean_frame build_20261226 Foo<Bar> Sim::Map<Key, Val>",
+            "hook_clean_frame hook_2024 detour_facade Quest_00012345 build_20261226",
+            "Nova_00012345 Dispatch_00012345 Foo<Bar> Sim::Map<Key, Val> 10x20",
             "undefined behavior note without width suffix",
         ];
 
@@ -289,7 +305,7 @@ mod tests {
         bundle.hook_portfolio = Some(reloc::HookPortfolioReport {
             entries: vec![
                 reloc::HookRelocEntry {
-                    name: "hook_140001250".to_string(),
+                    name: "MyHook140001250".to_string(),
                     old_rva: 0x1000,
                     new_rva: Some(0x2000),
                     requested_strategy: None,
@@ -308,13 +324,13 @@ mod tests {
                     reasons: Vec::new(),
                 },
                 reloc::HookRelocEntry {
-                    name: "MyHook_0x1250".to_string(),
+                    name: "MyHook_2345678".to_string(),
                     old_rva: 0x1100,
                     new_rva: Some(0x2100),
                     requested_strategy: None,
                     effective_strategy: None,
                     verdict: reloc::HookRelocVerdict::VtableSlotShifted {
-                        class_name: "DAT_140002000".to_string(),
+                        class_name: "140001250".to_string(),
                         old_slot: 3,
                         new_slot: 4,
                     },
@@ -326,10 +342,67 @@ mod tests {
                     vtable_shifts: Vec::new(),
                     reasons: Vec::new(),
                 },
+                reloc::HookRelocEntry {
+                    name: "MyHook_0x1250".to_string(),
+                    old_rva: 0x1200,
+                    new_rva: Some(0x2200),
+                    requested_strategy: None,
+                    effective_strategy: None,
+                    verdict: reloc::HookRelocVerdict::VtableSlotShifted {
+                        class_name: "DAT_140002000".to_string(),
+                        old_slot: 4,
+                        new_slot: 5,
+                    },
+                    match_wave: None,
+                    match_confidence: 1.0,
+                    old_audit: None,
+                    new_audit: None,
+                    prologue_diff: None,
+                    vtable_shifts: Vec::new(),
+                    reasons: Vec::new(),
+                },
+                reloc::HookRelocEntry {
+                    name: "hook_2024".to_string(),
+                    old_rva: 0x1300,
+                    new_rva: Some(0x2300),
+                    requested_strategy: None,
+                    effective_strategy: None,
+                    verdict: reloc::HookRelocVerdict::VtableSlotShifted {
+                        class_name: "Quest_00012345".to_string(),
+                        old_slot: 5,
+                        new_slot: 6,
+                    },
+                    match_wave: None,
+                    match_confidence: 1.0,
+                    old_audit: None,
+                    new_audit: None,
+                    prologue_diff: None,
+                    vtable_shifts: Vec::new(),
+                    reasons: Vec::new(),
+                },
+                reloc::HookRelocEntry {
+                    name: "detour_facade".to_string(),
+                    old_rva: 0x1400,
+                    new_rva: Some(0x2400),
+                    requested_strategy: None,
+                    effective_strategy: None,
+                    verdict: reloc::HookRelocVerdict::VtableSlotShifted {
+                        class_name: "BaseEntity".to_string(),
+                        old_slot: 6,
+                        new_slot: 7,
+                    },
+                    match_wave: None,
+                    match_confidence: 1.0,
+                    old_audit: None,
+                    new_audit: None,
+                    prologue_diff: None,
+                    vtable_shifts: Vec::new(),
+                    reasons: Vec::new(),
+                },
             ],
             summary: reloc::HookPortfolioSummary {
-                total: 2,
-                vtable_slot_shifted_count: 2,
+                total: 5,
+                vtable_slot_shifted_count: 5,
                 ..reloc::HookPortfolioSummary::default()
             },
         });
@@ -337,11 +410,20 @@ mod tests {
         let md = export_safe_summary_markdown(&bundle);
 
         assert!(!json.contains("140001250"));
+        assert!(!json.contains("2345678"));
         assert!(!json.contains("0x1250"));
         assert!(!json.contains("DAT_140002000"));
         assert!(!md.contains("140001250"));
+        assert!(!md.contains("2345678"));
         assert!(!md.contains("0x1250"));
         assert!(!md.contains("DAT_140002000"));
+
+        // Harmless symbolic labels must NOT be over-redacted
+        assert!(json.contains("hook_2024"));
+        assert!(json.contains("Quest_00012345"));
+        assert!(json.contains("detour_facade"));
+        assert!(md.contains("`hook_2024` (`Quest_00012345`)"));
+        assert!(md.contains("`detour_facade` (`BaseEntity`)"));
 
         assert!(
             check_clean_room_leaks(&json).is_empty(),

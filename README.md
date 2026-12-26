@@ -2,16 +2,16 @@
 
 **`callscope`** is a standalone, clean-room Win64 PE32+ static and hybrid binary analysis toolkit written in pure Rust, paired with zero-dependency Python 3.12 companion scripts for SQLite caching and interoperability with [`NoahBPeterson/c2scope`](https://github.com/NoahBPeterson/c2scope) and [`chaosen3/open-decomp-library`](https://github.com/chaosen3/open-decomp-library) (`odl`).
 
-It recovers `.pdata`/`.xdata` functions (including non-contiguous `UNW_FLAG_CHAININFO` cold chunks and inferred leaf functions), builds static call graphs and cross-references, reconstructs MSVC x64 RTTI class hierarchies and primary/secondary multiple-inheritance vtables, audits inline/vtable/callsite/IAT hook safety, relocates functions and hook portfolios across builds, unwinds Win64 minidumps, merges dynamic runtime call traces, validates Address Library v2/v5 mappings with fail-closed declarative contracts, and exports interactive single-file HTML5 explorers, Graphviz DOT, Mermaid diagrams, and D-PIP-34-clean redacted summaries.
+It recovers `.pdata`/`.xdata` functions (including non-contiguous `UNW_FLAG_CHAININFO` cold chunks and inferred leaf functions), builds static call graphs and cross-references, reconstructs MSVC x64 RTTI class hierarchies and primary/secondary multiple-inheritance vtables, audits inline/vtable/callsite/IAT hook safety, relocates functions and hook portfolios across builds, unwinds Win64 minidumps, merges dynamic runtime call traces, validates Address Library v2/v5 mappings with fail-closed declarative contracts, and exports interactive single-file HTML5 explorers, Graphviz DOT, Mermaid diagrams, and zero-address clean-room redacted summaries (policy `D-PIP-34`).
 
 ---
 
 ## Clean-Room Design Philosophy
 
-`callscope` is intentionally developed and maintained as an **isolated standalone analysis tool**, strictly separated from game-modding repositories:
+`callscope` is intentionally developed and maintained as an **isolated standalone analysis tool**, strictly separated from downstream modding or source repositories:
 
 - **Zero copyrighted binaries in tree:** Offline testing uses only deterministically compiled synthetic Win64 PE32+ DLLs, minidumps, traces, and Address Libraries built from scratch in `fixtures/src/`.
-- **D-PIP-34-clean redacted exports (`--safe-summary-md` / `--safe-summary-json`):** Whenever structural findings, RTTI hierarchies, slot shift deltas, or hook-safety verdicts must be shared in issues, pull requests, or clean-room modding repositories, `callscope export` produces purely symbolic reports stripped of raw RVAs, virtual addresses, `0x...` hex offsets, `.exe+0x`/`.dll+0x` expressions, byte signatures, x86-64 instruction listings, and reverse-engineering tool terms — deterministically verified by `export::check_clean_room_leaks`.
+- **Zero-address clean-room redacted exports (`--safe-summary-md` / `--safe-summary-json`, policy `D-PIP-34`):** `D-PIP-34` is the clean-room redaction policy enforced by `callscope` for shareable reports. Whenever structural findings, RTTI hierarchies, slot shift deltas, or hook-safety verdicts must be shared in issues, pull requests, or clean-room repositories, `callscope export` produces purely symbolic summaries stripped of raw RVAs, virtual addresses (including bare or name-embedded `14xxxxxxx`/`18xxxxxxx`/`7ffxxxxxxxxx` addresses), `0x...` hex offsets, `.exe+0x`/`.dll+0x` expressions, disassembler/hook address-suffixed auto-symbols, byte signatures, x86-64 instruction listings, and reverse-engineering tool terms — deterministically verified fail-closed by `export::check_clean_room_leaks`.
 - **Clean-room C++17 contract guards (`addrlib-check --cpp-out`):** Generated `constexpr` C++17 contract headers emit only symbolic Address Library IDs, class names, and 0-based vtable slot indices (zero raw RVAs, zero hex literals, zero byte dumps).
 - **Zero-leak cross-tool bridge (`scripts/c2scope_odl_bridge.py suggest-tools`):** Emits symbolic placeholders and verified `odl` vocabulary payloads audited fail-closed before output.
 
@@ -33,7 +33,7 @@ flowchart LR
     GR --> TR["trace\nMDMP .pdata/.xdata unwind,\ntrace.edge.v1 merge"]
     RTTI --> TR
     HA --> AL["addrlib\nVersionLib v2/v5 validator,\ncontracts, C++17 guards"]
-    REL --> EXP["export\ncallmap.v1, HTML5, DOT,\nMermaid, D-PIP-34 summary"]
+    REL --> EXP["export\ncallmap.v1, HTML5, DOT,\nMermaid, safe summary"]
     TR --> EXP
     AL --> EXP
     EXP --> CLI["cli\nStandalone callscope binary\n(15 subcommands)"]
@@ -50,7 +50,7 @@ flowchart LR
 | **`reloc`** | `crates/reloc` | 3-wave stripped/hinted cross-build binary relocation (`ExactAnchor` -> `StructuralFingerprint` -> `CallgraphPropagation`), `InlinedIntoCallers` and `Ambiguous` classification, RTTI vtable slot diffing (`Inserted`, `Removed`, `SlotShifted`, `TargetChanged`), and hook portfolio re-auditing (`Safe`, `PrologueChanged`, `VtableSlotShifted`, `InlinedIntoCallers`, `Ambiguous`, `Unmatched`, `UnsafeOnNewBuild`). |
 | **`trace`** | `crates/trace` | Native Windows `MDMP` minidump parser (`ThreadListStream`, `ModuleListStream`, `MemoryListStream`, `ExceptionStream`, `Memory64ListStream`), true `.pdata`/`.xdata` virtual stack unwinder with call-graph edge verification and rejected stale-pointer diagnostics, plus `trace.edge.v1` JSONL dynamic trace fusion onto the static call graph with runtime RTTI `rcx_col_rva` annotation. |
 | **`addrlib`** | `crates/addrlib` | Address Library v2 (`HEADER_V2` delta-compressed) and v5 (`HEADER_V5` dense `[u32]`) binary reader/writer, PE/`.pdata`/RTTI/vtable cross-validator catching mid-function, out-of-image, duplicate-RVA, non-code, and ICF-aliased IDs, cross-build diffing, fail-closed declarative `callscope.contract.v1` verifier (27 explicit `RefuseStep` codes), and clean-room C++17 `constexpr` guard header emitter. |
-| **`export`** | `crates/export` | Unified `callmap.v1` JSON bundle serializer, Graphviz DOT and Mermaid (`flowchart LR` + `classDiagram`) exporters, self-contained zero-CDN single-file HTML5 explorer (6 interactive tabs + SVG call neighborhood graph), and D-PIP-34 clean-room redacted Markdown/JSON exporter + `check_clean_room_leaks` auditor. |
+| **`export`** | `crates/export` | Unified `callmap.v1` JSON bundle serializer, Graphviz DOT and Mermaid (`flowchart LR` + `classDiagram`) exporters, self-contained zero-CDN single-file HTML5 explorer (6 interactive tabs + SVG call neighborhood graph), and zero-address clean-room redacted Markdown/JSON exporter (`D-PIP-34` policy) + `check_clean_room_leaks` auditor. |
 | **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all 15 subcommands with both terminal tables and `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
 | **`scripts/`** | `scripts/` | 100% Python 3.12 stdlib companion tools: `callmap_sqlite.py` (indexed SQLite cache + read-only SQL helper), `c2scope_odl_bridge.py` (`c2builds` & `odl/pdb_reader` symbol converters + zero-leak `c2scope`/`odl` diagnostic router), and `test_scripts.py` (`unittest` suite). |
 
@@ -59,7 +59,7 @@ flowchart LR
 ## Quick-Start Build Instructions
 
 ### Prerequisites
-- **Rust toolchain** (2021 edition, `cargo` + `rustc`) — sufficient on Linux or Windows to build `callscope` and run unit tests (`cargo test --workspace --lib`)
+- **Rust toolchain** (pinned to `1.101.0` in `rust-toolchain.toml`, `rust-version = "1.100"` in `Cargo.toml`, 2021 edition) — sufficient on Linux or Windows to build `callscope` and run unit tests (`cargo test --workspace --lib`)
 - **Python 3.12** (standard library only — required for `scripts/` and `fixtures/build_fixtures.py`)
 - **Fixture toolchain (required for full `cargo test --workspace` integration & CLI E2E tests on a fresh clone):** `clang`, `clang++`, GNU `binutils` (`ld` with `i386pep`, `objdump`, `nm`)
 
@@ -257,7 +257,12 @@ callscope export fixtures/build/fixture_v1.dll \
 
 ### Tier 1 — Zero-Game-Files Offline CI (Linux & Windows)
 
-Runs completely offline with zero retail game binaries. Uses the byte-deterministic Win64 PE32+ fixture suite in `fixtures/build/` (built via `python3 fixtures/build_fixtures.py`):
+Runs completely offline with zero retail game binaries. GitHub Actions (`.github/workflows/ci.yml`, pinned to Rust `1.101.0` via `rust-toolchain.toml`) verifies both platforms:
+
+- **Ubuntu 24.04 (`verify-linux`):** builds the deterministic Win64 PE32+ fixture suite (`fixtures/build_fixtures.py`), runs the full Rust workspace unit + integration + CLI E2E suite (`cargo test --workspace`), Clippy (`-D warnings`), Python companion script tests (`scripts/test_scripts.py`), and release binary build + smoke test.
+- **Windows (`verify-windows`):** runs Rust workspace unit tests (`cargo test --workspace --lib`), Clippy (`-D warnings`), Python 3.12 companion script tests (`scripts/test_scripts.py`), and native `callscope.exe` release build + smoke test. (Synthesizing `fixtures/build/` requires `clang++` + GNU `ld` with `i386pep`, so full fixture integration tests run on Linux CI or locally whenever that toolchain is installed.)
+
+The deterministic Win64 PE32+ fixture suite in `fixtures/build/` (built via `python3 fixtures/build_fixtures.py`) contains:
 - `synthetic_host.dll` (IAT import target)
 - `fixture_v1.dll` & `fixture_v2.dll` (PE32+ AMD64 DLLs with `.pdata`, `.xdata`, `UNW_FLAG_CHAININFO` cold chunks, MSVC x64 MI RTTI + `-16` `this`-adjustors + `_purecall` slots, v1->v2 primary vtable expansion `6 -> 7` slots (`compute` shifted slot `2 -> 3`), force-inlined `mid_beta`, ICF twins, non-`.pdata` leaf, hook-safety edge cases, ASCII/UTF-16LE strings)
 - `fixture_v1.versionlib.bin` (Address Library v5), `fixture_v1_v2fmt.versionlib.bin` (Address Library v2), `fixture_v1_bad.versionlib.bin` (planted faults)
@@ -277,7 +282,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
 ```
-*(In an offline environment with a pre-populated cargo cache, append `--offline` to `cargo` commands.)*
+*(In an offline environment with a pre-populated cargo cache, append `--offline` to `cargo` commands; if using an already-installed compatible toolchain >= `1.100`, override `rust-toolchain.toml` with `RUSTUP_TOOLCHAIN=stable`.)*
 
 ### Tier 2 — Real-Binary Windows Smoke Tests (Local Machine Only)
 

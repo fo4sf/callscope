@@ -39,7 +39,6 @@ import json
 import pathlib
 import sqlite3
 import sys
-import urllib.parse
 from typing import Any
 
 CALLMAP_SCHEMA_V1 = "callmap.v1"
@@ -273,12 +272,7 @@ def _format_import_display(imp: dict[str, Any] | None) -> str | None:
 
 
 def _sqlite_ro_uri(db_path: pathlib.Path) -> str:
-    resolved = db_path.resolve()
-    posix_path = resolved.as_posix()
-    if not posix_path.startswith("/"):
-        posix_path = "/" + posix_path
-    quoted = urllib.parse.quote(posix_path, safe="/:")
-    return f"file:{quoted}?mode=ro"
+    return f"{db_path.resolve().as_uri()}?mode=ro"
 
 
 def _readonly_authorizer(

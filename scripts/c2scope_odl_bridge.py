@@ -51,27 +51,26 @@ _LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "LEAK_HARD:hex_literal",
-        re.compile(r"(?i)(?:^|[^0-9a-z])0x[0-9a-f]+(?:$|[^0-9a-z])"),
+        re.compile(r"(?i)(?:(?:^|[^0-9a-z])0x[0-9a-f]+|[a-z]0x[0-9a-f]{3,})(?:$|[^0-9a-z])"),
+    ),
+    (
+        "LEAK_HARD:win64_va",
+        re.compile(
+            r"(?:^|[^0-9])0*(?:(?:14|18)[0-9a-fA-F]{7}|7[fF]{2}[0-9a-fA-F]{9})(?:$|[^0-9a-fA-F]|[A-F][a-z])"
+        ),
     ),
     (
         "LEAK_HARD:addr_label",
         re.compile(r"(?i)\b(?:rva|va|image_?base)\s*[:=#]?\s*(?:0x)?[0-9a-f]{3,}\b"),
     ),
     (
-        "LEAK_HARD:auto_symbol",
-        re.compile(
-            r"(?i)(?:^|[^0-9a-z])(?:(?:thunk_fun|vftable|qword|dword|stru|vtbl|word|byte|sub|loc|off|unk|fun|dat|lab|ptr|ext)_"
-            r"(?:[0-9a-f]*[0-9][0-9a-f]{2,}|[0-9a-f]{6,})|"
-            r"(?:hook|patch|detour|trampoline|fn|func|callsite|thunk|stub|sym|addr|offset|rva|va)_"
-            r"(?:[0-9a-f]*[0-9][0-9a-f]{3,}|[0-9a-f]{6,})|"
-            r"undefined(?:1|2|4|8|16))(?:$|[^0-9a-z])"
-        ),
+        "LEAK_HARD:ghidra_type",
+        re.compile(r"(?i)(?:^|[^0-9a-z])undefined(?:1|2|4|8|16)(?:$|[^0-9a-z])"),
     ),
     (
-        "LEAK_HARD:embedded_hex_addr",
+        "LEAK_HARD:glued_hook_offset",
         re.compile(
-            r"(?i)(?:^|[^0-9a-z])[a-z][a-z0-9]*_(?:(?:14|18|00|7ff)[0-9a-f]{5,}|"
-            r"[0-9a-f]*(?:[0-9][0-9a-f]*[a-f]|[a-f][0-9a-f]*[0-9])[0-9a-f]{4,})(?:$|[^0-9a-z])"
+            r"(?i)(?:^|[^0-9a-z])[a-z0-9]*(?:hook|detour|trampoline|callsite|thunk|stub|vtable|vtbl|func|addr|offset)[0-9]{5,}(?:$|[^0-9a-z])"
         ),
     ),
     (
@@ -121,6 +120,93 @@ _LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+_IDENT_WITH_UNDERSCORE_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+")
+_DISASM_AUTO_PREFIXES = frozenset(
+    {
+        "vftable",
+        "qword",
+        "dword",
+        "stru",
+        "vtbl",
+        "word",
+        "byte",
+        "sub",
+        "loc",
+        "off",
+        "unk",
+        "fun",
+        "dat",
+        "lab",
+        "ptr",
+        "ext",
+    }
+)
+_HOOK_EXACT_PREFIXES = frozenset(
+    {
+        "hook",
+        "patch",
+        "detour",
+        "trampoline",
+        "fn",
+        "func",
+        "callsite",
+        "thunk",
+        "stub",
+        "vtable",
+        "vtbl",
+        "sym",
+        "addr",
+        "offset",
+        "rva",
+        "va",
+    }
+)
+_HOOK_COMPOUND_SUFFIXES = (
+    "hook",
+    "detour",
+    "trampoline",
+    "callsite",
+    "thunk",
+    "stub",
+    "vtable",
+    "vtbl",
+    "func",
+    "addr",
+    "offset",
+)
+_HOOK_CAMEL_SUFFIXES = ("Patch", "Fn", "Sym", "Rva", "Va")
+
+
+def _check_underscored_hex_ident(ident: str, hits: list[str]) -> None:
+    parts = ident.split("_")
+    for idx in range(1, len(parts)):
+        prev = parts[idx - 1]
+        seg = parts[idx]
+        if not prev or len(seg) < 3 or not all(c in "0123456789abcdefABCDEF" for c in seg):
+            continue
+        has_digit = any(c.isdigit() for c in seg)
+        if not has_digit:
+            continue
+        has_hex_alpha = any(c in "abcdefABCDEF" for c in seg)
+        is_mixed_hex = has_digit and has_hex_alpha
+        prev_low = prev.lower()
+
+        if prev_low in _DISASM_AUTO_PREFIXES:
+            hits.append(f"[LEAK_HARD:auto_symbol] matched {f'{prev}_{seg}'!r}")
+            continue
+
+        is_hook_label = (
+            prev_low in _HOOK_EXACT_PREFIXES
+            or any(prev_low.endswith(s) for s in _HOOK_COMPOUND_SUFFIXES)
+            or any(prev.endswith(s) for s in _HOOK_CAMEL_SUFFIXES)
+        )
+        if is_hook_label and (len(seg) >= 5 or (len(seg) >= 4 and is_mixed_hex)):
+            hits.append(f"[LEAK_HARD:auto_symbol] matched {f'{prev}_{seg}'!r}")
+            continue
+
+        if len(seg) >= 6 and is_mixed_hex:
+            hits.append(f"[LEAK_HARD:embedded_hex_addr] matched {f'{prev}_{seg}'!r}")
+
 _BYTE_PATTERN_RE = re.compile(
     r"(?:^|[^0-9A-Za-z_])((?:[0-9A-Fa-f]{2}|\?\??)(?:\s+(?:[0-9A-Fa-f]{2}|\?\??)){3,})(?:$|[^0-9A-Za-z_])"
 )
@@ -156,11 +242,13 @@ def _looks_like_byte_signature(seq: str) -> bool:
 
 
 def check_clean_room_leaks(text: str) -> list[str]:
-    """Audit `text` against D-PIP-34 and ODL zero-leak rules. Empty list == verified clean."""
+    """Audit `text` against zero-address clean-room (D-PIP-34) and ODL leak rules. Empty list == verified clean."""
     hits: list[str] = []
     for code, pat in _LEAK_RULES:
         for m in pat.finditer(text):
             hits.append(f"[{code}] matched {m.group(0)!r}")
+    for m in _IDENT_WITH_UNDERSCORE_RE.finditer(text):
+        _check_underscored_hex_ident(m.group(0), hits)
     for m in _BYTE_PATTERN_RE.finditer(text):
         seq = m.group(1)
         if _looks_like_byte_signature(seq):

@@ -1048,8 +1048,8 @@ def inspect_and_verify_dll(
 
 # ---------------------------------------------------------------------------
 # Address Library v5 (HEADER_V5) & v2 (HEADER_V2) Generators + Verifiers
-# Exact binary specs verified against libxse/commonlib-shared (src/REL/IDDB.cpp)
-# and Starfield-Reverse-Engineering/CommonLibSF (src/REL/ID.cpp).
+# Binary container layout: v5 uses a 96-byte header + dense u32 RVA table;
+# v2 uses a versioned header + delta-encoded (id, offset) pair stream.
 # ---------------------------------------------------------------------------
 
 

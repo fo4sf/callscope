@@ -1303,7 +1303,20 @@ class TestC2ScopeOdlBridge(unittest.TestCase):
             "Crash at TargetApp.exe+0x1234AB",
             "Target offset is 0x140001230",
             "Inspect RVA: 14001230",
+            "140001250",
+            "0000000140001250",
+            "180004560",
+            "7ff612345678",
+            "MyHook140001250",
+            "MyFunc140001250",
+            "MyHook140001250Bar",
+            "MyHook_2345678",
+            "MyHook2345678",
+            "MyHook0x1250",
+            "RenderPatch_123456",
+            "hook_12a0",
             "Call into sub_14001230",
+            "Symbol sub_abc1 failed",
             "Ghidra fn FUN_140001250",
             "Ghidra data DAT_140002000",
             "Ghidra label LAB_140001250",
@@ -1313,6 +1326,7 @@ class TestC2ScopeOdlBridge(unittest.TestCase):
             "Hook label MyHook_0x1250",
             "Custom label MySym_140001250",
             "Custom suffix Custom_1a2b3c",
+            "Custom trailing hex Custom_12345a",
             "Prologue: mov rax, [rsp+0x20]",
             "Operand: qword ptr [rcx+18h]",
             "Pattern: 48 89 5C 24 ? 48 83 EC 20",
@@ -1325,10 +1339,30 @@ class TestC2ScopeOdlBridge(unittest.TestCase):
             hits = bridge.check_clean_room_leaks(sample)
             self.assertTrue(hits, msg=f"Leak auditor failed to catch: {sample!r}")
 
-        for leaky_name in ("FUN_140001250", "DAT_140002000", "hook_140001250", "MyHook_0x1250"):
+        for leaky_name in (
+            "140001250",
+            "MyHook140001250",
+            "MyHook_2345678",
+            "FUN_140001250",
+            "DAT_140002000",
+            "hook_140001250",
+            "MyHook_0x1250",
+            "MyHook0x1250",
+        ):
             self.assertEqual(bridge.sanitize_symbolic_name(leaky_name), "[redacted]")
 
-        for clean_name in ("hook_clean_frame", "Derived::render", "Foo<Bar>", "build_20261226"):
+        for clean_name in (
+            "hook_clean_frame",
+            "hook_2024",
+            "detour_facade",
+            "Quest_00012345",
+            "Nova_00012345",
+            "Dispatch_00012345",
+            "Derived::render",
+            "Foo<Bar>",
+            "build_20261226",
+            "10x20",
+        ):
             self.assertEqual(bridge.sanitize_symbolic_name(clean_name), clean_name)
 
 

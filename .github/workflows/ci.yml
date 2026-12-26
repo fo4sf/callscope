@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -13,8 +14,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  verify:
-    name: Build fixtures, test workspace, clippy & scripts (Ubuntu 24.04)
+  verify-linux:
+    name: Full suite, fixtures, clippy & scripts (Ubuntu 24.04)
     runs-on: ubuntu-24.04
 
     steps:
@@ -26,8 +27,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang binutils
 
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@1.101.0
         with:
           components: clippy
 
@@ -53,3 +54,45 @@ jobs:
         run: |
           ./target/release/callscope --version
           ./target/release/callscope info fixtures/build/fixture_v1.dll --json > /dev/null
+
+  verify-windows:
+    name: Build, unit tests, clippy & scripts (Windows)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Rust workspace unit tests
+        run: cargo test --workspace --lib
+
+      - name: Run Clippy with -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Python companion script tests
+        shell: pwsh
+        run: |
+          $env:PYTHONDONTWRITEBYTECODE = "1"
+          python -m unittest scripts/test_scripts.py -v
+
+      - name: Build release binary
+        run: cargo build --release --bin callscope
+
+      - name: Smoke test release binary
+        shell: pwsh
+        run: |
+          .\target\release\callscope.exe --version
+          .\target\release\callscope.exe --help | Out-Null

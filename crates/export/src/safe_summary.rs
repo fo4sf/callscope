@@ -771,7 +771,10 @@ impl SafeSummaryReport {
             md_code_span(&self.binary_name)
         );
         let _ = writeln!(out, "- **Schema:** `{}`", self.schema);
-        let _ = writeln!(out, "- **Redaction Policy:** D-PIP-34 (symbolic metrics and verdicts only)\n");
+        let _ = writeln!(
+            out,
+            "- **Redaction Policy:** Zero-address clean-room summary (D-PIP-34: symbolic metrics, class hierarchies, and verdicts only)\n"
+        );
 
         out.push_str("## Binary & Call Graph Metrics\n\n");
         out.push_str("| Metric | Count |\n| --- | ---: |\n");
@@ -1113,9 +1116,22 @@ fn leak_rules() -> &'static [LeakRule] {
             },
             LeakRule {
                 code: "LEAK_HARD:hex_literal",
-                // Treat `_` as a separator too so `MyHook_0x1250` and `foo_0x1250_bar` are caught.
-                regex: Regex::new(r"(?i)(?:^|[^0-9a-z])0x[0-9a-f]+(?:$|[^0-9a-z])")
-                    .expect("valid hex_literal regex"),
+                // Catch standalone `0x...`, underscored `MyHook_0x1250`, and glued `MyHook0x1250`,
+                // while leaving dimensions like `10x20` clean.
+                regex: Regex::new(
+                    r"(?i)(?:(?:^|[^0-9a-z])0x[0-9a-f]+|[a-z]0x[0-9a-f]{3,})(?:$|[^0-9a-z])",
+                )
+                .expect("valid hex_literal regex"),
+            },
+            LeakRule {
+                code: "LEAK_HARD:win64_va",
+                // Catch bare, zero-padded, or name-embedded Win64 image virtual addresses
+                // (`14xxxxxxx`, `18xxxxxxx`, `7ffxxxxxxxxx`, e.g. `140001250`, `MyHook140001250`).
+                // Case-sensitive so a trailing CamelCase word (`MyHook140001250Bar`) still matches.
+                regex: Regex::new(
+                    r"(?:^|[^0-9])0*(?:(?:14|18)[0-9a-fA-F]{7}|7[fF]{2}[0-9a-fA-F]{9})(?:$|[^0-9a-fA-F]|[A-F][a-z])",
+                )
+                .expect("valid win64_va regex"),
             },
             LeakRule {
                 code: "LEAK_HARD:addr_label",
@@ -1125,23 +1141,16 @@ fn leak_rules() -> &'static [LeakRule] {
                 .expect("valid addr_label regex"),
             },
             LeakRule {
-                code: "LEAK_HARD:auto_symbol",
-                // Catch IDA (`sub_`, `loc_`, `off_`, `unk_`, `vtbl_`, `qword_`, ...) and Ghidra
-                // (`FUN_`, `DAT_`, `LAB_`, `PTR_`, `EXT_`, `THUNK_FUN_`, `undefined8`, ...) names,
-                // plus hook/function/patch labels carrying a raw hex/VA suffix (`hook_140001250`).
-                regex: Regex::new(
-                    r"(?i)(?:^|[^0-9a-z])(?:(?:thunk_fun|vftable|qword|dword|stru|vtbl|word|byte|sub|loc|off|unk|fun|dat|lab|ptr|ext)_(?:[0-9a-f]*[0-9][0-9a-f]{2,}|[0-9a-f]{6,})|(?:hook|patch|detour|trampoline|fn|func|callsite|thunk|stub|sym|addr|offset|rva|va)_(?:[0-9a-f]*[0-9][0-9a-f]{3,}|[0-9a-f]{6,})|undefined(?:1|2|4|8|16))(?:$|[^0-9a-z])",
-                )
-                .expect("valid auto_symbol regex"),
+                code: "LEAK_HARD:ghidra_type",
+                regex: Regex::new(r"(?i)(?:^|[^0-9a-z])undefined(?:1|2|4|8|16)(?:$|[^0-9a-z])")
+                    .expect("valid ghidra_type regex"),
             },
             LeakRule {
-                code: "LEAK_HARD:embedded_hex_addr",
-                // Catch arbitrary identifiers carrying an embedded Win64 image VA (`_14...`,
-                // `_18...`, `_7ff...`, `_00...`) or 6+ mixed-hex address suffix (`MySym_1a2b3c`).
+                code: "LEAK_HARD:glued_hook_offset",
                 regex: Regex::new(
-                    r"(?i)(?:^|[^0-9a-z])[a-z][a-z0-9]*_(?:(?:14|18|00|7ff)[0-9a-f]{5,}|[0-9a-f]*(?:[0-9][0-9a-f]*[a-f]|[a-f][0-9a-f]*[0-9])[0-9a-f]{4,})(?:$|[^0-9a-z])",
+                    r"(?i)(?:^|[^0-9a-z])[a-z0-9]*(?:hook|detour|trampoline|callsite|thunk|stub|vtable|vtbl|func|addr|offset)[0-9]{5,}(?:$|[^0-9a-z])",
                 )
-                .expect("valid embedded_hex_addr regex"),
+                .expect("valid glued_hook_offset regex"),
             },
             LeakRule {
                 code: "LEAK_HARD:asm_insn",
@@ -1166,6 +1175,93 @@ fn leak_rules() -> &'static [LeakRule] {
             },
         ]
     })
+}
+
+fn ident_with_underscore_regex() -> &'static Regex {
+    static IDENT_RE: OnceLock<Regex> = OnceLock::new();
+    IDENT_RE.get_or_init(|| {
+        Regex::new(r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+")
+            .expect("valid ident_with_underscore regex")
+    })
+}
+
+fn check_underscored_hex_ident(ident: &str, hits: &mut Vec<String>) {
+    const DISASM_AUTO_PREFIXES: &[&str] = &[
+        "vftable", "qword", "dword", "stru", "vtbl", "word", "byte", "sub", "loc", "off", "unk",
+        "fun", "dat", "lab", "ptr", "ext",
+    ];
+    const HOOK_EXACT_PREFIXES: &[&str] = &[
+        "hook",
+        "patch",
+        "detour",
+        "trampoline",
+        "fn",
+        "func",
+        "callsite",
+        "thunk",
+        "stub",
+        "vtable",
+        "vtbl",
+        "sym",
+        "addr",
+        "offset",
+        "rva",
+        "va",
+    ];
+    const HOOK_COMPOUND_SUFFIXES: &[&str] = &[
+        "hook",
+        "detour",
+        "trampoline",
+        "callsite",
+        "thunk",
+        "stub",
+        "vtable",
+        "vtbl",
+        "func",
+        "addr",
+        "offset",
+    ];
+    const HOOK_CAMEL_SUFFIXES: &[&str] = &["Patch", "Fn", "Sym", "Rva", "Va"];
+
+    let parts: Vec<&str> = ident.split('_').collect();
+    for pair in parts.windows(2) {
+        let prev = pair[0];
+        let seg = pair[1];
+        if prev.is_empty() || seg.len() < 3 || !seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let has_digit = seg.bytes().any(|b| b.is_ascii_digit());
+        if !has_digit {
+            // Pure-letter hex words like `detour_facade` are benign identifiers, not addresses.
+            continue;
+        }
+        let has_hex_alpha = seg
+            .bytes()
+            .any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'));
+        let is_mixed_hex = has_digit && has_hex_alpha;
+        let prev_low = prev.to_ascii_lowercase();
+
+        if DISASM_AUTO_PREFIXES.contains(&prev_low.as_str()) {
+            hits.push(format!("[LEAK_HARD:auto_symbol] matched \"{prev}_{seg}\""));
+            continue;
+        }
+
+        let is_hook_label = HOOK_EXACT_PREFIXES.contains(&prev_low.as_str())
+            || HOOK_COMPOUND_SUFFIXES
+                .iter()
+                .any(|s| prev_low.ends_with(s))
+            || HOOK_CAMEL_SUFFIXES.iter().any(|s| prev.ends_with(s));
+        if is_hook_label && (seg.len() >= 5 || (seg.len() >= 4 && is_mixed_hex)) {
+            hits.push(format!("[LEAK_HARD:auto_symbol] matched \"{prev}_{seg}\""));
+            continue;
+        }
+
+        if seg.len() >= 6 && is_mixed_hex {
+            hits.push(format!(
+                "[LEAK_HARD:embedded_hex_addr] matched \"{prev}_{seg}\""
+            ));
+        }
+    }
 }
 
 fn byte_pattern_regex() -> &'static Regex {
@@ -1221,8 +1317,8 @@ fn looks_like_byte_signature(seq: &str) -> bool {
     has_digit || all_upper_hex || repeated_pad_count >= 3
 }
 
-/// Audit `text` against D-PIP-34 clean-room redaction rules (`LEAK_HARD` addresses,
-/// module+offset expressions, raw byte signatures, x86/x64 assembly operands, and
+/// Audit `text` against zero-address clean-room (D-PIP-34) redaction rules (`LEAK_HARD`
+/// addresses, module+offset expressions, raw byte signatures, x86/x64 assembly operands, and
 /// `LEAK_WORD` reverse-engineering tool terms).
 ///
 /// Returns an empty `Vec` iff zero leaks are detected.
@@ -1232,6 +1328,9 @@ pub fn check_clean_room_leaks(text: &str) -> Vec<String> {
         for mat in rule.regex.find_iter(text) {
             hits.push(format!("[{}] matched {:?}", rule.code, mat.as_str()));
         }
+    }
+    for mat in ident_with_underscore_regex().find_iter(text) {
+        check_underscored_hex_ident(mat.as_str(), &mut hits);
     }
     for cap in byte_pattern_regex().captures_iter(text) {
         if let Some(m) = cap.get(1) {
