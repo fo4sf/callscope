@@ -18,13 +18,15 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn load_manifest() -> Option<Value> {
+fn load_manifest() -> Value {
     let manifest_path = workspace_root().join("fixtures/build/fixture_manifest.json");
-    if !manifest_path.exists() {
-        return None;
-    }
+    assert!(
+        manifest_path.exists(),
+        "missing {} — run `python3 fixtures/build_fixtures.py` before running integration tests (or run `cargo test --workspace --lib` for fixture-free unit tests)",
+        manifest_path.display()
+    );
     let text = std::fs::read_to_string(&manifest_path).expect("read fixture_manifest.json");
-    Some(serde_json::from_str(&text).expect("parse fixture_manifest.json"))
+    serde_json::from_str(&text).expect("parse fixture_manifest.json")
 }
 
 fn open_fixture(manifest: &Value, key: &str) -> (Pe64, CallGraph) {
@@ -394,9 +396,7 @@ fn verify_common_fixture_invariants(manifest: &Value, key: &str) {
 
 #[test]
 fn fixture_v1_callgraph_matches_manifest() {
-    let Some(manifest) = load_manifest() else {
-        return;
-    };
+    let manifest = load_manifest();
     verify_common_fixture_invariants(&manifest, "v1");
 
     let entry = &manifest["v1"];
@@ -483,9 +483,7 @@ fn fixture_v1_callgraph_matches_manifest() {
 
 #[test]
 fn fixture_v2_callgraph_reflects_inlined_mid_beta_and_shifted_vtable_slot() {
-    let Some(manifest) = load_manifest() else {
-        return;
-    };
+    let manifest = load_manifest();
     verify_common_fixture_invariants(&manifest, "v2");
 
     let entry = &manifest["v2"];

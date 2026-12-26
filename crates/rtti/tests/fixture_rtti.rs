@@ -18,13 +18,15 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn load_manifest() -> Option<Value> {
+fn load_manifest() -> Value {
     let path = workspace_root().join("fixtures/build/fixture_manifest.json");
-    if !path.exists() {
-        return None;
-    }
+    assert!(
+        path.exists(),
+        "missing {} — run `python3 fixtures/build_fixtures.py` before running integration tests (or run `cargo test --workspace --lib` for fixture-free unit tests)",
+        path.display()
+    );
     let text = std::fs::read_to_string(&path).expect("read fixture_manifest.json");
-    Some(serde_json::from_str(&text).expect("parse fixture_manifest.json"))
+    serde_json::from_str(&text).expect("parse fixture_manifest.json")
 }
 
 fn scan_fixture(manifest: &Value, key: &str) -> (Pe64, CallGraph, RttiIndex) {
@@ -433,9 +435,7 @@ fn verify_fixture_version(manifest: &Value, key: &str, compute_slot: usize, prim
 
 #[test]
 fn verifies_rtti_vtables_thunks_ctors_and_vcalls_on_v1_and_v2_fixtures() {
-    let Some(manifest) = load_manifest() else {
-        return;
-    };
+    let manifest = load_manifest();
 
     // v1: BaseA has 6 slots (`compute` at slot 2, `_purecall` at slots 4 & 5).
     verify_fixture_version(&manifest, "v1", 2, 6);
@@ -462,9 +462,11 @@ fn verifies_rtti_vtables_thunks_ctors_and_vcalls_on_v1_and_v2_fixtures() {
 #[test]
 fn scans_non_rtti_c_dll_cleanly_without_false_positives() {
     let host_dll = workspace_root().join("fixtures/build/synthetic_host.dll");
-    if !host_dll.exists() {
-        return;
-    }
+    assert!(
+        host_dll.exists(),
+        "missing {} — run `python3 fixtures/build_fixtures.py` before running integration tests (or run `cargo test --workspace --lib` for fixture-free unit tests)",
+        host_dll.display()
+    );
     let pe = Pe64::open(&host_dll).expect("open synthetic_host.dll");
     let cg = CallGraph::build(&pe);
     let rtti = RttiIndex::scan(&pe, &cg);

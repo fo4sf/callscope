@@ -491,13 +491,27 @@ pub fn relocate_binaries(
         new_u32_map(unmatched_old.len());
 
     if !unmatched_old.is_empty() && !unmatched_new.is_empty() {
+        let use_all_pairs =
+            unmatched_old.len().saturating_mul(unmatched_new.len()) <= ALL_PAIRS_THRESHOLD;
+        let large_index = if use_all_pairs {
+            None
+        } else {
+            Some(LargeBinaryCandidateIndex::build(&unmatched_new, &new_feats))
+        };
+
         let scored_unmatched: Vec<(u32, Vec<AmbiguousCandidate>)> = unmatched_old
             .par_iter()
             .map(|&old_rva| {
                 let Some(of) = old_feats.get(old_rva) else {
                     return (old_rva, Vec::new());
                 };
-                let mut scores: Vec<(u32, f64)> = unmatched_new
+                let indexed_cands: Option<Vec<u32>> =
+                    large_index.as_ref().map(|idx| idx.candidates_for(of));
+                let cand_slice: &[u32] = match indexed_cands.as_deref() {
+                    Some(c) => c,
+                    None => &unmatched_new,
+                };
+                let mut scores: Vec<(u32, f64)> = cand_slice
                     .iter()
                     .filter_map(|&new_rva| {
                         let nf = new_feats.get(new_rva)?;
@@ -1277,6 +1291,7 @@ fn wave2_structural_matching(
 
 /// Inverted index for fast candidate generation on very large binaries (`> 200k` unmatched pairs).
 struct LargeBinaryCandidateIndex {
+    by_masked_hash: BTreeMap<u64, Vec<u32>>,
     by_constant: BTreeMap<u64, Vec<u32>>,
     by_import: BTreeMap<String, Vec<u32>>,
     by_string: BTreeMap<(bool, String), Vec<u32>>,
@@ -1286,6 +1301,7 @@ struct LargeBinaryCandidateIndex {
 
 impl LargeBinaryCandidateIndex {
     fn build(new_unmatched: &[u32], new_feats: &BinaryFeatures) -> Self {
+        let mut by_masked_hash: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
         let mut by_constant: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
         let mut by_import: BTreeMap<String, Vec<u32>> = BTreeMap::new();
         let mut by_string: BTreeMap<(bool, String), Vec<u32>> = BTreeMap::new();
@@ -1296,6 +1312,9 @@ impl LargeBinaryCandidateIndex {
             let Some(f) = new_feats.get(rva) else {
                 continue;
             };
+            if f.masked_len > 0 {
+                by_masked_hash.entry(f.masked_hash).or_default().push(rva);
+            }
             for &c in f.constants.keys() {
                 by_constant.entry(c).or_default().push(rva);
             }
@@ -1318,6 +1337,7 @@ impl LargeBinaryCandidateIndex {
 
         by_insn_sorted.sort_unstable();
         Self {
+            by_masked_hash,
             by_constant,
             by_import,
             by_string,
@@ -1328,6 +1348,15 @@ impl LargeBinaryCandidateIndex {
 
     fn candidates_for(&self, of: &FunctionFeatures) -> Vec<u32> {
         let mut set: BTreeSet<u32> = BTreeSet::new();
+
+        // Exact masked-body hash matches ensure ICF twins are always recovered in O(1).
+        if of.masked_len > 0 {
+            if let Some(list) = self.by_masked_hash.get(&of.masked_hash) {
+                for &rva in list.iter().take(16) {
+                    set.insert(rva);
+                }
+            }
+        }
 
         for &c in of.constants.keys() {
             if let Some(list) = self.by_constant.get(&c) {
@@ -1527,6 +1556,35 @@ fn wave3_callgraph_propagation(
         .map(|p| p.old_class.mangled_name.clone())
         .collect();
 
+    // Pre-index new thunks by target so Wave 3 thunk lookup is O(1) even on 100k+ function binaries.
+    let mut new_fn_thunks: FastU32Map<Vec<u32>> = new_u32_map(64);
+    let mut new_adj_thunks: BTreeMap<(u32, i64), Vec<u32>> = BTreeMap::new();
+    let mut new_imp_thunks: BTreeMap<(String, Option<String>, Option<u16>), Vec<u32>> =
+        BTreeMap::new();
+    for ngf in &new_graph.functions {
+        match &ngf.thunk_target {
+            Some(ThunkTarget::Function(target)) => {
+                new_fn_thunks.entry(*target).or_default().push(ngf.primary_rva);
+            }
+            Some(ThunkTarget::ThisAdjustor {
+                target_rva,
+                displacement,
+            }) => {
+                new_adj_thunks
+                    .entry((*target_rva, *displacement))
+                    .or_default()
+                    .push(ngf.primary_rva);
+            }
+            Some(ThunkTarget::Import(imp)) => {
+                new_imp_thunks
+                    .entry((imp.dll.to_ascii_lowercase(), imp.name.clone(), imp.ordinal))
+                    .or_default()
+                    .push(ngf.primary_rva);
+            }
+            None => {}
+        }
+    }
+
     for _iter in 0..opts.max_propagation_iters {
         let old_unmatched: Vec<u32> = old_feats
             .ordered_rvas
@@ -1630,16 +1688,44 @@ fn wave3_callgraph_propagation(
                 }
             }
 
-            // 6. From thunk targets (transparent JMP or `this`-adjustor thunks).
-            if let Some(ref tt) = old_gf.thunk_target {
-                for ngf in &new_graph.functions {
-                    if state.is_new_matched(ngf.primary_rva) {
-                        continue;
-                    }
-                    if thunk_targets_match(tt, ngf.thunk_target.as_ref(), state) {
-                        candidate_news.insert(ngf.primary_rva);
+            // 6. From thunk targets (transparent JMP, `this`-adjustor, or import thunks) in O(1).
+            match &old_gf.thunk_target {
+                Some(ThunkTarget::Function(ot)) => {
+                    if let Some(nt) = state.mapped_new(*ot) {
+                        if let Some(thunks) = new_fn_thunks.get(&nt) {
+                            for &r in thunks {
+                                if !state.is_new_matched(r) {
+                                    candidate_news.insert(r);
+                                }
+                            }
+                        }
                     }
                 }
+                Some(ThunkTarget::ThisAdjustor {
+                    target_rva: ot,
+                    displacement: od,
+                }) => {
+                    if let Some(nt) = state.mapped_new(*ot) {
+                        if let Some(thunks) = new_adj_thunks.get(&(nt, *od)) {
+                            for &r in thunks {
+                                if !state.is_new_matched(r) {
+                                    candidate_news.insert(r);
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(ThunkTarget::Import(oi)) => {
+                    let key = (oi.dll.to_ascii_lowercase(), oi.name.clone(), oi.ordinal);
+                    if let Some(thunks) = new_imp_thunks.get(&key) {
+                        for &r in thunks {
+                            if !state.is_new_matched(r) {
+                                candidate_news.insert(r);
+                            }
+                        }
+                    }
+                }
+                None => {}
             }
 
             // 7. From matched RTTI class ctors/dtors.
@@ -2269,5 +2355,76 @@ fn detect_inlined_into_callers(
         callers_in_new.sort_unstable();
         callers_in_new.dedup();
         Some((callers_in_new, best_conf, all_evidence))
+    }
+}
+
+#[cfg(test)]
+mod large_index_tests {
+    use super::*;
+    use crate::features::UnwindSignature;
+
+    fn dummy_feature(rva: u32, insn_count: u32, size_bytes: u32, masked_hash: u64) -> FunctionFeatures {
+        FunctionFeatures {
+            primary_rva: rva,
+            size_bytes,
+            insn_count,
+            is_leaf_inferred: false,
+            is_thunk: false,
+            masked_chunks: vec![vec![0x90; size_bytes as usize]],
+            masked_len: size_bytes as usize,
+            masked_hash,
+            mnemonic_hist: BTreeMap::new(),
+            mnemonic_bigrams: BTreeMap::new(),
+            intra_branch_count: 0,
+            cond_branch_count: 0,
+            basic_block_count: 1,
+            direct_call_count: 0,
+            tail_call_count: 0,
+            import_call_count: 0,
+            vtable_call_count: 0,
+            other_indirect_call_count: 0,
+            unwind: UnwindSignature::default(),
+            imports: BTreeMap::new(),
+            strings: BTreeSet::new(),
+            constants: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn large_candidate_index_bounds_candidates_and_finds_masked_hash_twins() {
+        // 600 unmatched functions: 600 * 600 = 360_000 > ALL_PAIRS_THRESHOLD (200_000).
+        let n = 600u32;
+        assert!((n as usize) * (n as usize) > ALL_PAIRS_THRESHOLD);
+
+        let mut by_rva = new_u32_map(n as usize);
+        let mut ordered_rvas = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let rva = 0x1000 + i * 0x20;
+            // Place two identical-body ICF twins far apart in insn_count/index order.
+            let (ic, hash) = if i == 5 || i == 590 {
+                (12, 0xCAFE_BABE_1234_5678)
+            } else {
+                (4 + (i % 80), 0x1000_0000 + u64::from(i))
+            };
+            by_rva.insert(rva, dummy_feature(rva, ic, 16 + (i % 32), hash));
+            ordered_rvas.push(rva);
+        }
+        let new_feats = BinaryFeatures {
+            by_rva,
+            ordered_rvas: ordered_rvas.clone(),
+        };
+        let index = LargeBinaryCandidateIndex::build(&ordered_rvas, &new_feats);
+
+        let query = dummy_feature(0x9000, 12, 24, 0xCAFE_BABE_1234_5678);
+        let cands = index.candidates_for(&query);
+        let twin_a = 0x1000 + 5 * 0x20;
+        let twin_b = 0x1000 + 590 * 0x20;
+        assert!(cands.contains(&twin_a), "missing first ICF twin via masked_hash");
+        assert!(cands.contains(&twin_b), "missing second ICF twin via masked_hash");
+        assert!(
+            cands.len() < ordered_rvas.len() / 2,
+            "candidate set should stay tightly bounded, got {}",
+            cands.len()
+        );
     }
 }

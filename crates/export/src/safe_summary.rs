@@ -330,14 +330,32 @@ fn sanitize_symbolic_name(raw: &str) -> String {
     if check_clean_room_leaks(trimmed).is_empty() {
         return trimmed.to_string();
     }
-    let mut cleaned = trimmed.to_string();
-    for rule in leak_rules() {
-        cleaned = rule.regex.replace_all(&cleaned, "[redacted]").into_owned();
+    "[redacted]".to_string()
+}
+
+/// Render a symbolic identifier as a safe Markdown inline code span so C++ template angle
+/// brackets (such as `Foo<Bar>`) are never parsed as HTML, pipe characters cannot break tables,
+/// and embedded backticks are safely fenced.
+fn md_code_span(s: &str) -> String {
+    let single_line = s.replace(['\r', '\n'], " ").replace('|', "\\|");
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for b in single_line.bytes() {
+        if b == b'`' {
+            cur += 1;
+            if cur > max_run {
+                max_run = cur;
+            }
+        } else {
+            cur = 0;
+        }
     }
-    if !check_clean_room_leaks(&cleaned).is_empty() {
-        return "[redacted]".to_string();
+    let fence = "`".repeat(max_run + 1);
+    if single_line.starts_with('`') || single_line.ends_with('`') {
+        format!("{fence} {single_line} {fence}")
+    } else {
+        format!("{fence}{single_line}{fence}")
     }
-    cleaned
 }
 
 impl SafeSummaryReport {
@@ -747,7 +765,11 @@ impl SafeSummaryReport {
     /// symbolic class hierarchies, slot counts/deltas, and safety verdicts.
     pub fn to_markdown(&self) -> String {
         let mut out = String::with_capacity(2048);
-        let _ = writeln!(out, "# Clean-Room Structural Summary: {}\n", self.binary_name);
+        let _ = writeln!(
+            out,
+            "# Clean-Room Structural Summary: {}\n",
+            md_code_span(&self.binary_name)
+        );
         let _ = writeln!(out, "- **Schema:** `{}`", self.schema);
         let _ = writeln!(out, "- **Redaction Policy:** D-PIP-34 (symbolic metrics and verdicts only)\n");
 
@@ -817,13 +839,17 @@ impl SafeSummaryReport {
                 let bases = if cls.direct_bases.is_empty() {
                     "-".to_string()
                 } else {
-                    cls.direct_bases.join(", ")
+                    cls.direct_bases
+                        .iter()
+                        .map(|b| md_code_span(b))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 };
                 let mi = if cls.has_multiple_inheritance { "Yes" } else { "No" };
                 let _ = writeln!(
                     out,
                     "| {} | {} | {} | {} | {} | {} |",
-                    cls.name,
+                    md_code_span(&cls.name),
                     bases,
                     cls.primary_slot_count,
                     cls.secondary_vtable_count,
@@ -900,7 +926,7 @@ impl SafeSummaryReport {
                         "Primary".to_string()
                     } else {
                         match &shift.base_subobject {
-                            Some(b) => format!("Secondary ({b})"),
+                            Some(b) => format!("Secondary ({})", md_code_span(b)),
                             None => "Secondary".to_string(),
                         }
                     };
@@ -923,7 +949,12 @@ impl SafeSummaryReport {
                     let _ = writeln!(
                         out,
                         "| {} | {} | {} | {} | {} | `{}` |",
-                        shift.class_name, table_kind, old_s, new_s, delta_s, shift.status
+                        md_code_span(&shift.class_name),
+                        table_kind,
+                        old_s,
+                        new_s,
+                        delta_s,
+                        shift.status
                     );
                 }
                 out.push('\n');
@@ -949,8 +980,13 @@ impl SafeSummaryReport {
                     let sign = if s.slot_delta > 0 { "+" } else { "" };
                     let _ = writeln!(
                         out,
-                        "- `{}` ({}): slot {} -> {} ({}{})",
-                        s.hook_name, s.class_name, s.old_slot, s.new_slot, sign, s.slot_delta
+                        "- {} ({}): slot {} -> {} ({}{})",
+                        md_code_span(&s.hook_name),
+                        md_code_span(&s.class_name),
+                        s.old_slot,
+                        s.new_slot,
+                        sign,
+                        s.slot_delta
                     );
                 }
                 out.push('\n');
@@ -1022,8 +1058,9 @@ impl SafeSummaryReport {
             out.push_str("## Declarative Contract Verification Summary\n\n");
             let _ = writeln!(
                 out,
-                "- **Suite:** `{}` | Overall Passed: {}",
-                cr.manifest_name, cr.passed
+                "- **Suite:** {} | Overall Passed: {}",
+                md_code_span(&cr.manifest_name),
+                cr.passed
             );
             let _ = writeln!(
                 out,
@@ -1076,7 +1113,9 @@ fn leak_rules() -> &'static [LeakRule] {
             },
             LeakRule {
                 code: "LEAK_HARD:hex_literal",
-                regex: Regex::new(r"(?i)\b0x[0-9a-f]+\b").expect("valid hex_literal regex"),
+                // Treat `_` as a separator too so `MyHook_0x1250` and `foo_0x1250_bar` are caught.
+                regex: Regex::new(r"(?i)(?:^|[^0-9a-z])0x[0-9a-f]+(?:$|[^0-9a-z])")
+                    .expect("valid hex_literal regex"),
             },
             LeakRule {
                 code: "LEAK_HARD:addr_label",
@@ -1087,10 +1126,22 @@ fn leak_rules() -> &'static [LeakRule] {
             },
             LeakRule {
                 code: "LEAK_HARD:auto_symbol",
+                // Catch IDA (`sub_`, `loc_`, `off_`, `unk_`, `vtbl_`, `qword_`, ...) and Ghidra
+                // (`FUN_`, `DAT_`, `LAB_`, `PTR_`, `EXT_`, `THUNK_FUN_`, `undefined8`, ...) names,
+                // plus hook/function/patch labels carrying a raw hex/VA suffix (`hook_140001250`).
                 regex: Regex::new(
-                    r"(?i)\b(?:sub|loc|off|unk|vtbl|vftable|qword|dword|word|byte)_[0-9a-f]{3,}\b",
+                    r"(?i)(?:^|[^0-9a-z])(?:(?:thunk_fun|vftable|qword|dword|stru|vtbl|word|byte|sub|loc|off|unk|fun|dat|lab|ptr|ext)_(?:[0-9a-f]*[0-9][0-9a-f]{2,}|[0-9a-f]{6,})|(?:hook|patch|detour|trampoline|fn|func|callsite|thunk|stub|sym|addr|offset|rva|va)_(?:[0-9a-f]*[0-9][0-9a-f]{3,}|[0-9a-f]{6,})|undefined(?:1|2|4|8|16))(?:$|[^0-9a-z])",
                 )
                 .expect("valid auto_symbol regex"),
+            },
+            LeakRule {
+                code: "LEAK_HARD:embedded_hex_addr",
+                // Catch arbitrary identifiers carrying an embedded Win64 image VA (`_14...`,
+                // `_18...`, `_7ff...`, `_00...`) or 6+ mixed-hex address suffix (`MySym_1a2b3c`).
+                regex: Regex::new(
+                    r"(?i)(?:^|[^0-9a-z])[a-z][a-z0-9]*_(?:(?:14|18|00|7ff)[0-9a-f]{5,}|[0-9a-f]*(?:[0-9][0-9a-f]*[a-f]|[a-f][0-9a-f]*[0-9])[0-9a-f]{4,})(?:$|[^0-9a-z])",
+                )
+                .expect("valid embedded_hex_addr regex"),
             },
             LeakRule {
                 code: "LEAK_HARD:asm_insn",

@@ -123,10 +123,11 @@ fn verify_fixture_build(manifest: &Value, key: &str) {
 #[test]
 fn parses_real_fixture_v1_and_v2_dlls_matching_manifest() {
     let manifest_path = workspace_root().join("fixtures/build/fixture_manifest.json");
-    if !manifest_path.exists() {
-        // Skip cleanly on fresh checkouts before `python3 fixtures/build_fixtures.py` is run.
-        return;
-    }
+    assert!(
+        manifest_path.exists(),
+        "missing {} — run `python3 fixtures/build_fixtures.py` before running integration tests (or run `cargo test --workspace --lib` for fixture-free unit tests)",
+        manifest_path.display()
+    );
     let text = std::fs::read_to_string(&manifest_path).expect("read fixture_manifest.json");
     let manifest: Value = serde_json::from_str(&text).expect("parse fixture_manifest.json");
 

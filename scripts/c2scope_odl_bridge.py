@@ -51,7 +51,7 @@ _LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "LEAK_HARD:hex_literal",
-        re.compile(r"(?i)\b0x[0-9a-f]+\b"),
+        re.compile(r"(?i)(?:^|[^0-9a-z])0x[0-9a-f]+(?:$|[^0-9a-z])"),
     ),
     (
         "LEAK_HARD:addr_label",
@@ -60,8 +60,18 @@ _LEAK_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "LEAK_HARD:auto_symbol",
         re.compile(
-            r"(?i)(?:^|[^A-Za-z0-9])(?:sub|loc|off|unk|vtbl|vftable|qword|dword|word|byte)_"
-            r"(?:[0-9a-f]*[0-9][0-9a-f]{2,}|[0-9a-f]{6,})(?:$|[^A-Za-z0-9])"
+            r"(?i)(?:^|[^0-9a-z])(?:(?:thunk_fun|vftable|qword|dword|stru|vtbl|word|byte|sub|loc|off|unk|fun|dat|lab|ptr|ext)_"
+            r"(?:[0-9a-f]*[0-9][0-9a-f]{2,}|[0-9a-f]{6,})|"
+            r"(?:hook|patch|detour|trampoline|fn|func|callsite|thunk|stub|sym|addr|offset|rva|va)_"
+            r"(?:[0-9a-f]*[0-9][0-9a-f]{3,}|[0-9a-f]{6,})|"
+            r"undefined(?:1|2|4|8|16))(?:$|[^0-9a-z])"
+        ),
+    ),
+    (
+        "LEAK_HARD:embedded_hex_addr",
+        re.compile(
+            r"(?i)(?:^|[^0-9a-z])[a-z][a-z0-9]*_(?:(?:14|18|00|7ff)[0-9a-f]{5,}|"
+            r"[0-9a-f]*(?:[0-9][0-9a-f]*[a-f]|[a-f][0-9a-f]*[0-9])[0-9a-f]{4,})(?:$|[^0-9a-z])"
         ),
     ),
     (

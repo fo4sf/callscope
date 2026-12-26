@@ -202,6 +202,16 @@ mod tests {
             "Target RVA 0x1000",
             "Target RVA 1000",
             "Symbol sub_1234 failed",
+            "Ghidra fn FUN_140001250",
+            "Ghidra data DAT_140002000",
+            "Ghidra label LAB_140001250",
+            "Ghidra thunk THUNK_FUN_140001250",
+            "Ghidra ptr PTR_140003000",
+            "Ghidra type undefined8",
+            "Hook label hook_140001250",
+            "Hook label MyHook_0x1250",
+            "Custom label MySym_140001250",
+            "Custom hex suffix Custom_1a2b3c",
             "Vtable vtbl_140005000",
             "Analyzed in ghidra script",
             "Exported from IDA Pro database",
@@ -231,6 +241,8 @@ mod tests {
             "InlineDetour5B InlineDetour14B VtableSwap CallsitePatch IatHook",
             "Xdata XdataChained Leaf ExternalModule V2 V5 1.0.0.0",
             "Primary slots: 6, secondary vtables: 1, delta +1",
+            "hook_clean_frame build_20261226 Foo<Bar> Sim::Map<Key, Val>",
+            "undefined behavior note without width suffix",
         ];
 
         for sample in clean_samples {
@@ -271,11 +283,65 @@ mod tests {
     }
 
     #[test]
-    fn adversarial_names_are_sanitized_in_safe_summary() {
+    fn adversarial_names_and_hook_labels_are_sanitized_in_safe_summary() {
         let mut bundle = synthetic_bundle();
         bundle.binary_name = "ghidra_0x140001000_game.exe+0x1234.dll".to_string();
+        bundle.hook_portfolio = Some(reloc::HookPortfolioReport {
+            entries: vec![
+                reloc::HookRelocEntry {
+                    name: "hook_140001250".to_string(),
+                    old_rva: 0x1000,
+                    new_rva: Some(0x2000),
+                    requested_strategy: None,
+                    effective_strategy: None,
+                    verdict: reloc::HookRelocVerdict::VtableSlotShifted {
+                        class_name: "FUN_140001250".to_string(),
+                        old_slot: 2,
+                        new_slot: 3,
+                    },
+                    match_wave: None,
+                    match_confidence: 1.0,
+                    old_audit: None,
+                    new_audit: None,
+                    prologue_diff: None,
+                    vtable_shifts: Vec::new(),
+                    reasons: Vec::new(),
+                },
+                reloc::HookRelocEntry {
+                    name: "MyHook_0x1250".to_string(),
+                    old_rva: 0x1100,
+                    new_rva: Some(0x2100),
+                    requested_strategy: None,
+                    effective_strategy: None,
+                    verdict: reloc::HookRelocVerdict::VtableSlotShifted {
+                        class_name: "DAT_140002000".to_string(),
+                        old_slot: 3,
+                        new_slot: 4,
+                    },
+                    match_wave: None,
+                    match_confidence: 1.0,
+                    old_audit: None,
+                    new_audit: None,
+                    prologue_diff: None,
+                    vtable_shifts: Vec::new(),
+                    reasons: Vec::new(),
+                },
+            ],
+            summary: reloc::HookPortfolioSummary {
+                total: 2,
+                vtable_slot_shifted_count: 2,
+                ..reloc::HookPortfolioSummary::default()
+            },
+        });
         let json = export_safe_summary_json(&bundle);
         let md = export_safe_summary_markdown(&bundle);
+
+        assert!(!json.contains("140001250"));
+        assert!(!json.contains("0x1250"));
+        assert!(!json.contains("DAT_140002000"));
+        assert!(!md.contains("140001250"));
+        assert!(!md.contains("0x1250"));
+        assert!(!md.contains("DAT_140002000"));
 
         assert!(
             check_clean_room_leaks(&json).is_empty(),
@@ -287,6 +353,56 @@ mod tests {
             "leaks in safe md: {:?}",
             check_clean_room_leaks(&md)
         );
+    }
+
+    #[test]
+    fn safe_summary_markdown_wraps_template_class_names_in_backticks() {
+        let mut bundle = synthetic_bundle();
+        bundle.classes.push(ClassInfo {
+            mangled_name: ".?AV?$Foo@VBar@@@@".to_string(),
+            demangled_name: "Foo<Bar>".to_string(),
+            type_descriptor_rva: 0x2000,
+            hierarchy_rva: 0x2100,
+            attributes: 0,
+            bases: Vec::new(),
+            direct_bases: vec!["Sim::Base<int>".to_string()],
+            derived_classes: Vec::new(),
+            vtables: Vec::new(),
+            ctors: Vec::new(),
+            dtors: Vec::new(),
+        });
+        bundle.rtti_summary.class_count = 1;
+        bundle.hook_portfolio = Some(reloc::HookPortfolioReport {
+            entries: vec![reloc::HookRelocEntry {
+                name: "Foo<Bar>::update".to_string(),
+                old_rva: 0x1000,
+                new_rva: Some(0x2000),
+                requested_strategy: None,
+                effective_strategy: None,
+                verdict: reloc::HookRelocVerdict::VtableSlotShifted {
+                    class_name: "Sim::Map<Key, Val>".to_string(),
+                    old_slot: 1,
+                    new_slot: 2,
+                },
+                match_wave: None,
+                match_confidence: 1.0,
+                old_audit: None,
+                new_audit: None,
+                prologue_diff: None,
+                vtable_shifts: Vec::new(),
+                reasons: Vec::new(),
+            }],
+            summary: reloc::HookPortfolioSummary {
+                total: 1,
+                vtable_slot_shifted_count: 1,
+                ..reloc::HookPortfolioSummary::default()
+            },
+        });
+
+        let md = export_safe_summary_markdown(&bundle);
+        assert!(md.contains("| `Foo<Bar>` | `Sim::Base<int>` |"));
+        assert!(md.contains("- `Foo<Bar>::update` (`Sim::Map<Key, Val>`): slot 1 -> 2 (+1)"));
+        assert!(check_clean_room_leaks(&md).is_empty());
     }
 
     #[test]

@@ -1304,6 +1304,15 @@ class TestC2ScopeOdlBridge(unittest.TestCase):
             "Target offset is 0x140001230",
             "Inspect RVA: 14001230",
             "Call into sub_14001230",
+            "Ghidra fn FUN_140001250",
+            "Ghidra data DAT_140002000",
+            "Ghidra label LAB_140001250",
+            "Ghidra thunk THUNK_FUN_140001250",
+            "Ghidra type undefined8",
+            "Hook label hook_140001250",
+            "Hook label MyHook_0x1250",
+            "Custom label MySym_140001250",
+            "Custom suffix Custom_1a2b3c",
             "Prologue: mov rax, [rsp+0x20]",
             "Operand: qword ptr [rcx+18h]",
             "Pattern: 48 89 5C 24 ? 48 83 EC 20",
@@ -1315,6 +1324,12 @@ class TestC2ScopeOdlBridge(unittest.TestCase):
         for sample in bad_samples:
             hits = bridge.check_clean_room_leaks(sample)
             self.assertTrue(hits, msg=f"Leak auditor failed to catch: {sample!r}")
+
+        for leaky_name in ("FUN_140001250", "DAT_140002000", "hook_140001250", "MyHook_0x1250"):
+            self.assertEqual(bridge.sanitize_symbolic_name(leaky_name), "[redacted]")
+
+        for clean_name in ("hook_clean_frame", "Derived::render", "Foo<Bar>", "build_20261226"):
+            self.assertEqual(bridge.sanitize_symbolic_name(clean_name), clean_name)
 
 
 if __name__ == "__main__":

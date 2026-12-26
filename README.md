@@ -59,9 +59,9 @@ flowchart LR
 ## Quick-Start Build Instructions
 
 ### Prerequisites
-- **Rust toolchain** (2021 edition, `cargo` + `rustc`)
-- **Python 3.12** (standard library only — required for `scripts/` and optional `fixtures/build_fixtures.py`)
-- *(Optional, only to regenerate synthetic PE32+ fixtures from C++/ASM source)* `clang`, `clang++`, `lld`/`ld` (`i386pep`), `objdump`, `nm`
+- **Rust toolchain** (2021 edition, `cargo` + `rustc`) — sufficient on Linux or Windows to build `callscope` and run unit tests (`cargo test --workspace --lib`)
+- **Python 3.12** (standard library only — required for `scripts/` and `fixtures/build_fixtures.py`)
+- **Fixture toolchain (required for full `cargo test --workspace` integration & CLI E2E tests on a fresh clone):** `clang`, `clang++`, GNU `binutils` (`ld` with `i386pep`, `objdump`, `nm`)
 
 ### Build Standalone Binary
 
@@ -265,19 +265,19 @@ Runs completely offline with zero retail game binaries. Uses the byte-determinis
 - `fixture_v1.trace.jsonl` (`trace.edge.v1` indirect/virtual trace edges)
 - `fixture_manifest.json` (ground-truth expected addresses and verdicts)
 
+`fixtures/build/` is intentionally gitignored so zero compiled binaries are checked into the repository. On a fresh clone:
+
 ```bash
-# 1. (Optional) Regenerate deterministic Win64 fixtures
+# Option A: Pure unit tests only (no fixtures or clang/binutils required — Linux or Windows)
+cargo test --workspace --lib
+
+# Option B: Full test suite (requires building deterministic Win64 PE32+ fixtures first)
 python3 fixtures/build_fixtures.py
-
-# 2. Full Rust workspace test suite (unit + real-PE integration + CLI E2E)
-cargo test --workspace --offline
-
-# 3. Strict zero-warning lint check across all workspace targets
-cargo clippy --workspace --all-targets --offline -- -D warnings
-
-# 4. Companion Python 3.12 stdlib-only unittest suite
-python3 -m unittest scripts/test_scripts.py -v
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
 ```
+*(In an offline environment with a pre-populated cargo cache, append `--offline` to `cargo` commands.)*
 
 ### Tier 2 — Real-Binary Windows Smoke Tests (Local Machine Only)
 
