@@ -171,37 +171,34 @@ impl<'a> Parser<'a> {
         // Check for `.?AV...`, `.?AU...`, `.?AT...`, `.?AW4...`, `.?BV...`, `.?CV...`, `.?DV...`
         // vs `.?AEAV...` (lvalue ref: `A` + `E` (`__ptr64`) + `A`/`B`/`C`/`D` pointee cv).
         if let Some(b) = self.peek() {
-            match b {
-                b'A' | b'B' | b'C' | b'D' => {
-                    let saved = self.pos;
-                    let quals = self.parse_cv_storage(b);
-                    self.pos += 1;
-                    // Look ahead: is the next byte a tag type (`V`/`U`/`T`/`W`), or a primitive/array?
-                    match self.peek() {
-                        Some(b'V' | b'U' | b'T' | b'W') => {
-                            let (name, kind) = self.parse_tag_type()?;
-                            return Some((format!("{}{name}", quals.format_prefix()), kind));
+            if matches!(b, b'A'..=b'D') {
+                let saved = self.pos;
+                let quals = self.parse_cv_storage(b);
+                self.pos += 1;
+                // Look ahead: is the next byte a tag type (`V`/`U`/`T`/`W`), or a primitive/array?
+                match self.peek() {
+                    Some(b'T'..=b'W') => {
+                        let (name, kind) = self.parse_tag_type()?;
+                        return Some((format!("{}{name}", quals.format_prefix()), kind));
+                    }
+                    Some(b'E' | b'F' | b'I') if b == b'A' => {
+                        // Likely lvalue reference `.?AEAVFoo@@` (x64 `__ptr64` ref).
+                        self.pos = saved;
+                        return self.parse_type();
+                    }
+                    Some(b'A'..=b'D') if b == b'A' => {
+                        // Could be 32-bit lvalue ref `.?AAVFoo@@`!
+                        self.pos = saved;
+                        return self.parse_type();
+                    }
+                    _ => {
+                        // Primitive or qualified built-in type (e.g., `.?AH`, `.?BH`, `.?A_N`, `.?AX`).
+                        if let Some((ty, kind)) = self.parse_type() {
+                            return Some((format!("{}{ty}", quals.format_prefix()), kind));
                         }
-                        Some(b'E' | b'F' | b'I') if b == b'A' => {
-                            // Likely lvalue reference `.?AEAVFoo@@` (x64 `__ptr64` ref).
-                            self.pos = saved;
-                            return self.parse_type();
-                        }
-                        Some(b'A' | b'B' | b'C' | b'D') if b == b'A' => {
-                            // Could be 32-bit lvalue ref `.?AAVFoo@@`!
-                            self.pos = saved;
-                            return self.parse_type();
-                        }
-                        _ => {
-                            // Primitive or qualified built-in type (e.g., `.?AH`, `.?BH`, `.?A_N`, `.?AX`).
-                            if let Some((ty, kind)) = self.parse_type() {
-                                return Some((format!("{}{ty}", quals.format_prefix()), kind));
-                            }
-                            self.pos = saved;
-                        }
+                        self.pos = saved;
                     }
                 }
-                _ => {}
             }
         }
 
@@ -276,10 +273,10 @@ impl<'a> Parser<'a> {
         let b = self.peek()?;
         match b {
             // Tag types (class, struct, union, enum)
-            b'V' | b'U' | b'T' | b'W' => self.parse_tag_type(),
+            b'T'..=b'W' => self.parse_tag_type(),
 
             // Pointers (`P`, `Q` = const ptr, `R` = volatile ptr, `S` = const volatile ptr)
-            b'P' | b'Q' | b'R' | b'S' => {
+            b'P'..=b'S' => {
                 self.pos += 1;
                 let ptr_cv = match b {
                     b'Q' => CvQuals {
@@ -451,7 +448,7 @@ impl<'a> Parser<'a> {
     fn parse_pointer_or_ref_pointee(&mut self) -> Option<(String, TypeKind)> {
         self.skip_ptr_modifiers();
         let cv = match self.peek() {
-            Some(b @ (b'A' | b'B' | b'C' | b'D')) => {
+            Some(b @ b'A'..=b'D') => {
                 self.pos += 1;
                 self.parse_cv_storage(b)
             }
@@ -726,7 +723,7 @@ impl<'a> Parser<'a> {
                     return Some(format!("&{sym}"));
                 }
                 // `$H` / `$I` / `$J` = pointer-to-member constant (best-effort)
-                b'H' | b'I' | b'J' => {
+                b'H'..=b'J' => {
                     let n = self.parse_mangled_number().unwrap_or(0);
                     return Some(format!("{n}"));
                 }
