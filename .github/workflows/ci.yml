@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build fixtures, test workspace, clippy & scripts (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang and binutils for deterministic Win64 PE32+ fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang binutils
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build deterministic Win64 PE32+ test fixtures
+        run: python3 fixtures/build_fixtures.py
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Run Clippy with -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Python companion script tests
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
+
+      - name: Build release binary
+        run: cargo build --release --bin callscope
+
+      - name: Smoke test release binary
+        run: |
+          ./target/release/callscope --version
+          ./target/release/callscope info fixtures/build/fixture_v1.dll --json > /dev/null

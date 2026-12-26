@@ -1,0 +1,400 @@
+# callscope
+
+**`callscope`** is a standalone, clean-room Win64 PE32+ static and hybrid binary analysis toolkit written in pure Rust, paired with zero-dependency Python 3.12 companion scripts for SQLite caching and interoperability with [`NoahBPeterson/c2scope`](https://github.com/NoahBPeterson/c2scope) and [`chaosen3/open-decomp-library`](https://github.com/chaosen3/open-decomp-library) (`odl`).
+
+It recovers `.pdata`/`.xdata` functions (including non-contiguous `UNW_FLAG_CHAININFO` cold chunks and inferred leaf functions), builds static call graphs and cross-references, reconstructs MSVC x64 RTTI class hierarchies and primary/secondary multiple-inheritance vtables, audits inline/vtable/callsite/IAT hook safety, relocates functions and hook portfolios across builds, unwinds Win64 minidumps, merges dynamic runtime call traces, validates Address Library v2/v5 mappings with fail-closed declarative contracts, and exports interactive single-file HTML5 explorers, Graphviz DOT, Mermaid diagrams, and D-PIP-34-clean redacted summaries.
+
+---
+
+## Clean-Room Design Philosophy
+
+`callscope` is intentionally developed and maintained as an **isolated standalone analysis tool**, strictly separated from game-modding repositories:
+
+- **Zero copyrighted binaries in tree:** Offline testing uses only deterministically compiled synthetic Win64 PE32+ DLLs, minidumps, traces, and Address Libraries built from scratch in `fixtures/src/`.
+- **D-PIP-34-clean redacted exports (`--safe-summary-md` / `--safe-summary-json`):** Whenever structural findings, RTTI hierarchies, slot shift deltas, or hook-safety verdicts must be shared in issues, pull requests, or clean-room modding repositories, `callscope export` produces purely symbolic reports stripped of raw RVAs, virtual addresses, `0x...` hex offsets, `.exe+0x`/`.dll+0x` expressions, byte signatures, x86-64 instruction listings, and reverse-engineering tool terms — deterministically verified by `export::check_clean_room_leaks`.
+- **Clean-room C++17 contract guards (`addrlib-check --cpp-out`):** Generated `constexpr` C++17 contract headers emit only symbolic Address Library IDs, class names, and 0-based vtable slot indices (zero raw RVAs, zero hex literals, zero byte dumps).
+- **Zero-leak cross-tool bridge (`scripts/c2scope_odl_bridge.py suggest-tools`):** Emits symbolic placeholders and verified `odl` vocabulary payloads audited fail-closed before output.
+
+---
+
+## Architecture Overview
+
+`callscope` is organized as a 9-crate Rust workspace plus zero-dependency Python 3.12 companion scripts and a deterministic Win64 PE32+ fixture suite:
+
+```mermaid
+flowchart LR
+    PE["pe64\nPE32+, .pdata/.xdata,\nCHAININFO, strings, symbols"] --> GR["graph\niced-x86 call graph,\nxrefs, indirects, ICF"]
+    PE --> RTTI["rtti\nMSVC x64 COL/CHD/vtables,\nMI adjustors, vcall"]
+    GR --> RTTI
+    PE --> HA["hookaudit\n5B/14B detour audit,\nstrategy ranker, sigs"]
+    GR --> HA
+    RTTI --> HA
+    HA --> REL["reloc\n3-wave stripped matcher,\nvtable diffs, hook portfolio"]
+    GR --> TR["trace\nMDMP .pdata/.xdata unwind,\ntrace.edge.v1 merge"]
+    RTTI --> TR
+    HA --> AL["addrlib\nVersionLib v2/v5 validator,\ncontracts, C++17 guards"]
+    REL --> EXP["export\ncallmap.v1, HTML5, DOT,\nMermaid, D-PIP-34 summary"]
+    TR --> EXP
+    AL --> EXP
+    EXP --> CLI["cli\nStandalone callscope binary\n(15 subcommands)"]
+    EXP --> PY1["scripts/callmap_sqlite.py\nIndexed SQLite cache"]
+    EXP --> PY2["scripts/c2scope_odl_bridge.py\nc2scope & odl bridge"]
+```
+
+| Component | Path | Responsibility |
+| :--- | :--- | :--- |
+| **`pe64`** | `crates/pe64` | Pure-Rust Win64 PE32+ parser: sections, standard & delay imports, exports, `DIR64` relocs, `.pdata`/`.xdata` unwind decoder, global `UNW_FLAG_CHAININFO` cold-chunk inversion, EH handler classification (`CxxFrameHandler3`, `CxxFrameHandler4`, `CScopeTable`), ASCII/UTF-16LE string scanner, and multi-format `SymbolTable` overlay loader (`JSON`, `c2builds`, `JSONL`, `CSV`). |
+| **`graph`** | `crates/graph` | Parallel `iced-x86` x86-64 function decoder covering `.pdata` chunks + inferred non-`.pdata` leaves, direct/tail/import call edges with transparent thunk unwrapping, non-IAT indirect call classification (`VtableSlot`, `RipMem`, `RegDirect`, `OtherMem`), RIP-relative data/string/code-addr-taken xrefs, `DIR64` pointer xrefs, intra-function branches, and exact + RIP-masked ICF clustering. |
+| **`rtti`** | `crates/rtti` | MSVC x64 RTTI (`RTTICompleteObjectLocator`, `TypeDescriptor`, `RTTIClassHierarchyDescriptor`, `RTTIBaseClassDescriptor`) scanner, RTTI name demangler, primary & secondary MI vtable recovery, `_purecall` stub detection, `this`-adjustor thunk decoding (`add`/`sub`/`lea rcx` + `jmp`), ctor/dtor identification, per-slot override matrices, and static `VcallResolution` (`ExactLocal`, `HierarchyNarrowed`, `SlotWide`). |
+| **`hookaudit`** | `crates/hookaudit` | Automated hook-site safety auditor: 5-byte `rel32` and 14-byte `abs64` stolen-byte analysis, RIP-relative relocation patching, branch-into-stolen-bytes hazards, `.xdata` prologue overlap/split checks, LTCG non-standard register liveness, hotpatch padding & near code-cave feasibility, ranked strategies (`IatHook`, `VtableSwap`, `CallsitePatch`, `InlineDetour5B`, `InlineDetour14B`), single-callsite audit, and verified-unique masked byte signatures with ICF anchor suggestions. |
+| **`reloc`** | `crates/reloc` | 3-wave stripped/hinted cross-build binary relocation (`ExactAnchor` -> `StructuralFingerprint` -> `CallgraphPropagation`), `InlinedIntoCallers` and `Ambiguous` classification, RTTI vtable slot diffing (`Inserted`, `Removed`, `SlotShifted`, `TargetChanged`), and hook portfolio re-auditing (`Safe`, `PrologueChanged`, `VtableSlotShifted`, `InlinedIntoCallers`, `Ambiguous`, `Unmatched`, `UnsafeOnNewBuild`). |
+| **`trace`** | `crates/trace` | Native Windows `MDMP` minidump parser (`ThreadListStream`, `ModuleListStream`, `MemoryListStream`, `ExceptionStream`, `Memory64ListStream`), true `.pdata`/`.xdata` virtual stack unwinder with call-graph edge verification and rejected stale-pointer diagnostics, plus `trace.edge.v1` JSONL dynamic trace fusion onto the static call graph with runtime RTTI `rcx_col_rva` annotation. |
+| **`addrlib`** | `crates/addrlib` | Address Library v2 (`HEADER_V2` delta-compressed) and v5 (`HEADER_V5` dense `[u32]`) binary reader/writer, PE/`.pdata`/RTTI/vtable cross-validator catching mid-function, out-of-image, duplicate-RVA, non-code, and ICF-aliased IDs, cross-build diffing, fail-closed declarative `callscope.contract.v1` verifier (27 explicit `RefuseStep` codes), and clean-room C++17 `constexpr` guard header emitter. |
+| **`export`** | `crates/export` | Unified `callmap.v1` JSON bundle serializer, Graphviz DOT and Mermaid (`flowchart LR` + `classDiagram`) exporters, self-contained zero-CDN single-file HTML5 explorer (6 interactive tabs + SVG call neighborhood graph), and D-PIP-34 clean-room redacted Markdown/JSON exporter + `check_clean_room_leaks` auditor. |
+| **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all 15 subcommands with both terminal tables and `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
+| **`scripts/`** | `scripts/` | 100% Python 3.12 stdlib companion tools: `callmap_sqlite.py` (indexed SQLite cache + read-only SQL helper), `c2scope_odl_bridge.py` (`c2builds` & `odl/pdb_reader` symbol converters + zero-leak `c2scope`/`odl` diagnostic router), and `test_scripts.py` (`unittest` suite). |
+
+---
+
+## Quick-Start Build Instructions
+
+### Prerequisites
+- **Rust toolchain** (2021 edition, `cargo` + `rustc`)
+- **Python 3.12** (standard library only — required for `scripts/` and optional `fixtures/build_fixtures.py`)
+- *(Optional, only to regenerate synthetic PE32+ fixtures from C++/ASM source)* `clang`, `clang++`, `lld`/`ld` (`i386pep`), `objdump`, `nm`
+
+### Build Standalone Binary
+
+**Linux:**
+```bash
+cargo build --release --bin callscope
+./target/release/callscope --version
+./target/release/callscope --help
+```
+
+**Windows (PowerShell / cmd):**
+```powershell
+cargo build --release --bin callscope
+.\target\release\callscope.exe --version
+.\target\release\callscope.exe --help
+```
+
+*(When building in an offline environment with a pre-populated cargo cache, append `--offline` to `cargo` commands.)*
+
+---
+
+## Global Options & Target Specifiers
+
+Global options are accepted before or after any subcommand:
+
+| Option | Description |
+| :--- | :--- |
+| `--symbols <file>` | Load a symbol overlay file (`JSON` address map, `c2scope` `tools/c2builds/*.json`, JSON array, `JSONL`, or `CSV`/`TSV`). Repeatable. |
+| `--addrlib <versionlib.bin>` | Load an Address Library v2 or v5 binary to enable `id:<N>` target resolution and overlay naming. |
+| `--json` | Emit structured JSON instead of human-readable tables. |
+| `--out <file>` | Write primary output to `<file>` instead of stdout. |
+| `-h`, `--help` | Show top-level or per-subcommand help (`callscope <subcommand> --help`). |
+| `-V`, `--version` | Print `callscope` version. |
+
+Target arguments (`<target>`, `<from>`, `<to>`, `--root`, `--func`, `--hook-targets`) accept any of:
+- **Hex RVA:** `0x1250` or `1250`
+- **Hex VA:** `0x140001250` (auto-subtracts PE `ImageBase`)
+- **Address Library ID:** `id:1001` (when `--addrlib <versionlib.bin>` is supplied)
+- **Symbolic name:** PE export (`entry_alpha`), loaded `--symbols` entry, `dll!import` (`synthetic_host.dll!host_trace_sink`), or RTTI `Class::method` / `Class::slot_N`
+
+---
+
+## Complete 15-Subcommand CLI Reference
+
+### 1. `info` — PE32+, `.pdata`/`.xdata`, RTTI & Call-Graph Overview
+```bash
+callscope info fixtures/build/fixture_v1.dll
+callscope info fixtures/build/fixture_v1.dll --json
+```
+
+### 2. `funcs` — List & Filter Discovered Functions
+Flags: `[--filter <pat>] [--cold-only] [--leaf-only] [--icf-only] [--limit N]`
+```bash
+callscope funcs fixtures/build/fixture_v1.dll --limit 20
+callscope funcs fixtures/build/fixture_v1.dll --cold-only
+callscope funcs fixtures/build/fixture_v1.dll --leaf-only --json
+callscope funcs fixtures/build/fixture_v1.dll --icf-only
+```
+
+### 3. `callers` — Direct Callers, Tail Callers, Callbacks, Pointer Tables & Vtable Slots
+```bash
+callscope callers fixtures/build/fixture_v1.dll leaf_gamma
+callscope callers fixtures/build/fixture_v1.dll --addrlib fixtures/build/fixture_v1.versionlib.bin id:1001
+callscope callers fixtures/build/fixture_v1.dll callback_add --json
+```
+
+### 4. `callees` — BFS Reachable Callees & Indirect/Virtual Call Sites
+Flags: `[--depth N]` (default: `2`)
+```bash
+callscope callees fixtures/build/fixture_v1.dll entry_alpha --depth 3
+callscope callees fixtures/build/fixture_v1.dll dispatch_all --json
+```
+
+### 5. `path` — Shortest Call Paths (Static or Trace-Fused)
+Flags: `[--max-depth N] [--max-paths N] [--trace <trace.jsonl>]`
+```bash
+callscope path fixtures/build/fixture_v1.dll entry_alpha leaf_gamma --max-depth 6 --max-paths 4
+callscope path fixtures/build/fixture_v1.dll invoke_callback callback_add --trace fixtures/build/fixture_v1.trace.jsonl
+```
+
+### 6. `xrefs` — RIP-Relative Code/Data/String & `DIR64` Pointer Cross-References
+Flags: `(<target> | --string <substr>)`
+```bash
+callscope xrefs fixtures/build/fixture_v1.dll --string CALLSCOPE_ANCHOR_ALPHA
+callscope xrefs fixtures/build/fixture_v1.dll callback_add --json
+```
+
+### 7. `rtti` — MSVC x64 Class Hierarchies, Vtables, Adjustors & Override Matrices
+Flags: `[--class <pat>] [--vtable <rva>] [--overrides <class> <slot>] [--subobject-offset <n>]`
+```bash
+callscope rtti fixtures/build/fixture_v1.dll
+callscope rtti fixtures/build/fixture_v1.dll --class Derived
+callscope rtti fixtures/build/fixture_v1.dll --overrides BaseA 3
+callscope rtti fixtures/build/fixture_v1.dll --class Derived --subobject-offset 16 --json
+```
+
+### 8. `vcall` — Resolved Virtual Call Sites & Concrete Candidates
+Flags: `[--slot <byte_off_or_idx>] [--func <target>] [--class <pat>]`
+```bash
+callscope vcall fixtures/build/fixture_v1.dll
+callscope vcall fixtures/build/fixture_v1.dll --func dispatch_local_leaf
+callscope vcall fixtures/build/fixture_v1.dll --slot 0x10 --class LeafDerived --json
+```
+
+### 9. `hook` — Full Hook Safety Audit & Strategy Ranker (or Single-Callsite Audit)
+Flags: `[--callsite]`
+```bash
+callscope hook fixtures/build/fixture_v1.dll hook_clean_frame
+callscope hook fixtures/build/fixture_v1.dll hook_rip_in_prologue --json
+callscope hook fixtures/build/fixture_v1.dll hook_branch_into_prologue
+callscope hook fixtures/build/fixture_v1.dll 0x1268 --callsite
+```
+
+### 10. `sig` — Verified-Unique Masked Signature Emission & IDA Pattern Scanner
+Flags: `(<target> | --scan <pattern>) [--min-len N] [--max-len N]`
+```bash
+callscope sig fixtures/build/fixture_v1.dll hook_clean_frame --min-len 12 --max-len 48
+callscope sig fixtures/build/fixture_v1.dll icf_twin_a --json
+callscope sig fixtures/build/fixture_v1.dll --scan "48 8D 05 ? ? ? ?"
+```
+
+### 11. `reloc` — 3-Wave Cross-Build Relocation, Vtable Diffs & Hook Portfolio Re-Audit
+Flags: `[--hooks <hooks.json>] [--use-exports] [--old-symbols <file>] [--new-symbols <file>]`
+```bash
+callscope reloc fixtures/build/fixture_v1.dll fixtures/build/fixture_v2.dll
+callscope reloc fixtures/build/fixture_v1.dll fixtures/build/fixture_v2.dll --hooks hooks.json --json
+callscope reloc fixtures/build/fixture_v1.dll fixtures/build/fixture_v2.dll --use-exports
+```
+
+Example `hooks.json` schema accepted by `reloc --hooks`, `merge-trace --hooks`, and `export --hooks`:
+```json
+[
+  {
+    "name": "hook_clean_frame",
+    "old_rva": 5424,
+    "strategy": "InlineDetour14B",
+    "expected_vtable_class": null,
+    "expected_slot_index": null
+  }
+]
+```
+
+### 12. `unwind-dump` — True Win64 `.pdata`/`.xdata` Minidump Virtual Stack Unwind
+Flags: `[--thread <tid>]`
+```bash
+callscope unwind-dump fixtures/build/fixture_v1.dll fixtures/build/fixture_v1.dmp
+callscope unwind-dump fixtures/build/fixture_v1.dll fixtures/build/fixture_v1.dmp --addrlib fixtures/build/fixture_v1.versionlib.bin --json
+```
+
+### 13. `merge-trace` — Fuse `trace.edge.v1` Dynamic Edges onto the Static Graph
+Flags: `[--hooks <hooks.json>]`
+```bash
+callscope merge-trace fixtures/build/fixture_v1.dll fixtures/build/fixture_v1.trace.jsonl
+callscope merge-trace fixtures/build/fixture_v1.dll fixtures/build/fixture_v1.trace.jsonl --hooks hooks.json --json
+```
+
+### 14. `addrlib-check` — Validate Address Library v2/v5, Verify Contracts & Emit C++17 Guard
+Flags: `[--contracts <manifest.json>] [--cpp-out <header.hpp>] [--namespace <ns>] [--diff <new_pe> <new_versionlib.bin>]`
+
+Exits non-zero when validation detects errors or any declarative contract refuses.
+```bash
+callscope addrlib-check fixtures/build/fixture_v1.dll fixtures/build/fixture_v1.versionlib.bin
+callscope addrlib-check fixtures/build/fixture_v1.dll fixtures/build/fixture_v1_v2fmt.versionlib.bin --json
+callscope addrlib-check fixtures/build/fixture_v1.dll fixtures/build/fixture_v1.versionlib.bin \
+  --contracts contracts.json --cpp-out generated_guards.hpp --namespace callscope_guards
+```
+
+### 15. `export` — One-Shot Bundle, Interactive HTML5, DOT, Mermaid & Clean-Room Safe Summary
+Output flags: `--bundle <out.json>`, `--html <out.html>`, `--dot <out.dot>`, `--mermaid-calls <out.mmd>`, `--mermaid-rtti <out.mmd>`, `--safe-summary-md <out.md>`, `--safe-summary-json <out.json>`
+
+Enrichment & diagram flags: `--root <target>`, `--depth N` (default: `3`), `--max-nodes N`, `--class <pat>`, `--hook-targets <t1,t2,...>`, `--reloc-with <new_pe>`, `--use-exports`, `--hooks <hooks.json>`, `--dump <dump.dmp>`, `--trace <trace.jsonl>`, `--contracts <manifest.json>`
+
+```bash
+callscope export fixtures/build/fixture_v1.dll \
+  --addrlib fixtures/build/fixture_v1.versionlib.bin \
+  --bundle out/fixture_v1.callmap.json \
+  --html out/fixture_v1.explorer.html \
+  --dot out/fixture_v1.calls.dot \
+  --mermaid-calls out/fixture_v1.calls.mmd \
+  --mermaid-rtti out/fixture_v1.rtti.mmd \
+  --safe-summary-md out/fixture_v1.safe_summary.md \
+  --safe-summary-json out/fixture_v1.safe_summary.json \
+  --root entry_alpha --depth 3 \
+  --hook-targets hook_clean_frame,hook_rip_in_prologue,hook_short_leaf \
+  --reloc-with fixtures/build/fixture_v2.dll \
+  --dump fixtures/build/fixture_v1.dmp \
+  --trace fixtures/build/fixture_v1.trace.jsonl
+```
+
+---
+
+## 3-Tier Testing Playbook
+
+### Tier 1 — Zero-Game-Files Offline CI (Linux & Windows)
+
+Runs completely offline with zero retail game binaries. Uses the byte-deterministic Win64 PE32+ fixture suite in `fixtures/build/` (built via `python3 fixtures/build_fixtures.py`):
+- `synthetic_host.dll` (IAT import target)
+- `fixture_v1.dll` & `fixture_v2.dll` (PE32+ AMD64 DLLs with `.pdata`, `.xdata`, `UNW_FLAG_CHAININFO` cold chunks, MSVC x64 MI RTTI + `-16` `this`-adjustors + `_purecall` slots, v1->v2 primary vtable expansion `6 -> 7` slots (`compute` shifted slot `2 -> 3`), force-inlined `mid_beta`, ICF twins, non-`.pdata` leaf, hook-safety edge cases, ASCII/UTF-16LE strings)
+- `fixture_v1.versionlib.bin` (Address Library v5), `fixture_v1_v2fmt.versionlib.bin` (Address Library v2), `fixture_v1_bad.versionlib.bin` (planted faults)
+- `fixture_v1.dmp` (Win64 `MDMP` with 3 real stack frames + 1 planted stale return pointer)
+- `fixture_v1.trace.jsonl` (`trace.edge.v1` indirect/virtual trace edges)
+- `fixture_manifest.json` (ground-truth expected addresses and verdicts)
+
+```bash
+# 1. (Optional) Regenerate deterministic Win64 fixtures
+python3 fixtures/build_fixtures.py
+
+# 2. Full Rust workspace test suite (unit + real-PE integration + CLI E2E)
+cargo test --workspace --offline
+
+# 3. Strict zero-warning lint check across all workspace targets
+cargo clippy --workspace --all-targets --offline -- -D warnings
+
+# 4. Companion Python 3.12 stdlib-only unittest suite
+python3 -m unittest scripts/test_scripts.py -v
+```
+
+### Tier 2 — Real-Binary Windows Smoke Tests (Local Machine Only)
+
+Run locally on a Windows machine containing target Win64 binaries, crash minidumps, and Address Library files (never commit proprietary binaries, raw `.dmp` files, or raw bundles to clean-room repositories):
+
+```powershell
+# 1. Target Win64 executable overview + Address Library validation (v5 or v2)
+.\target\release\callscope.exe info "C:\Targets\TargetApp\TargetApp.exe"
+.\target\release\callscope.exe addrlib-check "C:\Targets\TargetApp\TargetApp.exe" "C:\Targets\TargetApp\Plugins\versionlib.bin"
+
+# 2. RTTI class hierarchy and virtual call resolution inspection
+.\target\release\callscope.exe rtti "C:\Targets\TargetApp\TargetApp.exe" --class BaseObject
+.\target\release\callscope.exe vcall "C:\Targets\TargetApp\TargetApp.exe" --class DerivedEntity
+
+# 3. Real crash minidump virtual stack unwind (with Address Library symbol resolution)
+.\target\release\callscope.exe unwind-dump "C:\Targets\TargetApp\TargetApp.exe" "C:\CrashLogs\crash.dmp" `
+  --addrlib "C:\Targets\TargetApp\Plugins\versionlib.bin"
+
+# 4. MSVC c2.dll analysis with public PDB S_PUB32 overlay converted from c2scope
+python scripts/c2scope_odl_bridge.py from-c2build path\to\c2scope\tools\c2builds\19.29.30159-x64.json --pdb-only --out c2_1929_symbols.json
+.\target\release\callscope.exe info "C:\BuildTools\c2.dll" --symbols c2_1929_symbols.json
+.\target\release\callscope.exe callees "C:\BuildTools\c2.dll" @Color@4 --symbols c2_1929_symbols.json --depth 2
+
+# 5. Export local SQLite cache + shareable D-PIP-34-clean summary
+.\target\release\callscope.exe export "C:\Targets\TargetApp\TargetApp.exe" `
+  --bundle local_cache\target_app.callmap.json `
+  --html local_cache\target_app.explorer.html `
+  --safe-summary-md shareable\target_app_safe_summary.md `
+  --safe-summary-json shareable\target_app_safe_summary.json
+python scripts/callmap_sqlite.py ingest local_cache\target_app.callmap.json --db local_cache\target_app.sqlite3
+```
+
+### Tier 3 — Cross-Build Patch Relocation Test
+
+When a target binary or compiler updates from build `N` to build `N+1`:
+
+```powershell
+# 1. Stripped 3-wave relocation + RTTI vtable slot diff + hook portfolio re-audit
+.\target\release\callscope.exe reloc old\TargetApp.exe new\TargetApp.exe `
+  --hooks my_plugin_hooks.json --json --out local_cache\reloc_report.json
+
+# 2. Diff Address Libraries across builds and run fail-closed declarative contracts on new build
+.\target\release\callscope.exe addrlib-check old\TargetApp.exe old\versionlib.bin `
+  --diff new\TargetApp.exe new\versionlib.bin --json --out local_cache\addrlib_diff.json
+
+.\target\release\callscope.exe addrlib-check new\TargetApp.exe new\versionlib.bin `
+  --contracts plugin_contracts.json `
+  --cpp-out include\plugin_contract_guards.hpp --namespace plugin_guards
+
+# 3. Export D-PIP-34-clean Markdown report summarizing slot shifts and portfolio verdicts
+.\target\release\callscope.exe export old\TargetApp.exe `
+  --reloc-with new\TargetApp.exe --hooks my_plugin_hooks.json `
+  --safe-summary-md shareable\patch_migration_summary.md
+```
+
+Check exit status after `addrlib-check --contracts`: a non-zero exit code indicates a fail-closed contract refusal (e.g., shifted vtable slot, broken prologue invariant, or non-unique signature) before shipping plugin updates.
+
+---
+
+## Companion Python Tools (`scripts/`)
+
+Both scripts use **100% Python 3.12 standard library** with zero third-party dependencies.
+
+### 1. Indexed SQLite Cache — `scripts/callmap_sqlite.py`
+
+Ingests any `callmap.v1` JSON bundle into a normalized, B-tree-indexed SQLite database (`meta`, `symbols`, `functions`, `call_edges`, `indirect_calls`, `classes`, `vtables`, `vtable_slots`, `vcall_resolutions`, `hook_audits`, `strings`) for fast repeated queries on massive binaries:
+
+```bash
+# Ingest a callmap.v1 bundle
+python3 scripts/callmap_sqlite.py ingest out/fixture_v1.callmap.json --db out/callmap.sqlite3
+
+# Summary statistics
+python3 scripts/callmap_sqlite.py stats --db out/callmap.sqlite3 [--json]
+
+# Search across functions, RTTI classes, and string xrefs
+python3 scripts/callmap_sqlite.py search Derived --db out/callmap.sqlite3 --limit 25 [--json]
+
+# Callers (direct/tail/import edges + vtable slots + resolved vcall sites)
+python3 scripts/callmap_sqlite.py callers leaf_gamma --db out/callmap.sqlite3 [--json]
+
+# Callees (BFS up to --depth N + indirect sites + resolved vcalls)
+python3 scripts/callmap_sqlite.py callees entry_alpha --depth 2 --db out/callmap.sqlite3 [--json]
+
+# Class hierarchy & primary/secondary vtable slots
+python3 scripts/callmap_sqlite.py class Derived --db out/callmap.sqlite3 [--json]
+
+# Hook audits filtered by verdict (Safe | Caution | Unsafe | NotApplicable)
+python3 scripts/callmap_sqlite.py hooks --verdict Caution --db out/callmap.sqlite3 [--json]
+
+# Read-only ad-hoc SQL queries (enforced via uri=True mode=ro + PRAGMA query_only + SQLite authorizer)
+python3 scripts/callmap_sqlite.py sql "SELECT display_name, size_bytes FROM functions WHERE has_cold_chunks = 1" --db out/callmap.sqlite3 [--json]
+```
+
+### 2. Clean-Room `c2scope` & `open-decomp-library` Bridge — `scripts/c2scope_odl_bridge.py`
+
+Connects `callscope`, `NoahBPeterson/c2scope`, and `chaosen3/open-decomp-library` (`odl`) while keeping raw addresses and build provenance cleanly separated:
+
+```bash
+# Convert c2scope/tools/c2builds/*.json public PDB S_PUB32 entries to callscope --symbols JSON
+# (writes build provenance separately to <out_stem>.provenance.json)
+python3 scripts/c2scope_odl_bridge.py from-c2build c2scope/tools/c2builds/19.29.30159-x64.json \
+  --pdb-only --out c2_1929_symbols.json
+
+# Convert odl/pdb_reader.py exported symbol JSON to callscope --symbols JSON
+# (normalizes VA -> RVA, strips local host paths in sidecar provenance JSON)
+python3 scripts/c2scope_odl_bridge.py from-odl-pdb pdb_symbols.json \
+  --out odl_symbols.json [--include-globals]
+
+# Emit a strictly zero-leak diagnostic summary + tailored c2scope CLI commands
+# (calleesum.py, inlinefind.py, ehinfo64.py, xdata.py, neartriage.py, ncolsim.py)
+# + zero-leak ODL `find_fix` query payload (fail-closed verified against D-PIP-34 & ODL guards)
+python3 scripts/c2scope_odl_bridge.py suggest-tools out/fixture_v1.callmap.json \
+  --func hook_chained_cold --toolchain x64/msvc-19.29 [--json]
+```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).

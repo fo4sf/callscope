@@ -1,0 +1,403 @@
+//! Unified `callmap.v1` JSON bundle, Graphviz DOT & Mermaid diagram exporters,
+//! self-contained dark-mode single-file HTML5 explorer, and D-PIP-34 clean-room
+//! redacted summary exporter for `callscope`.
+
+pub mod bundle;
+pub mod diagrams;
+pub mod html;
+pub mod safe_summary;
+
+pub use bundle::{CallMapBundle, ExportFunction, CALLMAP_SCHEMA_V1};
+pub use diagrams::{export_dot, export_mermaid_calls, export_mermaid_rtti, DiagramOptions};
+pub use html::{escape_html, escape_json_for_html, export_html};
+pub use safe_summary::{
+    check_clean_room_leaks, export_safe_summary_json, export_safe_summary_markdown,
+    SafeAddrLibSummary, SafeClassSummary, SafeContractSummary, SafeHookAuditSummary,
+    SafeHookPortfolioSummary, SafeMergedTraceSummary, SafePortfolioSlotShift, SafeRelocSummary,
+    SafeRttiSummary, SafeSecondaryVtableSummary, SafeStructureMetrics, SafeSummaryReport,
+    SafeUnwindSummary, SafeVtableSlotShift, SAFE_SUMMARY_SCHEMA_V1,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use graph::{CallEdge, CallGraphSummary, CallKind, ResolvedImport};
+    use pe64::{AddrRange, EhKind, PeSummary};
+    use rtti::{BaseClassInfo, ClassInfo, Pmd, RttiIndex, RttiSummary, VtableInfo, VtableSlot, CHD_MULTINH};
+
+    use super::*;
+
+    fn synthetic_bundle() -> CallMapBundle {
+        let mut symbols = BTreeMap::new();
+        symbols.insert(0x1000, "alpha_entry".to_string());
+        symbols.insert(0x1100, "beta_mid".to_string());
+        symbols.insert(0x1200, "gamma_tail".to_string());
+
+        CallMapBundle {
+            schema: CALLMAP_SCHEMA_V1.to_string(),
+            binary_name: "synthetic_test.dll".to_string(),
+            pe_summary: PeSummary {
+                image_base: 0x1_4000_0000,
+                size_of_image: 0x8000,
+                entry_point_rva: 0x1000,
+                timestamp: 0,
+                section_count: 4,
+                import_count: 1,
+                export_count: 3,
+                reloc_dir64_count: 2,
+                runtime_function_count: 3,
+                function_count: 3,
+                chained_chunk_count: 0,
+                string_count: 1,
+            },
+            image_base: 0x1_4000_0000,
+            symbols,
+            graph_summary: CallGraphSummary {
+                function_count: 3,
+                pdata_function_count: 3,
+                inferred_leaf_count: 0,
+                cold_chunk_function_count: 0,
+                thunk_count: 0,
+                call_edge_count: 3,
+                direct_call_count: 1,
+                tail_call_count: 1,
+                import_call_count: 1,
+                indirect_call_count: 0,
+                vtable_slot_call_count: 0,
+                data_xref_count: 1,
+                string_xref_count: 1,
+                code_addr_taken_count: 0,
+                data_ptr_xref_count: 0,
+                icf_group_count: 0,
+                masked_icf_group_count: 0,
+            },
+            rtti_summary: RttiSummary {
+                class_count: 0,
+                vtable_count: 0,
+                primary_vtable_count: 0,
+                secondary_vtable_count: 0,
+                total_slot_count: 0,
+                pure_stub_slot_count: 0,
+                adjustor_thunk_slot_count: 0,
+                mi_class_count: 0,
+                vi_class_count: 0,
+                ctor_count: 0,
+                dtor_count: 0,
+                vcall_count: 0,
+                exact_local_vcall_count: 0,
+                hierarchy_narrowed_vcall_count: 0,
+                slot_wide_vcall_count: 0,
+            },
+            functions: vec![
+                ExportFunction {
+                    primary_rva: 0x1000,
+                    name: Some("alpha_entry".to_string()),
+                    chunks: vec![AddrRange::new(0x1000, 0x1040)],
+                    size_bytes: 0x40,
+                    insn_count: 12,
+                    is_leaf_inferred: false,
+                    is_thunk: false,
+                    has_cold_chunks: false,
+                    icf_group_id: None,
+                    prolog_size: 8,
+                    stack_alloc_bytes: 40,
+                    has_ehandler: false,
+                    eh_kind: EhKind::None,
+                    callers_count: 0,
+                    callees_count: 2,
+                    strings: vec!["HELLO_WORLD".to_string()],
+                },
+                ExportFunction {
+                    primary_rva: 0x1100,
+                    name: Some("beta_mid".to_string()),
+                    chunks: vec![AddrRange::new(0x1100, 0x1130)],
+                    size_bytes: 0x30,
+                    insn_count: 9,
+                    is_leaf_inferred: false,
+                    is_thunk: false,
+                    has_cold_chunks: false,
+                    icf_group_id: None,
+                    prolog_size: 4,
+                    stack_alloc_bytes: 32,
+                    has_ehandler: false,
+                    eh_kind: EhKind::None,
+                    callers_count: 1,
+                    callees_count: 1,
+                    strings: Vec::new(),
+                },
+                ExportFunction {
+                    primary_rva: 0x1200,
+                    name: Some("gamma_tail".to_string()),
+                    chunks: vec![AddrRange::new(0x1200, 0x1220)],
+                    size_bytes: 0x20,
+                    insn_count: 5,
+                    is_leaf_inferred: false,
+                    is_thunk: false,
+                    has_cold_chunks: false,
+                    icf_group_id: None,
+                    prolog_size: 0,
+                    stack_alloc_bytes: 0,
+                    has_ehandler: false,
+                    eh_kind: EhKind::None,
+                    callers_count: 1,
+                    callees_count: 0,
+                    strings: Vec::new(),
+                },
+            ],
+            call_edges: vec![
+                CallEdge {
+                    caller_rva: 0x1000,
+                    site_rva: 0x1010,
+                    raw_target_rva: 0x1100,
+                    callee_rva: 0x1100,
+                    kind: CallKind::DirectCall,
+                    via_thunk: false,
+                    import: None,
+                },
+                CallEdge {
+                    caller_rva: 0x1000,
+                    site_rva: 0x1020,
+                    raw_target_rva: 0x3000,
+                    callee_rva: 0x3000,
+                    kind: CallKind::ImportCall,
+                    via_thunk: false,
+                    import: Some(ResolvedImport {
+                        iat_rva: 0x3000,
+                        dll: "host.dll".to_string(),
+                        name: Some("trace_sink".to_string()),
+                        ordinal: None,
+                    }),
+                },
+                CallEdge {
+                    caller_rva: 0x1100,
+                    site_rva: 0x1125,
+                    raw_target_rva: 0x1200,
+                    callee_rva: 0x1200,
+                    kind: CallKind::TailCall,
+                    via_thunk: false,
+                    import: None,
+                },
+            ],
+            indirect_calls: Vec::new(),
+            classes: Vec::new(),
+            vtables: Vec::new(),
+            vcall_resolutions: Vec::new(),
+            hook_audits: Vec::new(),
+            reloc: None,
+            hook_portfolio: None,
+            unwind: None,
+            merged_trace: None,
+            addrlib_validation: None,
+            contract_report: None,
+        }
+    }
+
+    #[test]
+    fn clean_room_leak_detector_catches_all_prohibited_patterns() {
+        let leaky_samples = [
+            "Crash at game.exe+0x1234",
+            "Offset helper.dll+0x1A2B in handler",
+            "Preferred base 0x140001000",
+            "Target RVA 0x1000",
+            "Target RVA 1000",
+            "Symbol sub_1234 failed",
+            "Vtable vtbl_140005000",
+            "Analyzed in ghidra script",
+            "Exported from IDA Pro database",
+            "Run ida64 batch analysis",
+            "Output from decompiler pass",
+            "Read disassembly listing",
+            "Pattern: 48 8D 05 ? ? ? ?",
+            "Bytes: 53 56 57 48 83 EC 20",
+            "Padding: cc cc cc cc",
+            "Insn: mov rax, [rcx+16]",
+            "Insn: push rbx; sub rsp, 32",
+            "Insn: call qword ptr [rax+16]",
+            "Insn: lea rcx, [rip+16]",
+        ];
+
+        for sample in leaky_samples {
+            let hits = check_clean_room_leaks(sample);
+            assert!(
+                !hits.is_empty(),
+                "expected check_clean_room_leaks to catch: {sample:?}"
+            );
+        }
+
+        let clean_samples = [
+            "fixture_v1.dll validation candidate BaseA Derived LeafDerived",
+            "SlotShifted Safe Caution Unsafe NotApplicable CxxFrameHandler4",
+            "InlineDetour5B InlineDetour14B VtableSwap CallsitePatch IatHook",
+            "Xdata XdataChained Leaf ExternalModule V2 V5 1.0.0.0",
+            "Primary slots: 6, secondary vtables: 1, delta +1",
+        ];
+
+        for sample in clean_samples {
+            let hits = check_clean_room_leaks(sample);
+            assert!(
+                hits.is_empty(),
+                "unexpected false positive on clean text {sample:?}: {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_escaping_blocks_script_tag_breakout_and_preserves_json_roundtrip() {
+        let mut bundle = synthetic_bundle();
+        bundle.binary_name = "evil</script><img src=x onerror=alert(1)>.dll".to_string();
+        bundle.functions[0]
+            .strings
+            .push("</script><!-- inject --> & \u{2028}\u{2029}".to_string());
+
+        let html = export_html(&bundle);
+        let marker = "<script id=\"callmap-data\" type=\"application/json\">";
+        let start = html.find(marker).expect("embedded json script start") + marker.len();
+        let end = html[start..]
+            .find("</script>")
+            .expect("embedded json script close")
+            + start;
+        let embedded = &html[start..end];
+
+        assert!(!embedded.contains("</script>"));
+        assert!(!embedded.contains('<'));
+        assert!(!embedded.contains('>'));
+        assert!(!html.contains("<img src=x"));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+
+        let decoded = CallMapBundle::from_json(embedded).expect("valid embedded CallMapBundle JSON");
+        assert_eq!(decoded, bundle);
+    }
+
+    #[test]
+    fn adversarial_names_are_sanitized_in_safe_summary() {
+        let mut bundle = synthetic_bundle();
+        bundle.binary_name = "ghidra_0x140001000_game.exe+0x1234.dll".to_string();
+        let json = export_safe_summary_json(&bundle);
+        let md = export_safe_summary_markdown(&bundle);
+
+        assert!(
+            check_clean_room_leaks(&json).is_empty(),
+            "leaks in safe json: {:?}",
+            check_clean_room_leaks(&json)
+        );
+        assert!(
+            check_clean_room_leaks(&md).is_empty(),
+            "leaks in safe md: {:?}",
+            check_clean_room_leaks(&md)
+        );
+    }
+
+    #[test]
+    fn neighborhood_diagram_filters_by_depth_and_styles_edges() {
+        let bundle = synthetic_bundle();
+
+        let opts = DiagramOptions::neighborhood(0x1000, 1);
+        let dot = export_dot(&bundle, &opts);
+        assert!(dot.contains("digraph callscope"));
+        assert!(dot.contains("alpha_entry"));
+        assert!(dot.contains("beta_mid"));
+        assert!(dot.contains("host.dll!trace_sink"));
+        assert!(!dot.contains("gamma_tail"), "depth 1 from alpha should omit gamma_tail");
+
+        let full_dot = export_dot(&bundle, &DiagramOptions::full());
+        assert!(full_dot.contains("gamma_tail"));
+        assert!(full_dot.contains("style=dashed"));
+        assert!(full_dot.contains("shape=box"));
+
+        let mmd = export_mermaid_calls(&bundle, &DiagramOptions::full());
+        assert!(mmd.starts_with("flowchart LR\n"));
+        assert!(mmd.contains("n_1000[\"alpha_entry\"]"));
+        assert!(mmd.contains("-.->|tail|"));
+        assert!(mmd.contains("-->|iat|"));
+    }
+
+    #[test]
+    fn mermaid_rtti_handles_clean_and_namespaced_classes() {
+        let rtti_json = serde_json::to_string(&serde_json::json!({
+            "classes": [
+                ClassInfo {
+                    mangled_name: ".?AVEntityBase@Sim@@".to_string(),
+                    demangled_name: "Sim::EntityBase".to_string(),
+                    type_descriptor_rva: 0x2000,
+                    hierarchy_rva: 0x2100,
+                    attributes: 0,
+                    bases: vec![BaseClassInfo {
+                        mangled_name: ".?AVEntityBase@Sim@@".to_string(),
+                        demangled_name: "Sim::EntityBase".to_string(),
+                        type_descriptor_rva: 0x2000,
+                        num_contained_bases: 0,
+                        pmd: Pmd { mdisp: 0, pdisp: -1, vdisp: 0 },
+                        attributes: 0,
+                        hierarchy_rva: Some(0x2100),
+                    }],
+                    direct_bases: Vec::new(),
+                    derived_classes: vec!["DerivedEntity".to_string()],
+                    vtables: vec![VtableInfo {
+                        class_name: "Sim::EntityBase".to_string(),
+                        mangled_class_name: ".?AVEntityBase@Sim@@".to_string(),
+                        vtable_rva: 0x2200,
+                        col_rva: 0x2180,
+                        subobject_offset: 0,
+                        cd_offset: 0,
+                        is_primary: true,
+                        base_subobject: None,
+                        slots: vec![VtableSlot {
+                            index: 0,
+                            byte_offset: 0,
+                            func_rva: 0x1000,
+                            is_pure_stub: false,
+                            adjustor_delta: None,
+                            resolved_target_rva: 0x1000,
+                        }],
+                    }],
+                    ctors: Vec::new(),
+                    dtors: Vec::new(),
+                },
+                ClassInfo {
+                    mangled_name: ".?AVDerivedEntity@@".to_string(),
+                    demangled_name: "DerivedEntity".to_string(),
+                    type_descriptor_rva: 0x2300,
+                    hierarchy_rva: 0x2400,
+                    attributes: CHD_MULTINH,
+                    bases: vec![
+                        BaseClassInfo {
+                            mangled_name: ".?AVDerivedEntity@@".to_string(),
+                            demangled_name: "DerivedEntity".to_string(),
+                            type_descriptor_rva: 0x2300,
+                            num_contained_bases: 1,
+                            pmd: Pmd { mdisp: 0, pdisp: -1, vdisp: 0 },
+                            attributes: 0,
+                            hierarchy_rva: Some(0x2400),
+                        },
+                        BaseClassInfo {
+                            mangled_name: ".?AVEntityBase@Sim@@".to_string(),
+                            demangled_name: "Sim::EntityBase".to_string(),
+                            type_descriptor_rva: 0x2000,
+                            num_contained_bases: 0,
+                            pmd: Pmd { mdisp: 0, pdisp: -1, vdisp: 0 },
+                            attributes: 0,
+                            hierarchy_rva: Some(0x2100),
+                        },
+                    ],
+                    direct_bases: vec!["Sim::EntityBase".to_string()],
+                    derived_classes: Vec::new(),
+                    vtables: Vec::new(),
+                    ctors: vec![0x1050],
+                    dtors: Vec::new(),
+                }
+            ],
+            "vtables": [],
+            "vcall_resolutions": []
+        }))
+        .unwrap();
+
+        let idx = RttiIndex::from_json(&rtti_json).unwrap();
+        let mmd = export_mermaid_rtti(&idx, None);
+        assert!(mmd.starts_with("classDiagram\n"));
+        assert!(mmd.contains("class Sim__EntityBase[\"Sim::EntityBase\"]"));
+        assert!(mmd.contains("Sim__EntityBase <|-- DerivedEntity"));
+        assert!(mmd.contains("note for DerivedEntity \"MI:"));
+    }
+}

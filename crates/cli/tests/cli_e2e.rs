@@ -1,0 +1,1340 @@
+//! End-to-end integration tests invoking the compiled `callscope` binary across all 15
+//! subcommands against the deterministic Win64 PE32+ fixture suite.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use addrlib::{
+    AddrLib, AddrLibFormat, ClassContract, ContractManifest, FunctionContract, SlotExpectation,
+};
+use export::{check_clean_room_leaks, CallMapBundle, CALLMAP_SCHEMA_V1, SAFE_SUMMARY_SCHEMA_V1};
+use hookaudit::StrategyKind;
+use reloc::HookSpec;
+use serde_json::{json, Value};
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_callscope")
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("crates/")
+        .parent()
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn fixture(name: &str) -> PathBuf {
+    workspace_root().join("fixtures").join("build").join(name)
+}
+
+fn load_manifest() -> Value {
+    let raw = fs::read_to_string(fixture("fixture_manifest.json"))
+        .expect("fixture_manifest.json must exist");
+    serde_json::from_str(&raw).expect("valid fixture_manifest.json")
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "callscope_cli_e2e_{}_{}_{}",
+        std::process::id(),
+        n,
+        label
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn run_cli<I, S>(args: I) -> Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    Command::new(bin_path())
+        .args(args)
+        .output()
+        .expect("failed to spawn callscope binary")
+}
+
+fn assert_ok(out: &Output, ctx: &str) -> String {
+    assert!(
+        out.status.success(),
+        "{ctx} failed (status {:?})\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout.clone()).expect("UTF-8 stdout")
+}
+
+fn assert_json_ok(out: &Output, ctx: &str) -> Value {
+    let stdout = assert_ok(out, ctx);
+    serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("{ctx}: invalid JSON ({e})\nstdout:\n{stdout}");
+    })
+}
+
+fn write_internal_symbols_file(dir: &Path, manifest: &Value, version: &str) -> PathBuf {
+    let syms = manifest[version]["internal_symbols"]
+        .as_object()
+        .expect("internal_symbols object");
+    let mut map = serde_json::Map::new();
+    for (name, rva) in syms {
+        let rva_u64 = rva.as_u64().expect("rva u64");
+        map.insert(format!("0x{rva_u64:x}"), Value::String(name.clone()));
+    }
+    let path = dir.join(format!("symbols_{version}.json"));
+    fs::write(&path, serde_json::to_string_pretty(&map).unwrap()).expect("write symbols");
+    path
+}
+
+fn manifest_rva(manifest: &Value, version: &str, group: &str, name: &str) -> u32 {
+    manifest[version][group][name]
+        .as_u64()
+        .unwrap_or_else(|| panic!("missing manifest[{version}][{group}][{name}]")) as u32
+}
+
+// ============================================================================
+// Help, Version, Global Options, Target Resolution, and Error Exit Codes
+// ============================================================================
+
+#[test]
+fn help_version_and_error_exit_codes() {
+    let v = assert_ok(&run_cli(["--version"]), "--version");
+    assert!(v.contains("callscope 0.1.0"), "unexpected version: {v}");
+
+    let h = assert_ok(&run_cli(["--help"]), "--help");
+    for sub in [
+        "info",
+        "funcs",
+        "callers",
+        "callees",
+        "path",
+        "xrefs",
+        "rtti",
+        "vcall",
+        "hook",
+        "sig",
+        "reloc",
+        "unwind-dump",
+        "merge-trace",
+        "addrlib-check",
+        "export",
+    ] {
+        assert!(h.contains(sub), "help missing subcommand `{sub}`");
+        let sub_h = assert_ok(&run_cli([sub, "--help"]), &format!("{sub} --help"));
+        assert!(
+            sub_h.contains(sub),
+            "`{sub} --help` should mention `{sub}`: {sub_h}"
+        );
+    }
+
+    // No args -> non-zero exit
+    let no_args = run_cli::<[&str; 0], &str>([]);
+    assert!(!no_args.status.success());
+
+    // Unknown subcommand -> non-zero exit
+    let bad_sub = run_cli(["bogus-subcmd"]);
+    assert!(!bad_sub.status.success());
+
+    // `id:1001` without --addrlib -> non-zero exit with helpful hint
+    let no_lib = run_cli([
+        "callers",
+        fixture("fixture_v1.dll").to_str().unwrap(),
+        "id:1001",
+    ]);
+    assert!(!no_lib.status.success());
+    let stderr = String::from_utf8_lossy(&no_lib.stderr);
+    assert!(
+        stderr.contains("--addrlib"),
+        "expected --addrlib hint, got: {stderr}"
+    );
+
+    // Invalid IDA byte pattern -> non-zero exit
+    let bad_pat = run_cli([
+        "sig",
+        fixture("fixture_v1.dll").to_str().unwrap(),
+        "--scan",
+        "ZZ GG",
+    ]);
+    assert!(!bad_pat.status.success());
+}
+
+#[test]
+fn target_resolution_hex_va_addrlib_symbol_and_out_file() {
+    let manifest = load_manifest();
+    let dir = temp_dir("target_resolve");
+    let v1 = fixture("fixture_v1.dll");
+    let v5_lib = fixture("fixture_v1.versionlib.bin");
+    let v2_lib = fixture("fixture_v1_v2fmt.versionlib.bin");
+    let sym_file = write_internal_symbols_file(&dir, &manifest, "v1");
+
+    let entry_alpha_rva = manifest_rva(&manifest, "v1", "exports", "entry_alpha");
+    let image_base = manifest["image_base"].as_u64().unwrap();
+    let entry_alpha_va = image_base + u64::from(entry_alpha_rva);
+
+    // 1. Hex RVA with 0x prefix
+    let j1 = assert_json_ok(
+        &run_cli([
+            "--json",
+            "callers",
+            v1.to_str().unwrap(),
+            &format!("0x{entry_alpha_rva:x}"),
+        ]),
+        "hex 0x RVA",
+    );
+    assert_eq!(j1["target_rva"].as_u64(), Some(u64::from(entry_alpha_rva)));
+
+    // 2. Bare hex RVA without 0x prefix
+    let j2 = assert_json_ok(
+        &run_cli([
+            "callers",
+            v1.to_str().unwrap(),
+            &format!("{entry_alpha_rva:x}"),
+            "--json",
+        ]),
+        "bare hex RVA",
+    );
+    assert_eq!(j2["target_rva"].as_u64(), Some(u64::from(entry_alpha_rva)));
+
+    // 3. Hex VA auto-subtracting ImageBase
+    let j3 = assert_json_ok(
+        &run_cli([
+            "callers",
+            v1.to_str().unwrap(),
+            &format!("0x{entry_alpha_va:x}"),
+            "--json",
+        ]),
+        "hex VA",
+    );
+    assert_eq!(j3["target_rva"].as_u64(), Some(u64::from(entry_alpha_rva)));
+
+    // 4. Address Library ID id:1001 with v5 AND v2 format files
+    for (label, lib_path) in [("v5", &v5_lib), ("v2", &v2_lib)] {
+        let j = assert_json_ok(
+            &run_cli([
+                "--addrlib",
+                lib_path.to_str().unwrap(),
+                "--json",
+                "callers",
+                v1.to_str().unwrap(),
+                "id:1001",
+            ]),
+            &format!("id:1001 ({label})"),
+        );
+        assert_eq!(j["target_rva"].as_u64(), Some(u64::from(entry_alpha_rva)));
+        assert_eq!(j["target_name"].as_str(), Some("entry_alpha"));
+    }
+
+    // 5. Demangled Class::method via --symbols overlay + --out file capture
+    let derived_render_rva = manifest_rva(&manifest, "v1", "internal_symbols", "Derived::render");
+    let out_file = dir.join("nested").join("callers_render.json");
+    let out = run_cli([
+        "callers",
+        v1.to_str().unwrap(),
+        "Derived::render",
+        "--symbols",
+        sym_file.to_str().unwrap(),
+        "--json",
+        "--out",
+        out_file.to_str().unwrap(),
+    ]);
+    let stdout = assert_ok(&out, "callers --out");
+    assert!(stdout.trim().is_empty(), "stdout should be empty when --out is set");
+    let written: Value = serde_json::from_str(&fs::read_to_string(&out_file).unwrap()).unwrap();
+    assert_eq!(
+        written["target_rva"].as_u64(),
+        Some(u64::from(derived_render_rva))
+    );
+    assert_eq!(written["target_name"].as_str(), Some("Derived::render"));
+    assert!(
+        written["vtable_slots"].as_array().unwrap().len() >= 2,
+        "Derived::render should appear in primary and secondary vtable slots"
+    );
+
+    // 6. RTTI symbolic targets without --symbols: Derived::slot_2 and Derived::vftable[BaseB]
+    let derived_compute_rva = manifest_rva(&manifest, "v1", "internal_symbols", "Derived::compute");
+    let j_slot = assert_json_ok(
+        &run_cli(["callers", v1.to_str().unwrap(), "Derived::slot_2", "--json"]),
+        "RTTI Derived::slot_2",
+    );
+    assert_eq!(
+        j_slot["target_rva"].as_u64(),
+        Some(u64::from(derived_compute_rva))
+    );
+
+    let j_off = assert_json_ok(
+        &run_cli(["xrefs", v1.to_str().unwrap(), "entry_alpha+0x18", "--json"]),
+        "symbol+offset entry_alpha+0x18",
+    );
+    assert_eq!(
+        j_off["target_rva"].as_u64(),
+        Some(u64::from(entry_alpha_rva + 0x18))
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Subcommands 1..6: info, funcs, callers, callees, path, xrefs
+// ============================================================================
+
+#[test]
+fn e2e_info_and_funcs() {
+    let v1 = fixture("fixture_v1.dll");
+    let v1_s = v1.to_str().unwrap();
+
+    // 1. info (human + json)
+    let info_txt = assert_ok(&run_cli(["info", v1_s]), "info human");
+    assert!(info_txt.contains("PE32+ Summary"));
+    assert!(info_txt.contains(".text"));
+    assert!(info_txt.contains("RTTI & Vtable Summary"));
+    assert!(info_txt.contains("Call Graph Summary"));
+
+    let info_json = assert_json_ok(&run_cli(["info", v1_s, "--json"]), "info json");
+    assert_eq!(info_json["pe"]["export_count"].as_u64(), Some(24));
+    assert_eq!(info_json["pe"]["import_count"].as_u64(), Some(2));
+    assert_eq!(info_json["pe"]["runtime_function_count"].as_u64(), Some(30));
+    assert_eq!(info_json["rtti"]["class_count"].as_u64(), Some(4));
+    assert_eq!(info_json["rtti"]["vtable_count"].as_u64(), Some(6));
+    assert!(info_json["graph"]["cold_chunk_function_count"].as_u64().unwrap() >= 1);
+
+    // 2. funcs (human + filters + json)
+    let funcs_txt = assert_ok(&run_cli(["funcs", v1_s, "--limit", "5"]), "funcs human");
+    assert!(funcs_txt.contains("Functions (5 shown"));
+
+    let cold_json = assert_json_ok(
+        &run_cli(["funcs", v1_s, "--cold-only", "--json"]),
+        "funcs --cold-only",
+    );
+    let cold_fns = cold_json["functions"].as_array().unwrap();
+    assert_eq!(cold_fns.len(), 1);
+    assert_eq!(cold_fns[0]["name"].as_str(), Some("hook_chained_cold"));
+    assert_eq!(cold_fns[0]["has_cold_chunks"].as_bool(), Some(true));
+
+    let leaf_json = assert_json_ok(
+        &run_cli(["funcs", v1_s, "--leaf-only", "--json"]),
+        "funcs --leaf-only",
+    );
+    assert!(!leaf_json["functions"].as_array().unwrap().is_empty());
+
+    let icf_json = assert_json_ok(
+        &run_cli(["funcs", v1_s, "--icf-only", "--json"]),
+        "funcs --icf-only",
+    );
+    let icf_names: Vec<&str> = icf_json["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    assert!(icf_names.contains(&"icf_twin_a"));
+    assert!(icf_names.contains(&"icf_twin_b"));
+
+    let filt_json = assert_json_ok(
+        &run_cli(["funcs", v1_s, "--filter", "hook_", "--json"]),
+        "funcs --filter",
+    );
+    assert!(filt_json["total_matched"].as_u64().unwrap() >= 5);
+}
+
+#[test]
+fn e2e_callers_callees_path_and_xrefs() {
+    let v1 = fixture("fixture_v1.dll");
+    let trace_file = fixture("fixture_v1.trace.jsonl");
+    let v1_s = v1.to_str().unwrap();
+
+    // 3. callers (direct, tail, addr_taken_by, data_ptrs_to)
+    let callers_txt = assert_ok(&run_cli(["callers", v1_s, "callback_add"]), "callers human");
+    assert!(callers_txt.contains("register_callback"));
+    assert!(callers_txt.contains("g_callback_table"));
+
+    let callers_json = assert_json_ok(
+        &run_cli(["callers", v1_s, "callback_add", "--json"]),
+        "callers json",
+    );
+    assert_eq!(callers_json["addr_taken_by"].as_array().unwrap().len(), 1);
+    assert_eq!(callers_json["data_ptrs_to"].as_array().unwrap().len(), 1);
+
+    let tail_json = assert_json_ok(
+        &run_cli(["callers", v1_s, "tail_target", "--json"]),
+        "callers tail_target",
+    );
+    assert_eq!(
+        tail_json["tail_callers"][0]["caller_name"].as_str(),
+        Some("tail_caller")
+    );
+
+    // 4. callees (depth 1 vs depth 2 + indirect vcalls)
+    let callees_txt = assert_ok(
+        &run_cli(["callees", v1_s, "entry_alpha", "--depth", "2"]),
+        "callees human",
+    );
+    assert!(callees_txt.contains("mid_beta"));
+    assert!(callees_txt.contains("leaf_gamma"));
+
+    let callees_d1 = assert_json_ok(
+        &run_cli(["callees", v1_s, "entry_alpha", "--depth", "1", "--json"]),
+        "callees depth 1",
+    );
+    let d1_names: Vec<&str> = callees_d1["callees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert!(d1_names.contains(&"mid_beta"));
+    assert!(!d1_names.contains(&"leaf_gamma"));
+
+    let dispatch_callees = assert_json_ok(
+        &run_cli(["callees", v1_s, "dispatch_all", "--json"]),
+        "callees dispatch_all",
+    );
+    assert!(
+        dispatch_callees["indirect_sites"].as_array().unwrap().len() >= 5,
+        "dispatch_all should list its 5 virtual call sites"
+    );
+
+    // 5. path (static + merged runtime trace!)
+    let path_txt = assert_ok(
+        &run_cli(["path", v1_s, "entry_alpha", "leaf_gamma"]),
+        "path static human",
+    );
+    assert!(path_txt.contains("entry_alpha"));
+    assert!(path_txt.contains("mid_beta"));
+    assert!(path_txt.contains("leaf_gamma"));
+
+    let path_static_none = assert_json_ok(
+        &run_cli(["path", v1_s, "invoke_callback", "callback_add", "--json"]),
+        "path static disconnected",
+    );
+    assert_eq!(path_static_none["found"].as_bool(), Some(false));
+
+    let path_traced = assert_json_ok(
+        &run_cli([
+            "path",
+            v1_s,
+            "invoke_callback",
+            "callback_add",
+            "--trace",
+            trace_file.to_str().unwrap(),
+            "--json",
+        ]),
+        "path with --trace",
+    );
+    assert_eq!(path_traced["found"].as_bool(), Some(true));
+    assert_eq!(path_traced["used_trace"].as_bool(), Some(true));
+    assert_eq!(path_traced["paths"][0]["length"].as_u64(), Some(1));
+    assert_eq!(
+        path_traced["paths"][0]["hops"][0]["kind"].as_str(),
+        Some("DynamicOnly")
+    );
+    assert_eq!(
+        path_traced["paths"][0]["hops"][0]["dynamic_count"].as_u64(),
+        Some(42)
+    );
+
+    // 6. xrefs (ASCII string, UTF-16LE string, and target xrefs)
+    let xrefs_str_txt = assert_ok(
+        &run_cli(["xrefs", v1_s, "--string", "CALLSCOPE_ANCHOR_ALPHA"]),
+        "xrefs string human",
+    );
+    assert!(xrefs_str_txt.contains("CALLSCOPE_ANCHOR_ALPHA"));
+    assert!(xrefs_str_txt.contains("entry_alpha"));
+
+    let xrefs_wide = assert_json_ok(
+        &run_cli(["xrefs", v1_s, "--string", "CALLSCOPE_WIDE_BETA", "--json"]),
+        "xrefs wide string",
+    );
+    assert_eq!(xrefs_wide["matches"][0]["wide"].as_bool(), Some(true));
+    assert_eq!(
+        xrefs_wide["matches"][0]["xrefs"][0]["func_name"].as_str(),
+        Some("mid_beta")
+    );
+
+    let xrefs_tgt = assert_json_ok(
+        &run_cli(["xrefs", v1_s, "callback_add", "--json"]),
+        "xrefs target",
+    );
+    assert_eq!(xrefs_tgt["incoming_rip_xrefs"].as_array().unwrap().len(), 1);
+    assert_eq!(xrefs_tgt["incoming_dir64_ptrs"].as_array().unwrap().len(), 1);
+}
+
+// ============================================================================
+// Subcommands 7..10: rtti, vcall, hook, sig
+// ============================================================================
+
+#[test]
+fn e2e_rtti_and_vcall() {
+    let v1 = fixture("fixture_v1.dll");
+    let v5_lib = fixture("fixture_v1.versionlib.bin");
+    let v1_s = v1.to_str().unwrap();
+
+    // 7. rtti (all classes, --class, --subobject-offset, --vtable via id:, --overrides)
+    let rtti_txt = assert_ok(&run_cli(["rtti", v1_s]), "rtti human");
+    assert!(rtti_txt.contains("class BaseA"));
+    assert!(rtti_txt.contains("class Derived"));
+    assert!(rtti_txt.contains("class LeafDerived"));
+    assert!(rtti_txt.contains("PURE"));
+    assert!(rtti_txt.contains("ADJ(-16)"));
+
+    let rtti_sec = assert_json_ok(
+        &run_cli(["rtti", v1_s, "--subobject-offset", "16", "--json"]),
+        "rtti secondary vtables",
+    );
+    let sec_classes: Vec<&str> = rtti_sec["classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["demangled_name"].as_str())
+        .collect();
+    assert_eq!(sec_classes, vec!["Derived", "LeafDerived"]);
+
+    let rtti_vt = assert_json_ok(
+        &run_cli([
+            "--addrlib",
+            v5_lib.to_str().unwrap(),
+            "rtti",
+            v1_s,
+            "--vtable",
+            "id:1018",
+            "--json",
+        ]),
+        "rtti --vtable id:1018",
+    );
+    assert_eq!(rtti_vt["vtable"]["class_name"].as_str(), Some("Derived"));
+    assert_eq!(rtti_vt["vtable"]["subobject_offset"].as_u64(), Some(16));
+    assert_eq!(
+        rtti_vt["vtable"]["slots"][0]["adjustor_delta"].as_i64(),
+        Some(-16)
+    );
+
+    let rtti_ovr = assert_json_ok(
+        &run_cli(["rtti", v1_s, "--overrides", "BaseA", "2", "--json"]),
+        "rtti --overrides",
+    );
+    let ovrs = rtti_ovr["overrides"].as_array().unwrap();
+    assert_eq!(ovrs.len(), 3);
+    assert_eq!(ovrs[0]["class_name"].as_str(), Some("BaseA"));
+    assert_eq!(ovrs[0]["is_base"].as_bool(), Some(true));
+    assert_eq!(ovrs[1]["class_name"].as_str(), Some("Derived"));
+    assert_eq!(ovrs[1]["is_override"].as_bool(), Some(true));
+    assert_eq!(ovrs[2]["class_name"].as_str(), Some("LeafDerived"));
+    assert_eq!(ovrs[2]["is_override"].as_bool(), Some(true));
+
+    // 8. vcall (all, --slot hex & idx, --func, --class)
+    let vcall_txt = assert_ok(&run_cli(["vcall", v1_s]), "vcall human");
+    assert!(vcall_txt.contains("ExactLocal"));
+    assert!(vcall_txt.contains("SlotWide"));
+
+    let vcall_exact = assert_json_ok(
+        &run_cli([
+            "vcall",
+            v1_s,
+            "--func",
+            "dispatch_local_leaf",
+            "--slot",
+            "0x10",
+            "--json",
+        ]),
+        "vcall ExactLocal",
+    );
+    assert_eq!(vcall_exact["count"].as_u64(), Some(1));
+    assert_eq!(
+        vcall_exact["vcalls"][0]["confidence"].as_str(),
+        Some("ExactLocal")
+    );
+    assert_eq!(
+        vcall_exact["vcalls"][0]["narrowed_class"].as_str(),
+        Some("LeafDerived")
+    );
+
+    // Passing slot index `2` matches byte offset `0x10` as well
+    let vcall_by_idx = assert_json_ok(
+        &run_cli([
+            "vcall",
+            v1_s,
+            "--func",
+            "dispatch_local_leaf",
+            "--slot",
+            "2",
+            "--class",
+            "LeafDerived",
+            "--json",
+        ]),
+        "vcall slot index 2",
+    );
+    assert_eq!(vcall_by_idx["count"].as_u64(), Some(1));
+}
+
+#[test]
+fn e2e_hook_and_sig() {
+    let manifest = load_manifest();
+    let dir = temp_dir("hook_sig");
+    let v1 = fixture("fixture_v1.dll");
+    let v2 = fixture("fixture_v2.dll");
+    let v1_s = v1.to_str().unwrap();
+    let v2_s = v2.to_str().unwrap();
+    let sym_v1 = write_internal_symbols_file(&dir, &manifest, "v1");
+
+    // 9. hook: clean frame, RIP-in-prologue, short leaf, branch hazard, vtable swap, IAT, and --callsite
+    let hook_clean_txt = assert_ok(&run_cli(["hook", v1_s, "hook_clean_frame"]), "hook human");
+    assert!(hook_clean_txt.contains("Overall Verdict"));
+    assert!(hook_clean_txt.contains("SAFE"));
+    assert!(hook_clean_txt.contains("Verified Masked Byte Signature"));
+
+    let hook_clean = assert_json_ok(
+        &run_cli(["hook", v1_s, "hook_clean_frame", "--json"]),
+        "hook clean json",
+    );
+    assert_eq!(hook_clean["overall_verdict"].as_str(), Some("Safe"));
+    assert_eq!(
+        hook_clean["detour_5b"]["reloc_patches"].as_array().unwrap().len(),
+        0
+    );
+
+    let hook_rip = assert_json_ok(
+        &run_cli(["hook", v1_s, "hook_rip_in_prologue", "--json"]),
+        "hook rip json",
+    );
+    assert!(
+        hook_rip["detour_14b"]["reloc_patches"].as_array().unwrap().len() >= 2,
+        "hook_rip_in_prologue should detect both RIP-rel instructions"
+    );
+
+    let hook_short = assert_json_ok(
+        &run_cli(["hook", v1_s, "hook_short_leaf", "--json"]),
+        "hook short leaf json",
+    );
+    assert_eq!(hook_short["overall_verdict"].as_str(), Some("Unsafe"));
+    assert_eq!(hook_short["detour_5b"]["too_short"].as_bool(), Some(true));
+
+    let hook_branch = assert_json_ok(
+        &run_cli(["hook", v1_s, "hook_branch_into_prologue", "--json"]),
+        "hook branch hazard json",
+    );
+    assert_eq!(hook_branch["overall_verdict"].as_str(), Some("Unsafe"));
+    assert!(
+        !hook_branch["detour_5b"]["branch_hazards"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let hook_vtable = assert_json_ok(
+        &run_cli([
+            "hook",
+            v1_s,
+            "Derived::render",
+            "--symbols",
+            sym_v1.to_str().unwrap(),
+            "--json",
+        ]),
+        "hook Derived::render",
+    );
+    assert_eq!(
+        hook_vtable["recommended_strategy"].as_str(),
+        Some("VtableSwap")
+    );
+
+    let hook_iat = assert_json_ok(
+        &run_cli(["hook", v1_s, "synthetic_host.dll!host_trace_sink", "--json"]),
+        "hook IAT",
+    );
+    assert_eq!(hook_iat["recommended_strategy"].as_str(), Some("IatHook"));
+
+    let callsite_rva = manifest["v1"]["chain_calls"]["entry_to_mid_callsite_rva"]
+        .as_u64()
+        .unwrap();
+    let hook_cs_txt = assert_ok(
+        &run_cli([
+            "hook",
+            v1_s,
+            &format!("0x{callsite_rva:x}"),
+            "--callsite",
+        ]),
+        "hook --callsite human",
+    );
+    assert!(hook_cs_txt.contains("DirectCallRel32"));
+
+    let hook_cs = assert_json_ok(
+        &run_cli([
+            "hook",
+            v1_s,
+            &format!("0x{callsite_rva:x}"),
+            "--callsite",
+            "--json",
+        ]),
+        "hook --callsite json",
+    );
+    assert_eq!(hook_cs["kind"].as_str(), Some("DirectCallRel32"));
+    assert_eq!(hook_cs["verdict"].as_str(), Some("Safe"));
+
+    // 10. sig: emit unique signature, scan cross-build on v2, and ICF anchor suggestions
+    let sig_rip = assert_json_ok(
+        &run_cli([
+            "sig",
+            v1_s,
+            "hook_rip_in_prologue",
+            "--min-len",
+            "12",
+            "--max-len",
+            "32",
+            "--json",
+        ]),
+        "sig hook_rip_in_prologue",
+    );
+    assert_eq!(sig_rip["is_unique"].as_bool(), Some(true));
+    let pattern = sig_rip["pattern"].as_str().unwrap();
+    assert!(pattern.contains('?'), "RIP-relative bytes should be masked: {pattern}");
+
+    let scan_v2_txt = assert_ok(
+        &run_cli(["sig", v2_s, "--scan", pattern]),
+        "sig --scan human",
+    );
+    assert!(scan_v2_txt.contains("hook_rip_in_prologue"));
+
+    let scan_v2 = assert_json_ok(
+        &run_cli(["sig", v2_s, "--scan", pattern, "--json"]),
+        "sig --scan json",
+    );
+    assert_eq!(scan_v2["match_count"].as_u64(), Some(1));
+    assert_eq!(
+        scan_v2["matches"][0]["func_name"].as_str(),
+        Some("hook_rip_in_prologue")
+    );
+
+    let sig_icf_txt = assert_ok(&run_cli(["sig", v1_s, "icf_twin_a"]), "sig icf human");
+    assert!(sig_icf_txt.contains("NON-UNIQUE"));
+    assert!(sig_icf_txt.contains("Anchor Suggestions"));
+
+    let sig_icf = assert_json_ok(
+        &run_cli(["sig", v1_s, "icf_twin_a", "--json"]),
+        "sig icf json",
+    );
+    assert_eq!(sig_icf["is_unique"].as_bool(), Some(false));
+    assert_eq!(sig_icf["match_count"].as_u64(), Some(2));
+    assert!(!sig_icf["anchor_suggestions"].as_array().unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Subcommands 11..13: reloc, unwind-dump, merge-trace
+// ============================================================================
+
+#[test]
+fn e2e_reloc_with_hook_portfolio() {
+    let manifest = load_manifest();
+    let dir = temp_dir("reloc");
+    let v1 = fixture("fixture_v1.dll");
+    let v2 = fixture("fixture_v2.dll");
+    let v1_s = v1.to_str().unwrap();
+    let v2_s = v2.to_str().unwrap();
+
+    let hook_clean_rva = manifest_rva(&manifest, "v1", "exports", "hook_clean_frame");
+    let mid_beta_rva = manifest_rva(&manifest, "v1", "exports", "mid_beta");
+    let leaf_gamma_rva = manifest_rva(&manifest, "v1", "exports", "leaf_gamma");
+    let short_leaf_rva = manifest_rva(&manifest, "v1", "exports", "hook_short_leaf");
+    let icf_a_rva = manifest_rva(&manifest, "v1", "exports", "icf_twin_a");
+    let leaf_compute_rva = manifest_rva(&manifest, "v1", "internal_symbols", "LeafDerived::compute");
+
+    let specs = vec![
+        HookSpec {
+            name: "leaf_gamma".to_string(),
+            old_rva: leaf_gamma_rva,
+            strategy: None,
+            expected_vtable_class: None,
+            expected_slot_index: None,
+        },
+        HookSpec {
+            name: "hook_clean_frame".to_string(),
+            old_rva: hook_clean_rva,
+            strategy: Some(StrategyKind::InlineDetour14B),
+            expected_vtable_class: None,
+            expected_slot_index: None,
+        },
+        HookSpec {
+            name: "LeafDerived::compute".to_string(),
+            old_rva: leaf_compute_rva,
+            strategy: Some(StrategyKind::VtableSwap),
+            expected_vtable_class: Some("LeafDerived".to_string()),
+            expected_slot_index: Some(2),
+        },
+        HookSpec {
+            name: "mid_beta".to_string(),
+            old_rva: mid_beta_rva,
+            strategy: None,
+            expected_vtable_class: None,
+            expected_slot_index: None,
+        },
+        HookSpec {
+            name: "hook_short_leaf".to_string(),
+            old_rva: short_leaf_rva,
+            strategy: Some(StrategyKind::InlineDetour5B),
+            expected_vtable_class: None,
+            expected_slot_index: None,
+        },
+        HookSpec {
+            name: "icf_twin_a".to_string(),
+            old_rva: icf_a_rva,
+            strategy: None,
+            expected_vtable_class: None,
+            expected_slot_index: None,
+        },
+    ];
+    let hooks_path = dir.join("hooks.json");
+    fs::write(&hooks_path, serde_json::to_string_pretty(&specs).unwrap()).unwrap();
+
+    // Stripped mode (default) human + JSON
+    let reloc_txt = assert_ok(
+        &run_cli([
+            "reloc",
+            v1_s,
+            v2_s,
+            "--hooks",
+            hooks_path.to_str().unwrap(),
+        ]),
+        "reloc human",
+    );
+    assert!(reloc_txt.contains("stripped structural"));
+    assert!(reloc_txt.contains("PrologueChanged"));
+    assert!(reloc_txt.contains("VtableSlotShifted"));
+    assert!(reloc_txt.contains("InlinedIntoCallers"));
+
+    let reloc_json = assert_json_ok(
+        &run_cli([
+            "reloc",
+            v1_s,
+            v2_s,
+            "--hooks",
+            hooks_path.to_str().unwrap(),
+            "--json",
+        ]),
+        "reloc json",
+    );
+    assert_eq!(reloc_json["reloc"]["use_export_names"].as_bool(), Some(false));
+    assert_eq!(reloc_json["reloc"]["summary"]["inlined_count"].as_u64(), Some(1));
+    assert!(
+        reloc_json["reloc"]["summary"]["vtable_shifted_slot_count"]
+            .as_u64()
+            .unwrap()
+            >= 3
+    );
+
+    let hp_sum = &reloc_json["hook_portfolio"]["summary"];
+    assert_eq!(hp_sum["total"].as_u64(), Some(6));
+    assert_eq!(hp_sum["safe_count"].as_u64(), Some(1));
+    assert_eq!(hp_sum["prologue_changed_count"].as_u64(), Some(1));
+    assert_eq!(hp_sum["vtable_slot_shifted_count"].as_u64(), Some(1));
+    assert_eq!(hp_sum["inlined_count"].as_u64(), Some(1));
+    assert_eq!(hp_sum["unsafe_count"].as_u64(), Some(1));
+    assert_eq!(hp_sum["ambiguous_count"].as_u64(), Some(1));
+
+    // Export-assisted mode resolves ICF twins cleanly (0 ambiguous)
+    let reloc_exp = assert_json_ok(
+        &run_cli(["reloc", v1_s, v2_s, "--use-exports", "--json"]),
+        "reloc --use-exports",
+    );
+    assert_eq!(reloc_exp["reloc"]["use_export_names"].as_bool(), Some(true));
+    assert_eq!(reloc_exp["reloc"]["summary"]["ambiguous_count"].as_u64(), Some(0));
+
+    // Explicit --old-symbols / --new-symbols hints also disambiguate ICF twins in stripped mode
+    let old_icf_sym = dir.join("old_icf.json");
+    let new_icf_sym = dir.join("new_icf.json");
+    fs::write(
+        &old_icf_sym,
+        serde_json::to_string(&json!({
+            format!("0x{:x}", manifest_rva(&manifest, "v1", "exports", "icf_twin_a")): "twin_alpha",
+            format!("0x{:x}", manifest_rva(&manifest, "v1", "exports", "icf_twin_b")): "twin_beta",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &new_icf_sym,
+        serde_json::to_string(&json!({
+            format!("0x{:x}", manifest_rva(&manifest, "v2", "exports", "icf_twin_a")): "twin_alpha",
+            format!("0x{:x}", manifest_rva(&manifest, "v2", "exports", "icf_twin_b")): "twin_beta",
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let reloc_hinted = assert_json_ok(
+        &run_cli([
+            "reloc",
+            v1_s,
+            v2_s,
+            "--old-symbols",
+            old_icf_sym.to_str().unwrap(),
+            "--new-symbols",
+            new_icf_sym.to_str().unwrap(),
+            "--json",
+        ]),
+        "reloc --old-symbols --new-symbols",
+    );
+    assert_eq!(reloc_hinted["reloc"]["use_export_names"].as_bool(), Some(false));
+    assert_eq!(
+        reloc_hinted["reloc"]["summary"]["ambiguous_count"].as_u64(),
+        Some(0)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_unwind_dump_and_merge_trace() {
+    let dir = temp_dir("unwind_trace");
+    let v1 = fixture("fixture_v1.dll");
+    let dmp = fixture("fixture_v1.dmp");
+    let trace_file = fixture("fixture_v1.trace.jsonl");
+    let v1_s = v1.to_str().unwrap();
+
+    // 12. unwind-dump (human + json + --thread)
+    let unwind_txt = assert_ok(
+        &run_cli(["unwind-dump", v1_s, dmp.to_str().unwrap(), "--thread", "4096"]),
+        "unwind-dump human",
+    );
+    assert!(unwind_txt.contains("leaf_gamma"));
+    assert!(unwind_txt.contains("mid_beta"));
+    assert!(unwind_txt.contains("entry_alpha"));
+    assert!(unwind_txt.contains("Rejected Stale Stack Pointers (1)"));
+    assert!(unwind_txt.contains("tail_target"));
+
+    let unwind_json = assert_json_ok(
+        &run_cli(["unwind-dump", v1_s, dmp.to_str().unwrap(), "--json"]),
+        "unwind-dump json",
+    );
+    assert_eq!(unwind_json["thread_id"].as_u64(), Some(4096));
+    assert_eq!(unwind_json["graph_path_verified"].as_bool(), Some(true));
+    let frames = unwind_json["frames"].as_array().unwrap();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0]["symbol_name"].as_str(), Some("leaf_gamma"));
+    assert_eq!(frames[1]["symbol_name"].as_str(), Some("mid_beta"));
+    assert_eq!(frames[2]["symbol_name"].as_str(), Some("entry_alpha"));
+    assert_eq!(
+        unwind_json["rejected_stale_pointers"].as_array().unwrap().len(),
+        1
+    );
+
+    // 13. merge-trace (human + json + --hooks coverage)
+    let hooks_path = dir.join("trace_hooks.json");
+    fs::write(
+        &hooks_path,
+        serde_json::to_string_pretty(&json!(["callback_add", "hook_clean_frame"])).unwrap(),
+    )
+    .unwrap();
+
+    let merge_txt = assert_ok(
+        &run_cli([
+            "merge-trace",
+            v1_s,
+            trace_file.to_str().unwrap(),
+            "--hooks",
+            hooks_path.to_str().unwrap(),
+        ]),
+        "merge-trace human",
+    );
+    assert!(merge_txt.contains("invoke_callback"));
+    assert!(merge_txt.contains("LeafDerived"));
+    assert!(merge_txt.contains("BaseB"));
+    assert!(merge_txt.contains("OBSERVED"));
+    assert!(merge_txt.contains("UNOBSERVED"));
+
+    let merge_json = assert_json_ok(
+        &run_cli([
+            "merge-trace",
+            v1_s,
+            trace_file.to_str().unwrap(),
+            "--hooks",
+            hooks_path.to_str().unwrap(),
+            "--json",
+        ]),
+        "merge-trace json",
+    );
+    assert_eq!(merge_json["summary"]["dynamic_only_count"].as_u64(), Some(2));
+    assert_eq!(
+        merge_json["summary"]["resolved_indirect_site_count"].as_u64(),
+        Some(3)
+    );
+    assert_eq!(
+        merge_json["summary"]["runtime_rtti_annotated_edge_count"].as_u64(),
+        Some(4)
+    );
+    assert_eq!(
+        merge_json["hook_coverage"]["observed_count"].as_u64(),
+        Some(1)
+    );
+    assert_eq!(
+        merge_json["hook_coverage"]["unobserved_count"].as_u64(),
+        Some(1)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Subcommand 14: addrlib-check (v5, v2, bad v5, contracts pass/fail, cpp-out, diff)
+// ============================================================================
+
+fn build_passing_contract_manifest() -> ContractManifest {
+    ContractManifest {
+        schema: addrlib::CONTRACT_MANIFEST_SCHEMA.to_string(),
+        name: "fixture_v1_cli_contracts".to_string(),
+        module_name: Some("fixture_v1.dll".to_string()),
+        functions: vec![FunctionContract {
+            label: "hook_clean_frame".to_string(),
+            id: Some(1013),
+            rva: None,
+            require_function_entry: true,
+            require_hook_strategy: Some(StrategyKind::InlineDetour5B),
+            require_unique_sig: true,
+            expected_vtable_class: None,
+            expected_slot_index: None,
+        }],
+        classes: vec![
+            ClassContract {
+                class_name: "Derived".to_string(),
+                vtable_id: Some(1017),
+                vtable_rva: None,
+                subobject_offset: 0,
+                min_slots: 6,
+                expected_bases: vec![("BaseA".to_string(), 0), ("BaseB".to_string(), 16)],
+                expected_pure_slots: Vec::new(),
+                expected_ctor_ids: vec![1010],
+                slot_checks: vec![SlotExpectation {
+                    slot_index: 3,
+                    label: "render".to_string(),
+                    expected_id: None,
+                    expect_pure_stub: Some(false),
+                    expect_adjustor_delta: None,
+                    require_function_entry: true,
+                    expect_same_target_as_primary_slot: None,
+                    require_hook_strategy: Some(StrategyKind::VtableSwap),
+                }],
+            },
+            ClassContract {
+                class_name: "Derived".to_string(),
+                vtable_id: Some(1018),
+                vtable_rva: None,
+                subobject_offset: 16,
+                min_slots: 2,
+                expected_bases: vec![("BaseB".to_string(), 16)],
+                expected_pure_slots: Vec::new(),
+                expected_ctor_ids: vec![1010],
+                slot_checks: vec![SlotExpectation {
+                    slot_index: 0,
+                    label: "render_thunk".to_string(),
+                    expected_id: None,
+                    expect_pure_stub: Some(false),
+                    expect_adjustor_delta: Some(-16),
+                    require_function_entry: true,
+                    expect_same_target_as_primary_slot: Some(3),
+                    require_hook_strategy: None,
+                }],
+            },
+        ],
+    }
+}
+
+#[test]
+fn e2e_addrlib_check_validation_contracts_cpp_and_diff() {
+    let manifest = load_manifest();
+    let dir = temp_dir("addrlib");
+    let v1 = fixture("fixture_v1.dll");
+    let v2 = fixture("fixture_v2.dll");
+    let v5_lib = fixture("fixture_v1.versionlib.bin");
+    let v2_lib = fixture("fixture_v1_v2fmt.versionlib.bin");
+    let bad_lib = fixture("fixture_v1_bad.versionlib.bin");
+
+    // 1. Valid v5 & v2 both pass with exit 0
+    for (label, lib_path) in [("v5", &v5_lib), ("v2", &v2_lib)] {
+        let j = assert_json_ok(
+            &run_cli([
+                "addrlib-check",
+                v1.to_str().unwrap(),
+                lib_path.to_str().unwrap(),
+                "--json",
+            ]),
+            &format!("addrlib-check valid {label}"),
+        );
+        assert_eq!(j["passed"].as_bool(), Some(true));
+        assert_eq!(j["validation"]["error_count"].as_u64(), Some(0));
+        assert_eq!(j["validation"]["total_entries"].as_u64(), Some(20));
+    }
+
+    // 2. Bad v5 reports all 5 planted faults AND exits non-zero
+    let bad_out = run_cli([
+        "addrlib-check",
+        v1.to_str().unwrap(),
+        bad_lib.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        !bad_out.status.success(),
+        "addrlib-check must exit non-zero on fixture_v1_bad.versionlib.bin"
+    );
+    let bad_json: Value = serde_json::from_slice(&bad_out.stdout).expect("valid JSON on failure");
+    assert_eq!(bad_json["passed"].as_bool(), Some(false));
+    assert_eq!(bad_json["validation"]["error_count"].as_u64(), Some(2));
+    assert_eq!(bad_json["validation"]["warning_count"].as_u64(), Some(2));
+    assert_eq!(bad_json["validation"]["info_count"].as_u64(), Some(1));
+
+    // 3. Passing declarative contracts + clean-room C++17 guard header generation
+    let pass_manifest_path = dir.join("contracts_pass.json");
+    let pass_manifest = build_passing_contract_manifest();
+    fs::write(&pass_manifest_path, pass_manifest.to_json_pretty().unwrap()).unwrap();
+    let cpp_out = dir.join("guards.hpp");
+
+    let pass_txt = assert_ok(
+        &run_cli([
+            "addrlib-check",
+            v1.to_str().unwrap(),
+            v5_lib.to_str().unwrap(),
+            "--contracts",
+            pass_manifest_path.to_str().unwrap(),
+            "--cpp-out",
+            cpp_out.to_str().unwrap(),
+            "--namespace",
+            "mygame::guards",
+        ]),
+        "addrlib-check contracts pass",
+    );
+    assert!(pass_txt.contains("PASSED"));
+    assert!(cpp_out.exists(), "C++17 guard header must be written");
+    let cpp_text = fs::read_to_string(&cpp_out).unwrap();
+    assert!(cpp_text.contains("namespace mygame::guards"));
+    assert!(cpp_text.contains("enum class RefuseStep"));
+    assert!(cpp_text.contains("VerifyAllContractIds"));
+    assert!(
+        !cpp_text.contains("0x"),
+        "C++17 guard header must contain zero raw hex literals"
+    );
+
+    // 4. Failing contract MUST refuse fail-closed with non-zero exit code
+    let mut fail_manifest = build_passing_contract_manifest();
+    fail_manifest.classes[1].slot_checks[0].expect_adjustor_delta = Some(-32); // wrong delta!
+    let fail_manifest_path = dir.join("contracts_fail.json");
+    fs::write(&fail_manifest_path, fail_manifest.to_json_pretty().unwrap()).unwrap();
+
+    let fail_out = run_cli([
+        "addrlib-check",
+        v1.to_str().unwrap(),
+        v5_lib.to_str().unwrap(),
+        "--contracts",
+        fail_manifest_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        !fail_out.status.success(),
+        "addrlib-check must exit non-zero when a contract refuses"
+    );
+    let fail_json: Value = serde_json::from_slice(&fail_out.stdout).expect("valid JSON on refusal");
+    assert_eq!(fail_json["passed"].as_bool(), Some(false));
+    assert_eq!(fail_json["contracts"]["passed"].as_bool(), Some(false));
+    assert!(fail_json["contracts"]["failed_contracts"].as_u64().unwrap() >= 1);
+
+    // 5. --diff comparing v1 versionlib vs synthetic v2 versionlib
+    let mut v2_entries = std::collections::BTreeMap::new();
+    v2_entries.insert(1001, manifest_rva(&manifest, "v2", "exports", "entry_alpha"));
+    v2_entries.insert(1003, manifest_rva(&manifest, "v2", "exports", "leaf_gamma"));
+    v2_entries.insert(1013, manifest_rva(&manifest, "v2", "exports", "hook_clean_frame"));
+    v2_entries.insert(1099, manifest_rva(&manifest, "v2", "exports", "tail_target"));
+    let v2_addrlib = AddrLib::from_entries(
+        AddrLibFormat::V5,
+        [2, 0, 0, 0],
+        "fixture_v2.dll",
+        8,
+        v2_entries,
+    );
+    let v2_lib_path = dir.join("fixture_v2.versionlib.bin");
+    fs::write(&v2_lib_path, v2_addrlib.encode_v5().unwrap()).unwrap();
+
+    let diff_json = assert_json_ok(
+        &run_cli([
+            "addrlib-check",
+            v1.to_str().unwrap(),
+            v5_lib.to_str().unwrap(),
+            "--diff",
+            v2.to_str().unwrap(),
+            v2_lib_path.to_str().unwrap(),
+            "--json",
+        ]),
+        "addrlib-check --diff",
+    );
+    assert_eq!(diff_json["diff"]["moved_count"].as_u64(), Some(3));
+    assert_eq!(diff_json["diff"]["added_count"].as_u64(), Some(1));
+    assert_eq!(diff_json["diff"]["removed_count"].as_u64(), Some(17));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Subcommand 15: export (ALL 7 outputs + ALL enrichments in one command!)
+// ============================================================================
+
+#[test]
+fn e2e_export_all_artifacts_and_enrichments() {
+    let manifest = load_manifest();
+    let dir = temp_dir("export_all");
+    let v1 = fixture("fixture_v1.dll");
+    let v2 = fixture("fixture_v2.dll");
+    let dmp = fixture("fixture_v1.dmp");
+    let trace_file = fixture("fixture_v1.trace.jsonl");
+    let v5_lib = fixture("fixture_v1.versionlib.bin");
+
+    let hooks_path = dir.join("hooks.json");
+    let specs = vec![
+        HookSpec {
+            name: "hook_clean_frame".to_string(),
+            old_rva: manifest_rva(&manifest, "v1", "exports", "hook_clean_frame"),
+            strategy: Some(StrategyKind::InlineDetour14B),
+            expected_vtable_class: None,
+            expected_slot_index: None,
+        },
+        HookSpec {
+            name: "mid_beta".to_string(),
+            old_rva: manifest_rva(&manifest, "v1", "exports", "mid_beta"),
+            strategy: None,
+            expected_vtable_class: None,
+            expected_slot_index: None,
+        },
+    ];
+    fs::write(&hooks_path, serde_json::to_string_pretty(&specs).unwrap()).unwrap();
+
+    let contracts_path = dir.join("contracts.json");
+    fs::write(
+        &contracts_path,
+        build_passing_contract_manifest().to_json_pretty().unwrap(),
+    )
+    .unwrap();
+
+    let bundle_out = dir.join("callmap.json");
+    let html_out = dir.join("explorer.html");
+    let dot_out = dir.join("calls.dot");
+    let mmd_calls_out = dir.join("calls.mmd");
+    let mmd_rtti_out = dir.join("rtti.mmd");
+    let safe_md_out = dir.join("safe_summary.md");
+    let safe_json_out = dir.join("safe_summary.json");
+
+    let export_json = assert_json_ok(
+        &run_cli([
+            "--addrlib",
+            v5_lib.to_str().unwrap(),
+            "--json",
+            "export",
+            v1.to_str().unwrap(),
+            "--bundle",
+            bundle_out.to_str().unwrap(),
+            "--html",
+            html_out.to_str().unwrap(),
+            "--dot",
+            dot_out.to_str().unwrap(),
+            "--mermaid-calls",
+            mmd_calls_out.to_str().unwrap(),
+            "--mermaid-rtti",
+            mmd_rtti_out.to_str().unwrap(),
+            "--safe-summary-md",
+            safe_md_out.to_str().unwrap(),
+            "--safe-summary-json",
+            safe_json_out.to_str().unwrap(),
+            "--root",
+            "id:1001",
+            "--depth",
+            "3",
+            "--hook-targets",
+            "hook_clean_frame,hook_rip_in_prologue,hook_short_leaf",
+            "--reloc-with",
+            v2.to_str().unwrap(),
+            "--hooks",
+            hooks_path.to_str().unwrap(),
+            "--dump",
+            dmp.to_str().unwrap(),
+            "--trace",
+            trace_file.to_str().unwrap(),
+            "--contracts",
+            contracts_path.to_str().unwrap(),
+        ]),
+        "export all artifacts",
+    );
+
+    assert_eq!(export_json["artifacts"].as_array().unwrap().len(), 7);
+    assert_eq!(export_json["hook_audit_count"].as_u64(), Some(3));
+    assert_eq!(export_json["has_reloc"].as_bool(), Some(true));
+    assert_eq!(export_json["has_hook_portfolio"].as_bool(), Some(true));
+    assert_eq!(export_json["has_unwind"].as_bool(), Some(true));
+    assert_eq!(export_json["has_merged_trace"].as_bool(), Some(true));
+    assert_eq!(export_json["has_addrlib_validation"].as_bool(), Some(true));
+    assert_eq!(export_json["has_contract_report"].as_bool(), Some(true));
+
+    // 1. Validate callmap.v1 JSON bundle round-trip
+    let bundle_raw = fs::read_to_string(&bundle_out).unwrap();
+    let bundle = CallMapBundle::from_json(&bundle_raw).expect("valid CallMapBundle");
+    assert_eq!(bundle.schema, CALLMAP_SCHEMA_V1);
+    assert_eq!(bundle.hook_audits.len(), 3);
+    assert!(bundle.reloc.is_some());
+    assert!(bundle.hook_portfolio.is_some());
+    assert!(bundle.unwind.is_some());
+    assert!(bundle.merged_trace.is_some());
+    assert!(bundle.addrlib_validation.is_some());
+    assert!(bundle.contract_report.is_some());
+
+    // 2. Validate standalone HTML5 explorer (zero external CDN URLs)
+    let html = fs::read_to_string(&html_out).unwrap();
+    assert!(html.contains("<!DOCTYPE html>"));
+    assert!(html.contains("fixture_v1.dll"));
+    assert!(!html.contains("https://"));
+    assert!(!html.contains("http://"));
+
+    // 3. Validate Graphviz DOT & Mermaid diagrams
+    let dot = fs::read_to_string(&dot_out).unwrap();
+    assert!(dot.contains("digraph"));
+    assert!(dot.contains("entry_alpha"));
+    assert!(dot.contains("leaf_gamma"));
+
+    let mmd_calls = fs::read_to_string(&mmd_calls_out).unwrap();
+    assert!(mmd_calls.contains("flowchart LR"));
+    assert!(mmd_calls.contains("entry_alpha"));
+
+    let mmd_rtti = fs::read_to_string(&mmd_rtti_out).unwrap();
+    assert!(mmd_rtti.contains("classDiagram"));
+    assert!(mmd_rtti.contains("BaseA <|-- Derived"));
+    assert!(mmd_rtti.contains("BaseB <|-- Derived"));
+    assert!(mmd_rtti.contains("Derived <|-- LeafDerived"));
+
+    // 4. Validate D-PIP-34 clean-room safe summaries have ZERO leaks
+    let safe_md = fs::read_to_string(&safe_md_out).unwrap();
+    assert!(
+        check_clean_room_leaks(&safe_md).is_empty(),
+        "safe_summary.md must have 0 clean-room leaks"
+    );
+    let safe_json_raw = fs::read_to_string(&safe_json_out).unwrap();
+    assert!(
+        check_clean_room_leaks(&safe_json_raw).is_empty(),
+        "safe_summary.json must have 0 clean-room leaks"
+    );
+    let safe_val: Value = serde_json::from_str(&safe_json_raw).unwrap();
+    assert_eq!(safe_val["schema"].as_str(), Some(SAFE_SUMMARY_SCHEMA_V1));
+
+    // Also verify human-readable terminal table for `export`
+    let human_bundle = dir.join("human_bundle.json");
+    let export_txt = assert_ok(
+        &run_cli([
+            "export",
+            v1.to_str().unwrap(),
+            "--bundle",
+            human_bundle.to_str().unwrap(),
+        ]),
+        "export human",
+    );
+    assert!(export_txt.contains("Exported 1 Artifact(s)"));
+    assert!(export_txt.contains("bundle (callmap.v1)"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

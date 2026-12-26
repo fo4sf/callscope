@@ -1,0 +1,2273 @@
+//! 3-Wave structural cross-build Win64 function matcher and `InlinedIntoCallers` detector.
+//!
+//! - **Wave 1 (`ExactAnchor`):** optional symbol hints / export names, PE entry point,
+//!   unique string-xref anchors (with caller-dominance inlining conflict resolution),
+//!   RTTI vtable slot alignment & unique ctor/dtor anchors, and unique RIP-masked byte signatures.
+//! - **Wave 2 (`StructuralFingerprint`):** parallel structural, `.xdata` unwind, import,
+//!   string, and IDF-weighted constant fingerprint matching with greedy mutual-best selection.
+//! - **Wave 3 (`CallgraphPropagation`):** iterative fixed-point propagation across matched
+//!   callers, direct/tail callees, `addr_taken_by`, aligned `data_ptr_xref` tables, thunks,
+//!   and RTTI class context.
+//! - **Post-Pass:** `InlinedIntoCallers` detection + `Ambiguous` near-tie classification.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use graph::{CallGraph, CallKind, ThunkTarget};
+use indexmap::IndexMap;
+use pe64::Pe64;
+use rayon::prelude::*;
+use rtti::RttiIndex;
+use serde::{Deserialize, Serialize};
+
+use crate::features::{
+    has_hard_semantic_conflict, new_u32_map, structural_similarity, BinaryFeatures, FastU32Map,
+    FunctionFeatures, IdfTable,
+};
+use crate::vtable::{align_all_vtables, match_rtti_classes, VtableDiff, VtableSlotStatus};
+
+/// Threshold below which Wave 2 uses exact all-pairs parallel scoring rather than
+/// inverted-index candidate generation.
+const ALL_PAIRS_THRESHOLD: usize = 200_000;
+
+/// Maximum candidate pool per old function in large-binary Wave 2 mode.
+const LARGE_BINARY_MAX_CANDIDATES: usize = 128;
+
+/// Configurable options for [`relocate_binaries`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelocOptions {
+    /// If `true`, allow PE export names to act as Wave 1 exact anchors.
+    ///
+    /// Defaults to `false` so stripped-binary structural relocation is exercised by default.
+    pub use_export_names: bool,
+    /// Optional symbol hints for the old binary (`rva -> name`), used when non-empty.
+    pub old_symbol_hints: BTreeMap<u32, String>,
+    /// Optional symbol hints for the new binary (`rva -> name`), used when non-empty.
+    pub new_symbol_hints: BTreeMap<u32, String>,
+    /// Minimum Wave 2 structural fingerprint similarity in `[0.0, 1.0]`.
+    pub min_structural_score: f64,
+    /// Minimum score lead over runner-up candidate to commit a match instead of marking `Ambiguous`.
+    pub ambiguity_margin: f64,
+    /// Minimum Wave 3 call-graph propagation confidence in `[0.0, 1.0]`.
+    pub min_propagation_score: f64,
+    /// Maximum fixed-point iterations for Wave 3 call-graph propagation.
+    pub max_propagation_iters: usize,
+    /// Minimum RIP-masked byte length eligible for Wave 1 unique masked-signature matching.
+    pub min_exact_sig_bytes: usize,
+}
+
+impl Default for RelocOptions {
+    fn default() -> Self {
+        Self {
+            use_export_names: false,
+            old_symbol_hints: BTreeMap::new(),
+            new_symbol_hints: BTreeMap::new(),
+            min_structural_score: 0.62,
+            ambiguity_margin: 0.05,
+            min_propagation_score: 0.55,
+            max_propagation_iters: 16,
+            min_exact_sig_bytes: 6,
+        }
+    }
+}
+
+/// Which matching wave established a function relocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum MatchWave {
+    /// Wave 1: exact high-confidence anchors (RTTI vtable/ctor, unique string, unique masked sig,
+    /// PE entry point, or optional symbol/export hints).
+    ExactAnchor,
+    /// Wave 2: structural mnemonic/CFG, `.xdata` unwind, import, and IDF-constant fingerprint.
+    StructuralFingerprint,
+    /// Wave 3: iterative call-graph, `addr_taken_by`, and `data_ptr_xref` neighborhood propagation.
+    CallgraphPropagation,
+}
+
+/// Specific Wave 1 anchor source when `wave == MatchWave::ExactAnchor`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AnchorKind {
+    /// Matched via caller-supplied symbol hint map.
+    SymbolHint,
+    /// Matched via unique PE export name (`use_export_names == true`).
+    ExportName,
+    /// Matched via PE `AddressOfEntryPoint`.
+    EntryPoint,
+    /// Matched via RTTI class & LCS-aligned vtable slot.
+    RttiVtableSlot,
+    /// Matched via RTTI class unique constructor / destructor.
+    RttiCtorDtor,
+    /// Matched via unique ASCII / UTF-16LE string literal cross-reference.
+    UniqueStringXref,
+    /// Matched via binary-wide unique RIP-masked byte signature.
+    UniqueMaskedSignature,
+}
+
+/// Candidate match reported under [`RelocStatus::Ambiguous`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AmbiguousCandidate {
+    /// Candidate function RVA in the new binary.
+    pub new_rva: u32,
+    /// Similarity score in `[0.0, 1.0]`.
+    pub score: f64,
+}
+
+/// Cross-build relocation classification for a single old function.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum RelocStatus {
+    /// Function cleanly relocated to `new_rva` in `wave`.
+    Matched {
+        new_rva: u32,
+        wave: MatchWave,
+        anchor: Option<AnchorKind>,
+    },
+    /// Function no longer exists standalone because it was absorbed/inlined into matched caller(s).
+    InlinedIntoCallers { callers_in_new: Vec<u32> },
+    /// Multiple indistinguishable candidates (e.g. callerless ICF twins) fell within `ambiguity_margin`.
+    Ambiguous { candidates: Vec<AmbiguousCandidate> },
+    /// Function had no confident match or inlining caller in the new build (e.g. removed or rewritten).
+    Unmatched,
+}
+
+/// Per-function relocation result entry in [`RelocReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionMatch {
+    /// Primary RVA of the function in the old binary.
+    pub old_rva: u32,
+    /// Relocated primary RVA in the new binary if [`RelocStatus::Matched`].
+    pub new_rva: Option<u32>,
+    /// Detailed relocation status.
+    pub status: RelocStatus,
+    /// Matching wave if matched.
+    pub wave: Option<MatchWave>,
+    /// Match or inlining-evidence confidence in `[0.0, 1.0]`.
+    pub confidence: f64,
+    /// Function byte size in the old binary.
+    pub old_size_bytes: u32,
+    /// Function byte size in the new binary (if matched).
+    pub new_size_bytes: Option<u32>,
+    /// Human-readable rationale / evidence strings.
+    pub evidence: Vec<String>,
+}
+
+/// Aggregate counters summarizing a [`RelocReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RelocSummary {
+    pub old_function_count: usize,
+    pub new_function_count: usize,
+    pub matched_count: usize,
+    pub wave1_exact_count: usize,
+    pub wave2_structural_count: usize,
+    pub wave3_propagation_count: usize,
+    pub inlined_count: usize,
+    pub ambiguous_count: usize,
+    pub unmatched_old_count: usize,
+    pub unmatched_new_count: usize,
+    pub vtable_diff_count: usize,
+    pub vtable_shifted_slot_count: usize,
+    pub vtable_inserted_slot_count: usize,
+    pub vtable_removed_slot_count: usize,
+    pub vtable_target_changed_count: usize,
+}
+
+/// Complete cross-build function and vtable relocation report produced by [`relocate_binaries`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelocReport {
+    /// Preferred image base of the old PE image.
+    pub old_image_base: u64,
+    /// Preferred image base of the new PE image.
+    pub new_image_base: u64,
+    /// Whether PE export names were enabled as Wave 1 anchors.
+    pub use_export_names: bool,
+    /// Per-function relocation records sorted by `old_rva`.
+    pub matches: Vec<FunctionMatch>,
+    /// Structured per-vtable diffs sorted by `(class_name, subobject_offset)`.
+    pub vtable_diffs: Vec<VtableDiff>,
+    /// Sorted RVAs of functions in the new binary with no matched old counterpart.
+    pub unmatched_new_functions: Vec<u32>,
+    /// Summary statistics.
+    pub summary: RelocSummary,
+}
+
+impl RelocReport {
+    /// Look up the [`FunctionMatch`] record for `old_rva` (binary search, $O(\log N)$).
+    pub fn match_for_old(&self, old_rva: u32) -> Option<&FunctionMatch> {
+        self.matches
+            .binary_search_by_key(&old_rva, |m| m.old_rva)
+            .ok()
+            .map(|idx| &self.matches[idx])
+    }
+
+    /// Return the relocated `new_rva` for `old_rva` if matched.
+    pub fn new_rva_for(&self, old_rva: u32) -> Option<u32> {
+        self.match_for_old(old_rva).and_then(|m| m.new_rva)
+    }
+
+    /// Return the `old_rva` that relocated to `new_rva`, if any.
+    pub fn old_rva_for(&self, new_rva: u32) -> Option<u32> {
+        self.matches
+            .iter()
+            .find(|m| m.new_rva == Some(new_rva))
+            .map(|m| m.old_rva)
+    }
+
+    /// Look up the [`VtableDiff`] for `(class_name, subobject_offset)` matching either
+    /// demangled or mangled class name.
+    pub fn vtable_diff(&self, class_name: &str, subobject_offset: u32) -> Option<&VtableDiff> {
+        self.vtable_diffs.iter().find(|d| {
+            (d.class_name == class_name || d.mangled_class_name == class_name)
+                && d.subobject_offset == subobject_offset
+        })
+    }
+
+    /// Return all [`VtableDiff`] entries belonging to `class_name` (primary + secondary).
+    pub fn vtable_diffs_for_class(&self, class_name: &str) -> Vec<&VtableDiff> {
+        self.vtable_diffs
+            .iter()
+            .filter(|d| d.class_name == class_name || d.mangled_class_name == class_name)
+            .collect()
+    }
+
+    /// Return all functions classified as [`RelocStatus::InlinedIntoCallers`].
+    pub fn inlined_functions(&self) -> Vec<&FunctionMatch> {
+        self.matches
+            .iter()
+            .filter(|m| matches!(m.status, RelocStatus::InlinedIntoCallers { .. }))
+            .collect()
+    }
+
+    /// Return all functions classified as [`RelocStatus::Ambiguous`].
+    pub fn ambiguous_functions(&self) -> Vec<&FunctionMatch> {
+        self.matches
+            .iter()
+            .filter(|m| matches!(m.status, RelocStatus::Ambiguous { .. }))
+            .collect()
+    }
+
+    /// Serialize to compact JSON.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(self)
+    }
+
+    /// Serialize to pretty-printed JSON.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Deserialize from JSON.
+    pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+}
+
+/// Internal committed 1-to-1 match state.
+#[derive(Debug, Clone)]
+struct CommittedMatch {
+    new_rva: u32,
+    wave: MatchWave,
+    anchor: Option<AnchorKind>,
+    confidence: f64,
+    evidence: Vec<String>,
+}
+
+/// Mutable bijection state shared across all 3 waves.
+struct MatchState {
+    old_to_new: FastU32Map<CommittedMatch>,
+    new_to_old: FastU32Map<u32>,
+}
+
+impl MatchState {
+    fn new(cap: usize) -> Self {
+        Self {
+            old_to_new: new_u32_map(cap),
+            new_to_old: new_u32_map(cap),
+        }
+    }
+
+    #[inline]
+    fn is_old_matched(&self, old_rva: u32) -> bool {
+        self.old_to_new.contains_key(&old_rva)
+    }
+
+    #[inline]
+    fn is_new_matched(&self, new_rva: u32) -> bool {
+        self.new_to_old.contains_key(&new_rva)
+    }
+
+    #[inline]
+    fn mapped_new(&self, old_rva: u32) -> Option<u32> {
+        self.old_to_new.get(&old_rva).map(|m| m.new_rva)
+    }
+
+    fn try_commit(
+        &mut self,
+        old_rva: u32,
+        new_rva: u32,
+        wave: MatchWave,
+        anchor: Option<AnchorKind>,
+        confidence: f64,
+        evidence: String,
+    ) -> bool {
+        if self.is_old_matched(old_rva) || self.is_new_matched(new_rva) {
+            return false;
+        }
+        self.old_to_new.insert(
+            old_rva,
+            CommittedMatch {
+                new_rva,
+                wave,
+                anchor,
+                confidence: confidence.clamp(0.0, 1.0),
+                evidence: vec![evidence],
+            },
+        );
+        self.new_to_old.insert(new_rva, old_rva);
+        true
+    }
+
+    fn rva_map(&self) -> FastU32Map<u32> {
+        let mut map = new_u32_map(self.old_to_new.len());
+        for (&old_rva, cm) in &self.old_to_new {
+            map.insert(old_rva, cm.new_rva);
+        }
+        map
+    }
+}
+
+/// Run the full 3-Wave Win64 cross-build function & vtable relocator.
+pub fn relocate_binaries(
+    old_pe: &Pe64,
+    old_graph: &CallGraph,
+    old_rtti: &RttiIndex,
+    new_pe: &Pe64,
+    new_graph: &CallGraph,
+    new_rtti: &RttiIndex,
+    opts: &RelocOptions,
+) -> RelocReport {
+    // Parallel per-function feature extraction + corpus-wide IDF constant weighting.
+    let (old_feats, new_feats) = rayon::join(
+        || BinaryFeatures::extract(old_pe, old_graph),
+        || BinaryFeatures::extract(new_pe, new_graph),
+    );
+    let idf = IdfTable::build(&old_feats, &new_feats);
+
+    let mut state = MatchState::new(old_feats.ordered_rvas.len().min(new_feats.ordered_rvas.len()));
+
+    // Collect symbol / export hints (empty when `use_export_names == false` and hints are empty).
+    let old_names = collect_symbol_names(old_pe, old_graph, &opts.old_symbol_hints, opts.use_export_names);
+    let new_names = collect_symbol_names(new_pe, new_graph, &opts.new_symbol_hints, opts.use_export_names);
+
+    // =========================================================================
+    // WAVE 1: Exact High-Confidence Anchors
+    // =========================================================================
+
+    // Stage 1A: Explicit symbol hints & optional PE export names.
+    wave1_symbol_anchors(
+        old_pe,
+        old_graph,
+        new_pe,
+        new_graph,
+        opts,
+        &mut state,
+    );
+
+    // Stage 1B: PE AddressOfEntryPoint anchor.
+    wave1_entry_point_anchor(old_pe, new_pe, &old_feats, &new_feats, &idf, &mut state);
+
+    // Stage 1C: Unique ASCII / UTF-16LE string-xref anchors (with caller-dominance inlining resolution).
+    wave1_string_anchors(
+        old_graph,
+        new_graph,
+        &old_feats,
+        &new_feats,
+        &idf,
+        &mut state,
+    );
+
+    // Stage 1D: RTTI class & LCS-aligned vtable slot anchors + unique ctor/dtor anchors.
+    {
+        let known_o2n = state.rva_map();
+        let vt_res = align_all_vtables(
+            old_rtti,
+            new_rtti,
+            &old_feats,
+            &new_feats,
+            &idf,
+            &known_o2n,
+            &state.new_to_old,
+            &old_names,
+            &new_names,
+        );
+        for (old_rva, new_rva, conf, reason) in vt_res.slot_anchors {
+            if old_feats.get(old_rva).is_some() && new_feats.get(new_rva).is_some() {
+                state.try_commit(
+                    old_rva,
+                    new_rva,
+                    MatchWave::ExactAnchor,
+                    Some(AnchorKind::RttiVtableSlot),
+                    conf,
+                    reason,
+                );
+            }
+        }
+        for (old_rva, new_rva, conf, reason) in vt_res.ctor_dtor_anchors {
+            if old_feats.get(old_rva).is_some() && new_feats.get(new_rva).is_some() {
+                state.try_commit(
+                    old_rva,
+                    new_rva,
+                    MatchWave::ExactAnchor,
+                    Some(AnchorKind::RttiCtorDtor),
+                    conf,
+                    reason,
+                );
+            }
+        }
+    }
+
+    // Stage 1E: Binary-wide unique RIP-masked byte signatures.
+    wave1_unique_masked_signatures(
+        old_rtti,
+        new_rtti,
+        &old_feats,
+        &new_feats,
+        opts.min_exact_sig_bytes,
+        &mut state,
+    );
+
+    // =========================================================================
+    // WAVE 2: Structural, `.xdata` Unwind & IDF-Weighted Constant Fingerprints
+    // =========================================================================
+    wave2_structural_matching(&old_feats, &new_feats, &idf, opts, &mut state);
+
+    // =========================================================================
+    // WAVE 3: Iterative Call-Graph, `addr_taken_by` & `data_ptr_xref` Propagation
+    // =========================================================================
+    wave3_callgraph_propagation(
+        old_graph,
+        old_rtti,
+        new_graph,
+        new_rtti,
+        &old_feats,
+        &new_feats,
+        &idf,
+        opts,
+        &mut state,
+    );
+
+    // =========================================================================
+    // Finalize Vtable Diffs using full 3-wave match map
+    // =========================================================================
+    let final_o2n = state.rva_map();
+    let final_vt = align_all_vtables(
+        old_rtti,
+        new_rtti,
+        &old_feats,
+        &new_feats,
+        &idf,
+        &final_o2n,
+        &state.new_to_old,
+        &old_names,
+        &new_names,
+    );
+    let vtable_diffs = final_vt.diffs;
+
+    // =========================================================================
+    // Post-Pass: InlinedIntoCallers Detection & Ambiguous Classification
+    // =========================================================================
+    let unmatched_old: Vec<u32> = old_feats
+        .ordered_rvas
+        .iter()
+        .copied()
+        .filter(|r| !state.is_old_matched(*r))
+        .collect();
+    let unmatched_new: Vec<u32> = new_feats
+        .ordered_rvas
+        .iter()
+        .copied()
+        .filter(|r| !state.is_new_matched(*r))
+        .collect();
+
+    // Precompute best old score for each unmatched new function to detect reverse near-ties.
+    let mut rev_top_scores: FastU32Map<(f64, f64)> = new_u32_map(unmatched_new.len());
+    let mut ambig_candidates_by_old: FastU32Map<Vec<AmbiguousCandidate>> =
+        new_u32_map(unmatched_old.len());
+
+    if !unmatched_old.is_empty() && !unmatched_new.is_empty() {
+        let scored_unmatched: Vec<(u32, Vec<AmbiguousCandidate>)> = unmatched_old
+            .par_iter()
+            .map(|&old_rva| {
+                let Some(of) = old_feats.get(old_rva) else {
+                    return (old_rva, Vec::new());
+                };
+                let mut scores: Vec<(u32, f64)> = unmatched_new
+                    .iter()
+                    .filter_map(|&new_rva| {
+                        let nf = new_feats.get(new_rva)?;
+                        let s = structural_similarity(of, nf, &idf);
+                        if s >= opts.min_structural_score {
+                            Some((new_rva, s))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                if let Some(&(_, best)) = scores.first() {
+                    let near: Vec<AmbiguousCandidate> = scores
+                        .into_iter()
+                        .filter(|&(_, s)| best - s <= opts.ambiguity_margin)
+                        .take(8)
+                        .map(|(new_rva, score)| AmbiguousCandidate { new_rva, score })
+                        .collect();
+                    (old_rva, near)
+                } else {
+                    (old_rva, Vec::new())
+                }
+            })
+            .collect();
+
+        for (old_rva, cands) in scored_unmatched {
+            for c in &cands {
+                let entry = rev_top_scores.entry(c.new_rva).or_insert((0.0, 0.0));
+                if c.score > entry.0 {
+                    entry.1 = entry.0;
+                    entry.0 = c.score;
+                } else if c.score > entry.1 {
+                    entry.1 = c.score;
+                }
+            }
+            if !cands.is_empty() {
+                ambig_candidates_by_old.insert(old_rva, cands);
+            }
+        }
+    }
+
+    // Assemble final sorted `matches` list and `RelocSummary`.
+    let mut matches = Vec::with_capacity(old_feats.ordered_rvas.len());
+    let mut summary = RelocSummary {
+        old_function_count: old_feats.ordered_rvas.len(),
+        new_function_count: new_feats.ordered_rvas.len(),
+        unmatched_new_count: unmatched_new.len(),
+        vtable_diff_count: vtable_diffs.len(),
+        ..RelocSummary::default()
+    };
+
+    for vd in &vtable_diffs {
+        for s in &vd.slots {
+            match s.status {
+                VtableSlotStatus::SlotShifted { .. } => summary.vtable_shifted_slot_count += 1,
+                VtableSlotStatus::Inserted => summary.vtable_inserted_slot_count += 1,
+                VtableSlotStatus::Removed => summary.vtable_removed_slot_count += 1,
+                VtableSlotStatus::TargetChanged => summary.vtable_target_changed_count += 1,
+                VtableSlotStatus::Unchanged => {}
+            }
+        }
+    }
+
+    for &old_rva in &old_feats.ordered_rvas {
+        let old_size = old_feats.get(old_rva).map_or(0, |f| f.size_bytes);
+
+        if let Some(cm) = state.old_to_new.get(&old_rva) {
+            let new_size = new_feats.get(cm.new_rva).map(|f| f.size_bytes);
+            summary.matched_count += 1;
+            match cm.wave {
+                MatchWave::ExactAnchor => summary.wave1_exact_count += 1,
+                MatchWave::StructuralFingerprint => summary.wave2_structural_count += 1,
+                MatchWave::CallgraphPropagation => summary.wave3_propagation_count += 1,
+            }
+            matches.push(FunctionMatch {
+                old_rva,
+                new_rva: Some(cm.new_rva),
+                status: RelocStatus::Matched {
+                    new_rva: cm.new_rva,
+                    wave: cm.wave,
+                    anchor: cm.anchor,
+                },
+                wave: Some(cm.wave),
+                confidence: cm.confidence,
+                old_size_bytes: old_size,
+                new_size_bytes: new_size,
+                evidence: cm.evidence.clone(),
+            });
+            continue;
+        }
+
+        // Check `InlinedIntoCallers` first for unmatched old functions.
+        if let Some((callers_in_new, conf, evidence)) = detect_inlined_into_callers(
+            old_rva,
+            old_graph,
+            new_graph,
+            &old_feats,
+            &new_feats,
+            &idf,
+            &state,
+        ) {
+            summary.inlined_count += 1;
+            matches.push(FunctionMatch {
+                old_rva,
+                new_rva: None,
+                status: RelocStatus::InlinedIntoCallers { callers_in_new },
+                wave: None,
+                confidence: conf,
+                old_size_bytes: old_size,
+                new_size_bytes: None,
+                evidence,
+            });
+            continue;
+        }
+
+        // Check `Ambiguous` near-ties (e.g. callerless ICF twins).
+        if let Some(cands) = ambig_candidates_by_old.get(&old_rva) {
+            let is_ambig = cands.len() >= 2
+                || (cands.len() == 1
+                    && rev_top_scores
+                        .get(&cands[0].new_rva)
+                        .is_some_and(|&(b1, b2)| b2 > 0.0 && b1 - b2 <= opts.ambiguity_margin));
+            if is_ambig {
+                let top_score = cands[0].score;
+                let cand_list: String = cands
+                    .iter()
+                    .map(|c| format!("0x{:x} ({:.3})", c.new_rva, c.score))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                summary.ambiguous_count += 1;
+                matches.push(FunctionMatch {
+                    old_rva,
+                    new_rva: None,
+                    status: RelocStatus::Ambiguous {
+                        candidates: cands.clone(),
+                    },
+                    wave: None,
+                    confidence: top_score,
+                    old_size_bytes: old_size,
+                    new_size_bytes: None,
+                    evidence: vec![format!("ambiguous near-tie candidates: {cand_list}")],
+                });
+                continue;
+            }
+        }
+
+        summary.unmatched_old_count += 1;
+        matches.push(FunctionMatch {
+            old_rva,
+            new_rva: None,
+            status: RelocStatus::Unmatched,
+            wave: None,
+            confidence: 0.0,
+            old_size_bytes: old_size,
+            new_size_bytes: None,
+            evidence: Vec::new(),
+        });
+    }
+
+    RelocReport {
+        old_image_base: old_pe.image_base,
+        new_image_base: new_pe.image_base,
+        use_export_names: opts.use_export_names,
+        matches,
+        vtable_diffs,
+        unmatched_new_functions: unmatched_new,
+        summary,
+    }
+}
+
+/// Collect optional `rva -> name` symbol hints and (if enabled) PE export names for valid functions.
+fn collect_symbol_names(
+    pe: &Pe64,
+    graph: &CallGraph,
+    hints: &BTreeMap<u32, String>,
+    use_exports: bool,
+) -> BTreeMap<u32, String> {
+    let mut map = BTreeMap::new();
+    if use_exports {
+        for exp in &pe.exports {
+            if exp.forwarder.is_some() {
+                continue;
+            }
+            if let Some(ref name) = exp.name {
+                if graph.is_function_entry(exp.rva) {
+                    map.entry(exp.rva).or_insert_with(|| name.clone());
+                }
+            }
+        }
+    }
+    for (&rva, name) in hints {
+        if graph.is_function_entry(rva) {
+            map.insert(rva, name.clone());
+        }
+    }
+    map
+}
+
+/// Wave 1A: match unique symbol hints and (when `opts.use_export_names == true`) unique PE exports.
+fn wave1_symbol_anchors(
+    old_pe: &Pe64,
+    old_graph: &CallGraph,
+    new_pe: &Pe64,
+    new_graph: &CallGraph,
+    opts: &RelocOptions,
+    state: &mut MatchState,
+) {
+    // Explicit symbol hints first.
+    if !opts.old_symbol_hints.is_empty() && !opts.new_symbol_hints.is_empty() {
+        let mut old_by_name: IndexMap<&str, Vec<u32>> = IndexMap::new();
+        for (&rva, name) in &opts.old_symbol_hints {
+            if old_graph.is_function_entry(rva) {
+                old_by_name.entry(name.as_str()).or_default().push(rva);
+            }
+        }
+        let mut new_by_name: IndexMap<&str, Vec<u32>> = IndexMap::new();
+        for (&rva, name) in &opts.new_symbol_hints {
+            if new_graph.is_function_entry(rva) {
+                new_by_name.entry(name.as_str()).or_default().push(rva);
+            }
+        }
+        for (name, old_rvas) in old_by_name {
+            if old_rvas.len() == 1 {
+                if let Some(new_rvas) = new_by_name.get(name) {
+                    if new_rvas.len() == 1 {
+                        state.try_commit(
+                            old_rvas[0],
+                            new_rvas[0],
+                            MatchWave::ExactAnchor,
+                            Some(AnchorKind::SymbolHint),
+                            1.0,
+                            format!("symbol hint `{name}`"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Optional PE export names.
+    if opts.use_export_names {
+        let mut old_by_name: IndexMap<&str, Vec<u32>> = IndexMap::new();
+        for exp in &old_pe.exports {
+            if exp.forwarder.is_none() {
+                if let Some(ref name) = exp.name {
+                    if old_graph.is_function_entry(exp.rva) {
+                        old_by_name.entry(name.as_str()).or_default().push(exp.rva);
+                    }
+                }
+            }
+        }
+        let mut new_by_name: IndexMap<&str, Vec<u32>> = IndexMap::new();
+        for exp in &new_pe.exports {
+            if exp.forwarder.is_none() {
+                if let Some(ref name) = exp.name {
+                    if new_graph.is_function_entry(exp.rva) {
+                        new_by_name.entry(name.as_str()).or_default().push(exp.rva);
+                    }
+                }
+            }
+        }
+        for (name, old_rvas) in old_by_name {
+            if old_rvas.len() == 1 {
+                if let Some(new_rvas) = new_by_name.get(name) {
+                    if new_rvas.len() == 1 {
+                        state.try_commit(
+                            old_rvas[0],
+                            new_rvas[0],
+                            MatchWave::ExactAnchor,
+                            Some(AnchorKind::ExportName),
+                            1.0,
+                            format!("PE export `{name}`"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Wave 1B: anchor PE `AddressOfEntryPoint` when present in both builds and compatible.
+fn wave1_entry_point_anchor(
+    old_pe: &Pe64,
+    new_pe: &Pe64,
+    old_feats: &BinaryFeatures,
+    new_feats: &BinaryFeatures,
+    idf: &IdfTable,
+    state: &mut MatchState,
+) {
+    let old_ep = old_pe.entry_point_rva;
+    let new_ep = new_pe.entry_point_rva;
+    if old_ep == 0 || new_ep == 0 || state.is_old_matched(old_ep) || state.is_new_matched(new_ep) {
+        return;
+    }
+    if let (Some(of), Some(nf)) = (old_feats.get(old_ep), new_feats.get(new_ep)) {
+        if !has_hard_semantic_conflict(of, nf) {
+            let sim = structural_similarity(of, nf, idf);
+            if sim >= 0.35 {
+                let conf = if sim >= 0.95 { 1.0 } else { 0.98 };
+                state.try_commit(
+                    old_ep,
+                    new_ep,
+                    MatchWave::ExactAnchor,
+                    Some(AnchorKind::EntryPoint),
+                    conf,
+                    format!("PE entry point 0x{old_ep:x} -> 0x{new_ep:x}"),
+                );
+            }
+        }
+    }
+}
+
+/// Wave 1C: match functions via binary-wide unique ASCII / UTF-16LE string literal xrefs,
+/// resolving many-to-1 conflicts caused by callee inlining via call-graph caller dominance.
+fn wave1_string_anchors(
+    old_graph: &CallGraph,
+    new_graph: &CallGraph,
+    old_feats: &BinaryFeatures,
+    new_feats: &BinaryFeatures,
+    idf: &IdfTable,
+    state: &mut MatchState,
+) {
+    let mut old_str_refs: IndexMap<(bool, String), Vec<u32>> = IndexMap::new();
+    for &rva in &old_feats.ordered_rvas {
+        if let Some(f) = old_feats.get(rva) {
+            for s in &f.strings {
+                if s.1.len() >= 3 {
+                    old_str_refs.entry(s.clone()).or_default().push(rva);
+                }
+            }
+        }
+    }
+
+    let mut new_str_refs: IndexMap<(bool, String), Vec<u32>> = IndexMap::new();
+    for &rva in &new_feats.ordered_rvas {
+        if let Some(f) = new_feats.get(rva) {
+            for s in &f.strings {
+                if s.1.len() >= 3 {
+                    new_str_refs.entry(s.clone()).or_default().push(rva);
+                }
+            }
+        }
+    }
+
+    // Collect all unique-in-both-builds string proposals.
+    let mut by_old: BTreeMap<u32, BTreeMap<u32, Vec<String>>> = BTreeMap::new();
+    let mut by_new: BTreeMap<u32, BTreeMap<u32, Vec<String>>> = BTreeMap::new();
+
+    for (key, old_list) in &old_str_refs {
+        if old_list.len() != 1 {
+            continue;
+        }
+        let Some(new_list) = new_str_refs.get(key) else {
+            continue;
+        };
+        if new_list.len() != 1 {
+            continue;
+        }
+        let old_rva = old_list[0];
+        let new_rva = new_list[0];
+        let label = if key.0 {
+            format!("u\"{}\"", key.1)
+        } else {
+            format!("\"{}\"", key.1)
+        };
+        by_old
+            .entry(old_rva)
+            .or_default()
+            .entry(new_rva)
+            .or_default()
+            .push(label.clone());
+        by_new
+            .entry(new_rva)
+            .or_default()
+            .entry(old_rva)
+            .or_default()
+            .push(label);
+    }
+
+    // Pass 1: clean 1-to-1 unique string anchors with zero conflicts.
+    for (&old_rva, new_targets) in &by_old {
+        if new_targets.len() != 1 {
+            continue;
+        }
+        let (&new_rva, labels) = new_targets.iter().next().unwrap();
+        if by_new.get(&new_rva).is_some_and(|m| m.len() == 1) {
+            state.try_commit(
+                old_rva,
+                new_rva,
+                MatchWave::ExactAnchor,
+                Some(AnchorKind::UniqueStringXref),
+                0.99,
+                format!("unique string xref {}", labels.join(", ")),
+            );
+        }
+    }
+
+    // Pass 2: Many-to-1 conflicts onto a single `new_rva` (classic inlining absorption, e.g.
+    // `entry_alpha` + `mid_beta` both claiming `entry_alpha_v2` via their respective strings).
+    for (&new_rva, claimants_map) in &by_new {
+        if state.is_new_matched(new_rva) || claimants_map.len() < 2 {
+            continue;
+        }
+        let claimants: Vec<u32> = claimants_map
+            .keys()
+            .copied()
+            .filter(|&o| !state.is_old_matched(o))
+            .collect();
+        if claimants.len() < 2 {
+            continue;
+        }
+
+        if let Some(winner) = resolve_caller_dominance(&claimants, old_graph) {
+            let labels = &claimants_map[&winner];
+            state.try_commit(
+                winner,
+                new_rva,
+                MatchWave::ExactAnchor,
+                Some(AnchorKind::UniqueStringXref),
+                0.97,
+                format!(
+                    "unique string xref {} (caller dominates inlined callee in conflict set)",
+                    labels.join(", ")
+                ),
+            );
+            continue;
+        }
+
+        // Fallback if no caller-callee relationship: require more unique strings AND strong structural lead.
+        let Some(nf) = new_feats.get(new_rva) else {
+            continue;
+        };
+        let mut ranked: Vec<(u32, usize, f64)> = claimants
+            .iter()
+            .filter_map(|&o| {
+                let of = old_feats.get(o)?;
+                let cnt = claimants_map[&o].len();
+                let sim = structural_similarity(of, nf, idf);
+                Some((o, cnt, sim))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        if ranked.len() >= 2 && ranked[0].1 > ranked[1].1 && ranked[0].2 >= ranked[1].2 + 0.15 {
+            let winner = ranked[0].0;
+            let labels = &claimants_map[&winner];
+            state.try_commit(
+                winner,
+                new_rva,
+                MatchWave::ExactAnchor,
+                Some(AnchorKind::UniqueStringXref),
+                0.94,
+                format!("dominant unique string xref {}", labels.join(", ")),
+            );
+        }
+    }
+
+    // Pass 3: 1-to-Many conflicts from a single `old_rva` (outlining in new build).
+    for (&old_rva, targets_map) in &by_old {
+        if state.is_old_matched(old_rva) || targets_map.len() < 2 {
+            continue;
+        }
+        let targets: Vec<u32> = targets_map
+            .keys()
+            .copied()
+            .filter(|&n| !state.is_new_matched(n))
+            .collect();
+        if targets.len() < 2 {
+            continue;
+        }
+        if let Some(winner) = resolve_caller_dominance(&targets, new_graph) {
+            let labels = &targets_map[&winner];
+            state.try_commit(
+                old_rva,
+                winner,
+                MatchWave::ExactAnchor,
+                Some(AnchorKind::UniqueStringXref),
+                0.96,
+                format!(
+                    "unique string xref {} (outer caller over outlined helper)",
+                    labels.join(", ")
+                ),
+            );
+        }
+    }
+}
+
+/// Given a conflict set of functions in `graph`, return the unique root caller that calls
+/// (directly or transitively up to depth 4) at least one other member without being called
+/// by any other member.
+fn resolve_caller_dominance(members: &[u32], graph: &CallGraph) -> Option<u32> {
+    let member_set: BTreeSet<u32> = members.iter().copied().collect();
+    let mut reachable: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for &m in members {
+        let mut reaches = BTreeSet::new();
+        for node in graph.callees(m, 4) {
+            if node.rva != m && member_set.contains(&node.rva) {
+                reaches.insert(node.rva);
+            }
+        }
+        reachable.insert(m, reaches);
+    }
+
+    let mut roots = Vec::new();
+    for &m in members {
+        let mut dominates = 0usize;
+        let mut dominated_by = 0usize;
+        for &other in members {
+            if other == m {
+                continue;
+            }
+            let m_calls_other = reachable.get(&m).is_some_and(|s| s.contains(&other));
+            let other_calls_m = reachable.get(&other).is_some_and(|s| s.contains(&m));
+            if m_calls_other && !other_calls_m {
+                dominates += 1;
+            } else if other_calls_m && !m_calls_other {
+                dominated_by += 1;
+            }
+        }
+        if dominated_by == 0 && dominates > 0 {
+            roots.push(m);
+        }
+    }
+
+    if roots.len() == 1 {
+        Some(roots[0])
+    } else {
+        None
+    }
+}
+
+/// Wave 1E: match functions whose chunk-segmented RIP-masked byte signature is unique
+/// across the ENTIRE old binary and unique across the ENTIRE new binary.
+fn wave1_unique_masked_signatures(
+    old_rtti: &RttiIndex,
+    new_rtti: &RttiIndex,
+    old_feats: &BinaryFeatures,
+    new_feats: &BinaryFeatures,
+    min_sig_bytes: usize,
+    state: &mut MatchState,
+) {
+    let mut old_buckets: IndexMap<&[Vec<u8>], Vec<u32>> = IndexMap::new();
+    for &rva in &old_feats.ordered_rvas {
+        if let Some(f) = old_feats.get(rva) {
+            if f.masked_len >= min_sig_bytes {
+                old_buckets.entry(&f.masked_chunks).or_default().push(rva);
+            }
+        }
+    }
+
+    let mut new_buckets: IndexMap<&[Vec<u8>], Vec<u32>> = IndexMap::new();
+    for &rva in &new_feats.ordered_rvas {
+        if let Some(f) = new_feats.get(rva) {
+            if f.masked_len >= min_sig_bytes {
+                new_buckets.entry(&f.masked_chunks).or_default().push(rva);
+            }
+        }
+    }
+
+    for (chunks, old_list) in old_buckets {
+        if old_list.len() != 1 {
+            continue;
+        }
+        let Some(new_list) = new_buckets.get(chunks) else {
+            continue;
+        };
+        if new_list.len() != 1 {
+            continue;
+        }
+        let old_rva = old_list[0];
+        let new_rva = new_list[0];
+        if state.is_old_matched(old_rva) || state.is_new_matched(new_rva) {
+            continue;
+        }
+        let (Some(of), Some(nf)) = (old_feats.get(old_rva), new_feats.get(new_rva)) else {
+            continue;
+        };
+        if has_hard_semantic_conflict(of, nf) {
+            continue;
+        }
+        if has_rtti_class_conflict(old_rva, new_rva, old_rtti, new_rtti) {
+            continue;
+        }
+        state.try_commit(
+            old_rva,
+            new_rva,
+            MatchWave::ExactAnchor,
+            Some(AnchorKind::UniqueMaskedSignature),
+            0.96,
+            format!(
+                "unique RIP-masked signature ({}B, hash=0x{:016x})",
+                of.masked_len, of.masked_hash
+            ),
+        );
+    }
+}
+
+/// True if both functions appear in RTTI vtables yet share zero common class names.
+fn has_rtti_class_conflict(
+    old_rva: u32,
+    new_rva: u32,
+    old_rtti: &RttiIndex,
+    new_rtti: &RttiIndex,
+) -> bool {
+    let old_refs = old_rtti.vtables_containing_func(old_rva);
+    let new_refs = new_rtti.vtables_containing_func(new_rva);
+    if old_refs.is_empty() || new_refs.is_empty() {
+        return false;
+    }
+    let old_classes: BTreeSet<&str> = old_refs.iter().map(|r| r.class_name.as_str()).collect();
+    !new_refs
+        .iter()
+        .any(|r| old_classes.contains(r.class_name.as_str()))
+}
+
+/// Wave 2: parallel structural, `.xdata` unwind, and IDF-constant fingerprint matching
+/// with iterative greedy mutual-best bipartite assignment.
+fn wave2_structural_matching(
+    old_feats: &BinaryFeatures,
+    new_feats: &BinaryFeatures,
+    idf: &IdfTable,
+    opts: &RelocOptions,
+    state: &mut MatchState,
+) {
+    // Up to 4 mutual-best rounds so committing a clear match unblocks clean secondary pairs
+    // without breaking true ties (ICF twins remain tied on every round).
+    for _round in 0..4 {
+        let old_unmatched: Vec<u32> = old_feats
+            .ordered_rvas
+            .iter()
+            .copied()
+            .filter(|r| !state.is_old_matched(*r))
+            .collect();
+        let new_unmatched: Vec<u32> = new_feats
+            .ordered_rvas
+            .iter()
+            .copied()
+            .filter(|r| !state.is_new_matched(*r))
+            .collect();
+
+        if old_unmatched.is_empty() || new_unmatched.is_empty() {
+            break;
+        }
+
+        let use_all_pairs =
+            old_unmatched.len().saturating_mul(new_unmatched.len()) <= ALL_PAIRS_THRESHOLD;
+
+        // Build candidate index only if we are on a huge binary.
+        let large_index = if use_all_pairs {
+            None
+        } else {
+            Some(LargeBinaryCandidateIndex::build(&new_unmatched, new_feats))
+        };
+
+        struct Wave2OldScore {
+            old_rva: u32,
+            best: Option<(u32, f64, f64)>,
+            strong_pairs: Vec<(u32, f64)>,
+        }
+
+        // Score candidates in parallel per unmatched old function.
+        let per_old: Vec<Wave2OldScore> = old_unmatched
+            .par_iter()
+            .map(|&old_rva| {
+                let Some(of) = old_feats.get(old_rva) else {
+                    return Wave2OldScore {
+                        old_rva,
+                        best: None,
+                        strong_pairs: Vec::new(),
+                    };
+                };
+                let candidates: Vec<u32> = if let Some(ref idx) = large_index {
+                    idx.candidates_for(of)
+                } else {
+                    new_unmatched.clone()
+                };
+
+                let mut best_new = 0u32;
+                let mut best_score = -1.0f64;
+                let mut second_score = -1.0f64;
+                let mut strong_pairs = Vec::new();
+
+                for new_rva in candidates {
+                    let Some(nf) = new_feats.get(new_rva) else {
+                        continue;
+                    };
+                    let s = structural_similarity(of, nf, idf);
+                    if s >= opts.min_structural_score - opts.ambiguity_margin {
+                        strong_pairs.push((new_rva, s));
+                    }
+                    if s > best_score || (s == best_score && new_rva < best_new) {
+                        second_score = best_score;
+                        best_score = s;
+                        best_new = new_rva;
+                    } else if s > second_score {
+                        second_score = s;
+                    }
+                }
+
+                let best = if best_score >= opts.min_structural_score {
+                    Some((best_new, best_score, second_score.max(0.0)))
+                } else {
+                    None
+                };
+                Wave2OldScore {
+                    old_rva,
+                    best,
+                    strong_pairs,
+                }
+            })
+            .collect();
+
+        // Compute reverse best & second-best per `new_rva`.
+        let mut best_for_new: FastU32Map<(u32, f64, f64)> = new_u32_map(new_unmatched.len());
+        for entry_old in &per_old {
+            for &(new_rva, s) in &entry_old.strong_pairs {
+                let entry = best_for_new.entry(new_rva).or_insert((0, -1.0, -1.0));
+                if s > entry.1 || (s == entry.1 && entry_old.old_rva < entry.0) {
+                    entry.2 = entry.1;
+                    entry.1 = s;
+                    entry.0 = entry_old.old_rva;
+                } else if s > entry.2 {
+                    entry.2 = s;
+                }
+            }
+        }
+
+        // Collect strictly mutual-best pairs exceeding `min_structural_score` and `ambiguity_margin`.
+        let mut mutual: Vec<(u32, u32, f64)> = Vec::new();
+        for entry_old in &per_old {
+            let Some((new_rva, old_best, old_second)) = entry_old.best else {
+                continue;
+            };
+            if old_best - old_second < opts.ambiguity_margin {
+                continue;
+            }
+            if let Some(&(rev_old, new_best, new_second)) = best_for_new.get(&new_rva) {
+                let rev_margin = new_best - new_second.max(0.0);
+                if rev_old == entry_old.old_rva && rev_margin >= opts.ambiguity_margin {
+                    mutual.push((entry_old.old_rva, new_rva, old_best));
+                }
+            }
+        }
+
+        if mutual.is_empty() {
+            break;
+        }
+
+        mutual.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        let mut committed = 0usize;
+        for (old_rva, new_rva, score) in mutual {
+            if state.try_commit(
+                old_rva,
+                new_rva,
+                MatchWave::StructuralFingerprint,
+                None,
+                score,
+                format!("structural/unwind/IDF fingerprint mutual-best (score={score:.3})"),
+            ) {
+                committed += 1;
+            }
+        }
+        if committed == 0 {
+            break;
+        }
+    }
+}
+
+/// Inverted index for fast candidate generation on very large binaries (`> 200k` unmatched pairs).
+struct LargeBinaryCandidateIndex {
+    by_constant: BTreeMap<u64, Vec<u32>>,
+    by_import: BTreeMap<String, Vec<u32>>,
+    by_string: BTreeMap<(bool, String), Vec<u32>>,
+    by_profile: BTreeMap<(u64, u8, u32, bool, bool), Vec<u32>>,
+    by_insn_sorted: Vec<(u32, u32, u32)>, // `(insn_count, size_bytes, rva)`
+}
+
+impl LargeBinaryCandidateIndex {
+    fn build(new_unmatched: &[u32], new_feats: &BinaryFeatures) -> Self {
+        let mut by_constant: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+        let mut by_import: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+        let mut by_string: BTreeMap<(bool, String), Vec<u32>> = BTreeMap::new();
+        let mut by_profile: BTreeMap<(u64, u8, u32, bool, bool), Vec<u32>> = BTreeMap::new();
+        let mut by_insn_sorted = Vec::with_capacity(new_unmatched.len());
+
+        for &rva in new_unmatched {
+            let Some(f) = new_feats.get(rva) else {
+                continue;
+            };
+            for &c in f.constants.keys() {
+                by_constant.entry(c).or_default().push(rva);
+            }
+            for imp in f.imports.keys() {
+                by_import.entry(imp.clone()).or_default().push(rva);
+            }
+            for s in &f.strings {
+                by_string.entry(s.clone()).or_default().push(rva);
+            }
+            let pkey = (
+                f.unwind.stack_alloc_bytes,
+                f.unwind.pushed_nonvol_count,
+                f.vtable_call_count,
+                f.unwind.has_ehandler,
+                f.unwind.has_cold_chunks,
+            );
+            by_profile.entry(pkey).or_default().push(rva);
+            by_insn_sorted.push((f.insn_count, f.size_bytes, rva));
+        }
+
+        by_insn_sorted.sort_unstable();
+        Self {
+            by_constant,
+            by_import,
+            by_string,
+            by_profile,
+            by_insn_sorted,
+        }
+    }
+
+    fn candidates_for(&self, of: &FunctionFeatures) -> Vec<u32> {
+        let mut set: BTreeSet<u32> = BTreeSet::new();
+
+        for &c in of.constants.keys() {
+            if let Some(list) = self.by_constant.get(&c) {
+                if list.len() <= 64 {
+                    set.extend(list.iter().copied());
+                }
+            }
+        }
+        for imp in of.imports.keys() {
+            if let Some(list) = self.by_import.get(imp) {
+                if list.len() <= 64 {
+                    set.extend(list.iter().copied());
+                }
+            }
+        }
+        for s in &of.strings {
+            if let Some(list) = self.by_string.get(s) {
+                if list.len() <= 64 {
+                    set.extend(list.iter().copied());
+                }
+            }
+        }
+        let pkey = (
+            of.unwind.stack_alloc_bytes,
+            of.unwind.pushed_nonvol_count,
+            of.vtable_call_count,
+            of.unwind.has_ehandler,
+            of.unwind.has_cold_chunks,
+        );
+        if let Some(list) = self.by_profile.get(&pkey) {
+            for &rva in list.iter().take(64) {
+                set.insert(rva);
+            }
+        }
+
+        // Add nearest neighbors in `insn_count` window.
+        let pos = self
+            .by_insn_sorted
+            .partition_point(|&(ic, sz, _)| (ic, sz) < (of.insn_count, of.size_bytes));
+        let half = LARGE_BINARY_MAX_CANDIDATES / 2;
+        let lo = pos.saturating_sub(half);
+        let hi = (pos + half).min(self.by_insn_sorted.len());
+        for &(_, _, rva) in &self.by_insn_sorted[lo..hi] {
+            set.insert(rva);
+        }
+
+        set.into_iter().collect()
+    }
+}
+
+/// Clustered contiguous `DataPtrXref` table (e.g. static callback table `g_callback_table`).
+struct DataPtrTable {
+    start_rva: u32,
+    /// `(relative_byte_offset, target_func_rva)`
+    entries: Vec<(u32, u32)>,
+    /// Functions that reference `start_rva` (or nearby inside the table) via `DataRef`.
+    referenced_by: BTreeSet<u32>,
+}
+
+/// Precomputed relational neighborhood index for Wave 3 propagation.
+struct RelationalIndex {
+    callees: FastU32Map<Vec<(u32, CallKind)>>,
+    callers: FastU32Map<Vec<(u32, CallKind)>>,
+    addr_taken_by: FastU32Map<BTreeSet<u32>>,
+    addr_takes: FastU32Map<BTreeSet<u32>>,
+    tables: Vec<DataPtrTable>,
+    /// `func_rva -> Vec<(table_idx, relative_byte_offset)>`
+    func_table_slots: FastU32Map<Vec<(usize, u32)>>,
+    /// `func_rva -> BTreeSet<mangled_class_name>` for constructors/destructors
+    ctor_dtor_classes: FastU32Map<BTreeSet<String>>,
+}
+
+impl RelationalIndex {
+    fn build(graph: &CallGraph, rtti: &RttiIndex) -> Self {
+        let cap = graph.functions.len();
+        let mut callees: FastU32Map<Vec<(u32, CallKind)>> = new_u32_map(cap);
+        let mut callers: FastU32Map<Vec<(u32, CallKind)>> = new_u32_map(cap);
+        let mut addr_taken_by: FastU32Map<BTreeSet<u32>> = new_u32_map(cap);
+        let mut addr_takes: FastU32Map<BTreeSet<u32>> = new_u32_map(cap);
+
+        for edge in &graph.call_edges {
+            if matches!(edge.kind, CallKind::DirectCall | CallKind::TailCall)
+                && edge.callee_rva != 0
+                && edge.caller_rva != edge.callee_rva
+            {
+                callees
+                    .entry(edge.caller_rva)
+                    .or_default()
+                    .push((edge.callee_rva, edge.kind));
+                callers
+                    .entry(edge.callee_rva)
+                    .or_default()
+                    .push((edge.caller_rva, edge.kind));
+            }
+        }
+
+        for xref in &graph.data_xrefs {
+            if xref.kind == graph::XrefKind::CodeAddrTaken {
+                addr_taken_by
+                    .entry(xref.target_rva)
+                    .or_default()
+                    .insert(xref.func_rva);
+                addr_takes
+                    .entry(xref.func_rva)
+                    .or_default()
+                    .insert(xref.target_rva);
+            }
+        }
+
+        // Cluster `data_ptr_xrefs` into contiguous pointer tables (gaps <= 16 bytes).
+        let mut sorted_ptrs = graph.data_ptr_xrefs.clone();
+        sorted_ptrs.sort_unstable_by_key(|p| (p.ptr_rva, p.target_rva));
+        let mut tables: Vec<DataPtrTable> = Vec::new();
+        for p in sorted_ptrs {
+            let append = tables.last().is_some_and(|t| {
+                let last_rva = t.start_rva + t.entries.last().map_or(0, |e| e.0);
+                p.ptr_rva >= last_rva && p.ptr_rva - last_rva <= 16
+            });
+            if append {
+                let t = tables.last_mut().unwrap();
+                t.entries.push((p.ptr_rva - t.start_rva, p.target_rva));
+            } else {
+                tables.push(DataPtrTable {
+                    start_rva: p.ptr_rva,
+                    entries: vec![(0, p.target_rva)],
+                    referenced_by: BTreeSet::new(),
+                });
+            }
+        }
+
+        // Map `DataRef` xrefs onto pointer tables (by table start RVA).
+        let mut table_by_start: FastU32Map<usize> = new_u32_map(tables.len());
+        let mut func_table_slots: FastU32Map<Vec<(usize, u32)>> = new_u32_map(cap);
+        for (tid, t) in tables.iter().enumerate() {
+            table_by_start.insert(t.start_rva, tid);
+            for &(off, target) in &t.entries {
+                func_table_slots.entry(target).or_default().push((tid, off));
+            }
+        }
+        for xref in &graph.data_xrefs {
+            if xref.kind == graph::XrefKind::DataRef {
+                if let Some(&tid) = table_by_start.get(&xref.target_rva) {
+                    tables[tid].referenced_by.insert(xref.func_rva);
+                }
+            }
+        }
+
+        // Map constructors/destructors to owning mangled class names.
+        let mut ctor_dtor_classes: FastU32Map<BTreeSet<String>> = new_u32_map(rtti.classes.len() * 2);
+        for cls in &rtti.classes {
+            for &c in &cls.ctors {
+                ctor_dtor_classes
+                    .entry(c)
+                    .or_default()
+                    .insert(cls.mangled_name.clone());
+            }
+            for &d in &cls.dtors {
+                ctor_dtor_classes
+                    .entry(d)
+                    .or_default()
+                    .insert(cls.mangled_name.clone());
+            }
+        }
+
+        Self {
+            callees,
+            callers,
+            addr_taken_by,
+            addr_takes,
+            tables,
+            func_table_slots,
+            ctor_dtor_classes,
+        }
+    }
+}
+
+/// Wave 3: iterative fixed-point propagation across matched callers, callees (direct + tail),
+/// `addr_taken_by`, aligned `data_ptr_xref` tables, thunks, and RTTI class membership.
+#[allow(clippy::too_many_arguments)]
+fn wave3_callgraph_propagation(
+    old_graph: &CallGraph,
+    old_rtti: &RttiIndex,
+    new_graph: &CallGraph,
+    new_rtti: &RttiIndex,
+    old_feats: &BinaryFeatures,
+    new_feats: &BinaryFeatures,
+    idf: &IdfTable,
+    opts: &RelocOptions,
+    state: &mut MatchState,
+) {
+    let old_rel = RelationalIndex::build(old_graph, old_rtti);
+    let new_rel = RelationalIndex::build(new_graph, new_rtti);
+
+    // Precompute matched RTTI class mangled names.
+    let matched_classes: BTreeSet<String> = match_rtti_classes(old_rtti, new_rtti)
+        .into_iter()
+        .map(|p| p.old_class.mangled_name.clone())
+        .collect();
+
+    for _iter in 0..opts.max_propagation_iters {
+        let old_unmatched: Vec<u32> = old_feats
+            .ordered_rvas
+            .iter()
+            .copied()
+            .filter(|r| !state.is_old_matched(*r))
+            .collect();
+        if old_unmatched.is_empty() {
+            break;
+        }
+
+        // Align `data_ptr_xref` tables between old and new based on currently matched targets/referencers.
+        let aligned_tables = align_data_ptr_tables(&old_rel.tables, &new_rel.tables, state);
+
+        // Generate candidate pairs `(old_rva, new_rva)` connected via at least one matched neighbor.
+        let mut best_for_old: BTreeMap<u32, (u32, f64, f64, String)> = BTreeMap::new();
+        let mut best_for_new: FastU32Map<(u32, f64, f64)> = new_u32_map(old_unmatched.len());
+
+        for &old_rva in &old_unmatched {
+            let Some(of) = old_feats.get(old_rva) else {
+                continue;
+            };
+            let Some(old_gf) = old_graph.func(old_rva) else {
+                continue;
+            };
+
+            let mut candidate_news: BTreeSet<u32> = BTreeSet::new();
+
+            // 1. From matched callers: unmatched callees of the matched new caller.
+            if let Some(old_callers) = old_rel.callers.get(&old_rva) {
+                for &(c_old, _) in old_callers {
+                    if let Some(c_new) = state.mapped_new(c_old) {
+                        if let Some(new_callees) = new_rel.callees.get(&c_new) {
+                            for &(k_new, _) in new_callees {
+                                if !state.is_new_matched(k_new) {
+                                    candidate_news.insert(k_new);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. From matched callees: unmatched callers of the matched new callee.
+            if let Some(old_callees) = old_rel.callees.get(&old_rva) {
+                for &(k_old, _) in old_callees {
+                    if let Some(k_new) = state.mapped_new(k_old) {
+                        if let Some(new_callers) = new_rel.callers.get(&k_new) {
+                            for &(c_new, _) in new_callers {
+                                if !state.is_new_matched(c_new) {
+                                    candidate_news.insert(c_new);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. From matched `addr_taken_by` referencers.
+            if let Some(old_refs) = old_rel.addr_taken_by.get(&old_rva) {
+                for &r_old in old_refs {
+                    if let Some(r_new) = state.mapped_new(r_old) {
+                        if let Some(new_takes) = new_rel.addr_takes.get(&r_new) {
+                            for &t_new in new_takes {
+                                if !state.is_new_matched(t_new) {
+                                    candidate_news.insert(t_new);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. From matched `addr_takes` targets.
+            if let Some(old_takes) = old_rel.addr_takes.get(&old_rva) {
+                for &t_old in old_takes {
+                    if let Some(t_new) = state.mapped_new(t_old) {
+                        if let Some(new_refs) = new_rel.addr_taken_by.get(&t_new) {
+                            for &r_new in new_refs {
+                                if !state.is_new_matched(r_new) {
+                                    candidate_news.insert(r_new);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 5. From aligned `data_ptr_xref` tables (same table & matching slot offset).
+            if let Some(old_slots) = old_rel.func_table_slots.get(&old_rva) {
+                for &(old_tid, off) in old_slots {
+                    if let Some(new_tids) = aligned_tables.get(&old_tid) {
+                        for &new_tid in new_tids {
+                            for &(n_off, n_target) in &new_rel.tables[new_tid].entries {
+                                if n_off == off && !state.is_new_matched(n_target) {
+                                    candidate_news.insert(n_target);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. From thunk targets (transparent JMP or `this`-adjustor thunks).
+            if let Some(ref tt) = old_gf.thunk_target {
+                for ngf in &new_graph.functions {
+                    if state.is_new_matched(ngf.primary_rva) {
+                        continue;
+                    }
+                    if thunk_targets_match(tt, ngf.thunk_target.as_ref(), state) {
+                        candidate_news.insert(ngf.primary_rva);
+                    }
+                }
+            }
+
+            // 7. From matched RTTI class ctors/dtors.
+            if let Some(old_classes) = old_rel.ctor_dtor_classes.get(&old_rva) {
+                for cls_name in old_classes {
+                    if matched_classes.contains(cls_name) {
+                        if let Some(new_cls) = new_rtti.class_by_name(cls_name) {
+                            for &r in new_cls.ctors.iter().chain(new_cls.dtors.iter()) {
+                                if !state.is_new_matched(r) {
+                                    candidate_news.insert(r);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if candidate_news.is_empty() {
+                continue;
+            }
+
+            let mut old_best_rva = 0u32;
+            let mut old_best_score = -1.0f64;
+            let mut old_second_score = -1.0f64;
+            let mut old_best_reason = String::new();
+
+            for new_rva in candidate_news {
+                let Some(nf) = new_feats.get(new_rva) else {
+                    continue;
+                };
+                let Some(new_gf) = new_graph.func(new_rva) else {
+                    continue;
+                };
+
+                let Some((score, reason)) = score_propagation_candidate(
+                    old_rva,
+                    new_rva,
+                    of,
+                    nf,
+                    old_gf.thunk_target.as_ref(),
+                    new_gf.thunk_target.as_ref(),
+                    &old_rel,
+                    &new_rel,
+                    &aligned_tables,
+                    idf,
+                    state,
+                ) else {
+                    continue;
+                };
+
+                // Update reverse best for `new_rva`.
+                let rev = best_for_new.entry(new_rva).or_insert((0, -1.0, -1.0));
+                if score > rev.1 || (score == rev.1 && old_rva < rev.0) {
+                    rev.2 = rev.1;
+                    rev.1 = score;
+                    rev.0 = old_rva;
+                } else if score > rev.2 {
+                    rev.2 = score;
+                }
+
+                // Update forward best for `old_rva`.
+                if score > old_best_score || (score == old_best_score && new_rva < old_best_rva) {
+                    old_second_score = old_best_score;
+                    old_best_score = score;
+                    old_best_rva = new_rva;
+                    old_best_reason = reason;
+                } else if score > old_second_score {
+                    old_second_score = score;
+                }
+            }
+
+            if old_best_score >= opts.min_propagation_score {
+                best_for_old.insert(
+                    old_rva,
+                    (
+                        old_best_rva,
+                        old_best_score,
+                        old_second_score.max(0.0),
+                        old_best_reason,
+                    ),
+                );
+            }
+        }
+
+        // Commit mutual-best Wave 3 matches exceeding `min_propagation_score` and `ambiguity_margin`.
+        let mut mutual: Vec<(u32, u32, f64, String)> = Vec::new();
+        for (old_rva, (new_rva, old_best, old_second, reason)) in best_for_old {
+            if old_best - old_second < opts.ambiguity_margin {
+                continue;
+            }
+            if let Some(&(rev_old, new_best, new_second)) = best_for_new.get(&new_rva) {
+                let rev_margin = new_best - new_second.max(0.0);
+                if rev_old == old_rva && rev_margin >= opts.ambiguity_margin {
+                    mutual.push((old_rva, new_rva, old_best, reason));
+                }
+            }
+        }
+
+        if mutual.is_empty() {
+            break;
+        }
+
+        mutual.sort_by(|a, b| {
+            b.2.total_cmp(&a.2)
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+
+        let mut committed = 0usize;
+        for (old_rva, new_rva, score, reason) in mutual {
+            if state.try_commit(
+                old_rva,
+                new_rva,
+                MatchWave::CallgraphPropagation,
+                None,
+                score,
+                reason,
+            ) {
+                committed += 1;
+            }
+        }
+        if committed == 0 {
+            break;
+        }
+    }
+}
+
+fn thunk_targets_match(
+    old_t: &ThunkTarget,
+    new_t: Option<&ThunkTarget>,
+    state: &MatchState,
+) -> bool {
+    let Some(nt) = new_t else {
+        return false;
+    };
+    match (old_t, nt) {
+        (ThunkTarget::Function(ot), ThunkTarget::Function(nt)) => state.mapped_new(*ot) == Some(*nt),
+        (
+            ThunkTarget::ThisAdjustor {
+                target_rva: ot,
+                displacement: od,
+            },
+            ThunkTarget::ThisAdjustor {
+                target_rva: nt,
+                displacement: nd,
+            },
+        ) => od == nd && state.mapped_new(*ot) == Some(*nt),
+        (ThunkTarget::Import(oi), ThunkTarget::Import(ni)) => {
+            oi.dll.eq_ignore_ascii_case(&ni.dll) && oi.name == ni.name && oi.ordinal == ni.ordinal
+        }
+        _ => false,
+    }
+}
+
+/// Align old `DataPtrTable`s to new `DataPtrTable`s sharing matched target functions at matching
+/// offsets OR referenced by the same already-matched function.
+fn align_data_ptr_tables(
+    old_tables: &[DataPtrTable],
+    new_tables: &[DataPtrTable],
+    state: &MatchState,
+) -> BTreeMap<usize, Vec<usize>> {
+    let mut aligned: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (otid, ot) in old_tables.iter().enumerate() {
+        let mapped_refs: BTreeSet<u32> = ot
+            .referenced_by
+            .iter()
+            .filter_map(|&r| state.mapped_new(r))
+            .collect();
+        let mapped_entries: BTreeSet<(u32, u32)> = ot
+            .entries
+            .iter()
+            .filter_map(|&(off, tgt)| state.mapped_new(tgt).map(|nt| (off, nt)))
+            .collect();
+
+        if mapped_refs.is_empty() && mapped_entries.is_empty() {
+            continue;
+        }
+
+        for (ntid, nt) in new_tables.iter().enumerate() {
+            let shared_ref = mapped_refs.iter().any(|r| nt.referenced_by.contains(r));
+            let shared_entry = nt
+                .entries
+                .iter()
+                .any(|&(off, tgt)| mapped_entries.contains(&(off, tgt)));
+            if shared_ref || shared_entry {
+                aligned.entry(otid).or_default().push(ntid);
+            }
+        }
+    }
+    aligned
+}
+
+/// Score a Wave 3 propagation candidate `(old_rva, new_rva)`.
+#[allow(clippy::too_many_arguments)]
+fn score_propagation_candidate(
+    old_rva: u32,
+    new_rva: u32,
+    of: &FunctionFeatures,
+    nf: &FunctionFeatures,
+    old_thunk: Option<&ThunkTarget>,
+    new_thunk: Option<&ThunkTarget>,
+    old_rel: &RelationalIndex,
+    new_rel: &RelationalIndex,
+    aligned_tables: &BTreeMap<usize, Vec<usize>>,
+    idf: &IdfTable,
+    state: &MatchState,
+) -> Option<(f64, String)> {
+    // Direct thunk target match (e.g. `this`-adjustor or wrapper thunk).
+    if let Some(ot) = old_thunk {
+        if thunk_targets_match(ot, new_thunk, state) {
+            return Some((0.96, "propagated via matched thunk target".to_string()));
+        }
+    }
+
+    let struct_sim = structural_similarity(of, nf, idf);
+    if struct_sim < 0.25 {
+        return None;
+    }
+
+    let mut signals: Vec<String> = Vec::new();
+    let mut rel_accum = 0.0f64;
+    let mut rel_weight = 0.0f64;
+    let mut unique_neighbor_bonus = 0.0f64;
+
+    // 1. Matched callers overlap.
+    let old_mapped_callers: BTreeSet<(u32, CallKind)> = old_rel
+        .callers
+        .get(&old_rva)
+        .into_iter()
+        .flatten()
+        .filter_map(|&(c, k)| state.mapped_new(c).map(|cn| (cn, k)))
+        .collect();
+    let new_matched_callers: BTreeSet<(u32, CallKind)> = new_rel
+        .callers
+        .get(&new_rva)
+        .into_iter()
+        .flatten()
+        .filter(|&&(c, _)| state.is_new_matched(c))
+        .copied()
+        .collect();
+    if !old_mapped_callers.is_empty() || !new_matched_callers.is_empty() {
+        let inter = old_mapped_callers.intersection(&new_matched_callers).count();
+        let union = old_mapped_callers.union(&new_matched_callers).count();
+        let jacc = if union > 0 { inter as f64 / union as f64 } else { 0.0 };
+        rel_accum += 0.40 * jacc;
+        rel_weight += 0.40;
+        if inter > 0 {
+            signals.push(format!("{inter} shared matched caller(s)"));
+            // Check unique unmatched callee in a shared matched caller.
+            for &(c_new, _) in old_mapped_callers.intersection(&new_matched_callers) {
+                if let Some(&c_old) = state.new_to_old.get(&c_new) {
+                    let old_unm_callees: BTreeSet<u32> = old_rel
+                        .callees
+                        .get(&c_old)
+                        .into_iter()
+                        .flatten()
+                        .map(|&(k, _)| k)
+                        .filter(|k| !state.is_old_matched(*k))
+                        .collect();
+                    let new_unm_callees: BTreeSet<u32> = new_rel
+                        .callees
+                        .get(&c_new)
+                        .into_iter()
+                        .flatten()
+                        .map(|&(k, _)| k)
+                        .filter(|k| !state.is_new_matched(*k))
+                        .collect();
+                    if old_unm_callees.len() == 1 && new_unm_callees.len() == 1 {
+                        unique_neighbor_bonus = unique_neighbor_bonus.max(0.12);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Matched callees overlap.
+    let old_mapped_callees: BTreeSet<(u32, CallKind)> = old_rel
+        .callees
+        .get(&old_rva)
+        .into_iter()
+        .flatten()
+        .filter_map(|&(k, kind)| state.mapped_new(k).map(|kn| (kn, kind)))
+        .collect();
+    let new_matched_callees: BTreeSet<(u32, CallKind)> = new_rel
+        .callees
+        .get(&new_rva)
+        .into_iter()
+        .flatten()
+        .filter(|&&(k, _)| state.is_new_matched(k))
+        .copied()
+        .collect();
+    if !old_mapped_callees.is_empty() || !new_matched_callees.is_empty() {
+        let inter = old_mapped_callees.intersection(&new_matched_callees).count();
+        let union = old_mapped_callees.union(&new_matched_callees).count();
+        let jacc = if union > 0 { inter as f64 / union as f64 } else { 0.0 };
+        rel_accum += 0.35 * jacc;
+        rel_weight += 0.35;
+        if inter > 0 {
+            signals.push(format!("{inter} shared matched callee(s)"));
+        }
+    }
+
+    // 3. `addr_taken_by` overlap.
+    let old_mapped_refs: BTreeSet<u32> = old_rel
+        .addr_taken_by
+        .get(&old_rva)
+        .into_iter()
+        .flatten()
+        .filter_map(|&r| state.mapped_new(r))
+        .collect();
+    let new_matched_refs: BTreeSet<u32> = new_rel
+        .addr_taken_by
+        .get(&new_rva)
+        .into_iter()
+        .flatten()
+        .filter(|&&r| state.is_new_matched(r))
+        .copied()
+        .collect();
+    if !old_mapped_refs.is_empty() || !new_matched_refs.is_empty() {
+        let inter = old_mapped_refs.intersection(&new_matched_refs).count();
+        let union = old_mapped_refs.union(&new_matched_refs).count();
+        let jacc = if union > 0 { inter as f64 / union as f64 } else { 0.0 };
+        rel_accum += 0.30 * jacc;
+        rel_weight += 0.30;
+        if inter > 0 {
+            signals.push(format!("{inter} shared addr_taken_by ref(s)"));
+        }
+    }
+
+    // 4. `addr_takes` overlap.
+    let old_mapped_takes: BTreeSet<u32> = old_rel
+        .addr_takes
+        .get(&old_rva)
+        .into_iter()
+        .flatten()
+        .filter_map(|&t| state.mapped_new(t))
+        .collect();
+    let new_matched_takes: BTreeSet<u32> = new_rel
+        .addr_takes
+        .get(&new_rva)
+        .into_iter()
+        .flatten()
+        .filter(|&&t| state.is_new_matched(t))
+        .copied()
+        .collect();
+    if !old_mapped_takes.is_empty() || !new_matched_takes.is_empty() {
+        let inter = old_mapped_takes.intersection(&new_matched_takes).count();
+        let union = old_mapped_takes.union(&new_matched_takes).count();
+        let jacc = if union > 0 { inter as f64 / union as f64 } else { 0.0 };
+        rel_accum += 0.30 * jacc;
+        rel_weight += 0.30;
+        if inter > 0 {
+            signals.push(format!("{inter} shared addr_taken target(s)"));
+        }
+    }
+
+    // 5. Aligned `data_ptr_xref` table slot match.
+    let mut table_hit = false;
+    if let (Some(oslots), Some(nslots)) = (
+        old_rel.func_table_slots.get(&old_rva),
+        new_rel.func_table_slots.get(&new_rva),
+    ) {
+        for &(otid, ooff) in oslots {
+            if let Some(ntids) = aligned_tables.get(&otid) {
+                for &(ntid, noff) in nslots {
+                    if ooff == noff && ntids.contains(&ntid) {
+                        table_hit = true;
+                        break;
+                    }
+                }
+            }
+            if table_hit {
+                break;
+            }
+        }
+    }
+    if table_hit {
+        rel_accum += 0.40;
+        rel_weight += 0.40;
+        signals.push("aligned data_ptr_xref table slot".to_string());
+    }
+
+    // 6. Matched RTTI class ctor/dtor membership.
+    if let (Some(ocls), Some(ncls)) = (
+        old_rel.ctor_dtor_classes.get(&old_rva),
+        new_rel.ctor_dtor_classes.get(&new_rva),
+    ) {
+        if !ocls.is_disjoint(ncls) {
+            rel_accum += 0.35;
+            rel_weight += 0.35;
+            signals.push("shared RTTI ctor/dtor class".to_string());
+        }
+    }
+
+    if signals.is_empty() || rel_weight == 0.0 {
+        return None;
+    }
+
+    let rel_sim = ((rel_accum / rel_weight) + unique_neighbor_bonus).clamp(0.0, 1.0);
+
+    // If exact masked-byte match (e.g., ICF twin disambiguated by unique caller/callee/table),
+    // weight relational evidence directly on top of the exact body match.
+    let exact_masked = of.masked_len > 0
+        && of.masked_hash == nf.masked_hash
+        && of.masked_chunks == nf.masked_chunks
+        && !has_hard_semantic_conflict(of, nf);
+
+    let combined = if exact_masked {
+        (0.50 + 0.50 * rel_sim).clamp(0.0, 1.0)
+    } else {
+        (0.55 * rel_sim + 0.45 * struct_sim).clamp(0.0, 1.0)
+    };
+
+    Some((
+        combined,
+        format!(
+            "callgraph propagation: {} (rel={rel_sim:.3}, struct={struct_sim:.3})",
+            signals.join(", ")
+        ),
+    ))
+}
+
+/// Detect whether an unmatched old function `old_rva` was inlined into one or more matched callers.
+fn detect_inlined_into_callers(
+    old_rva: u32,
+    old_graph: &CallGraph,
+    new_graph: &CallGraph,
+    old_feats: &BinaryFeatures,
+    new_feats: &BinaryFeatures,
+    idf: &IdfTable,
+    state: &MatchState,
+) -> Option<(Vec<u32>, f64, Vec<String>)> {
+    let of = old_feats.get(old_rva)?;
+
+    // Gather matched direct/tail callers `(c_old, c_new)`.
+    let mut matched_callers: BTreeMap<u32, u32> = BTreeMap::new();
+    for edge in old_graph.callers(old_rva) {
+        if matches!(edge.kind, CallKind::DirectCall | CallKind::TailCall)
+            && edge.caller_rva != old_rva
+        {
+            if let Some(c_new) = state.mapped_new(edge.caller_rva) {
+                matched_callers.entry(c_new).or_insert(edge.caller_rva);
+            }
+        }
+    }
+    if matched_callers.is_empty() {
+        return None;
+    }
+
+    // Callees of `old_rva` (mapped to new RVAs).
+    let old_mapped_callees: BTreeSet<u32> = old_graph
+        .calls_from(old_rva)
+        .into_iter()
+        .filter(|e| matches!(e.kind, CallKind::DirectCall | CallKind::TailCall))
+        .filter_map(|e| state.mapped_new(e.callee_rva))
+        .collect();
+
+    // Functions whose address `old_rva` takes (mapped to new RVAs).
+    let old_mapped_takes: BTreeSet<u32> = old_graph
+        .xrefs_from(old_rva)
+        .into_iter()
+        .filter(|x| x.kind == graph::XrefKind::CodeAddrTaken)
+        .filter_map(|x| state.mapped_new(x.target_rva))
+        .collect();
+
+    let mut callers_in_new = Vec::new();
+    let mut best_conf = 0.0f64;
+    let mut all_evidence = Vec::new();
+
+    for (c_new, c_old) in matched_callers {
+        let (Some(cf_old), Some(cf_new)) = (old_feats.get(c_old), new_feats.get(c_new)) else {
+            continue;
+        };
+
+        let size_grew = cf_new.size_bytes > cf_old.size_bytes || cf_new.insn_count > cf_old.insn_count;
+
+        // 1. Absorbed direct/tail callees: callee of `old_rva` not directly called by `c_old`, now called by `c_new`.
+        let c_old_mapped_callees: BTreeSet<u32> = old_graph
+            .calls_from(c_old)
+            .into_iter()
+            .filter(|e| matches!(e.kind, CallKind::DirectCall | CallKind::TailCall))
+            .filter_map(|e| state.mapped_new(e.callee_rva))
+            .collect();
+        let c_new_callees: BTreeSet<u32> = new_graph
+            .calls_from(c_new)
+            .into_iter()
+            .filter(|e| matches!(e.kind, CallKind::DirectCall | CallKind::TailCall))
+            .map(|e| e.callee_rva)
+            .collect();
+        let absorbed_callees: Vec<u32> = old_mapped_callees
+            .iter()
+            .copied()
+            .filter(|&k| k != c_new && !c_old_mapped_callees.contains(&k) && c_new_callees.contains(&k))
+            .collect();
+
+        // 2. Absorbed import calls.
+        let absorbed_imports: Vec<&String> = of
+            .imports
+            .keys()
+            .filter(|imp| !cf_old.imports.contains_key(*imp) && cf_new.imports.contains_key(*imp))
+            .collect();
+
+        // 3. Absorbed string literals.
+        let absorbed_strings: Vec<&(bool, String)> = of
+            .strings
+            .iter()
+            .filter(|s| !cf_old.strings.contains(*s) && cf_new.strings.contains(*s))
+            .collect();
+
+        // 4. Absorbed rare constants (IDF weighted).
+        let absorbed_constants: Vec<(u64, f64)> = of
+            .constants
+            .keys()
+            .filter(|c| !cf_old.constants.contains_key(*c) && cf_new.constants.contains_key(*c))
+            .map(|&c| (c, idf.weight(c)))
+            .collect();
+
+        // 5. Absorbed `CodeAddrTaken` targets.
+        let c_old_takes: BTreeSet<u32> = old_graph
+            .xrefs_from(c_old)
+            .into_iter()
+            .filter(|x| x.kind == graph::XrefKind::CodeAddrTaken)
+            .filter_map(|x| state.mapped_new(x.target_rva))
+            .collect();
+        let c_new_takes: BTreeSet<u32> = new_graph
+            .xrefs_from(c_new)
+            .into_iter()
+            .filter(|x| x.kind == graph::XrefKind::CodeAddrTaken)
+            .map(|x| x.target_rva)
+            .collect();
+        let absorbed_takes: Vec<u32> = old_mapped_takes
+            .iter()
+            .copied()
+            .filter(|t| !c_old_takes.contains(t) && c_new_takes.contains(t))
+            .collect();
+
+        // Compute transparent inlining evidence score.
+        let mut score = 0.0f64;
+        let mut details = Vec::new();
+        let mut has_semantic_absorption = false;
+
+        if !absorbed_callees.is_empty() {
+            has_semantic_absorption = true;
+            score += (0.45 * absorbed_callees.len() as f64).min(0.70);
+            let list: Vec<String> = absorbed_callees.iter().map(|r| format!("0x{r:x}")).collect();
+            details.push(format!("absorbed callee(s) [{}]", list.join(", ")));
+        }
+        if !absorbed_imports.is_empty() {
+            has_semantic_absorption = true;
+            score += (0.40 * absorbed_imports.len() as f64).min(0.60);
+            let list: Vec<&str> = absorbed_imports.iter().map(|s| s.as_str()).collect();
+            details.push(format!("absorbed import(s) [{}]", list.join(", ")));
+        }
+        if !absorbed_strings.is_empty() {
+            has_semantic_absorption = true;
+            score += (0.55 * absorbed_strings.len() as f64).min(0.80);
+            let list: Vec<String> = absorbed_strings
+                .iter()
+                .map(|(w, s)| if *w { format!("u\"{s}\"") } else { format!("\"{s}\"") })
+                .collect();
+            details.push(format!("absorbed string(s) [{}]", list.join(", ")));
+        }
+        if !absorbed_constants.is_empty() {
+            has_semantic_absorption = true;
+            let const_weight: f64 = absorbed_constants.iter().map(|&(_, w)| w).sum();
+            score += (0.12 * const_weight).min(0.65);
+            let list: Vec<String> = absorbed_constants
+                .iter()
+                .take(4)
+                .map(|&(c, _)| format!("0x{c:x}"))
+                .collect();
+            details.push(format!("absorbed constant(s) [{}]", list.join(", ")));
+        }
+        if !absorbed_takes.is_empty() {
+            has_semantic_absorption = true;
+            score += (0.40 * absorbed_takes.len() as f64).min(0.60);
+            details.push(format!("absorbed {} addr-taken target(s)", absorbed_takes.len()));
+        }
+
+        if size_grew {
+            score += 0.20;
+            details.push(format!(
+                "caller grew {}B/{} insns -> {}B/{} insns",
+                cf_old.size_bytes, cf_old.insn_count, cf_new.size_bytes, cf_new.insn_count
+            ));
+        }
+
+        // Fallback for pure small arithmetic leaf helpers with no callees/strings/rare constants:
+        // check whether the caller grew AND absorbed most of `old_rva`'s non-prologue mnemonics.
+        if !has_semantic_absorption && size_grew && !of.mnemonic_hist.is_empty() {
+            let mut total_m = 0u32;
+            let mut absorbed_m = 0u32;
+            for (&m, &cnt) in &of.mnemonic_hist {
+                total_m += cnt;
+                let old_c = cf_old.mnemonic_hist.get(&m).copied().unwrap_or(0);
+                let new_c = cf_new.mnemonic_hist.get(&m).copied().unwrap_or(0);
+                let delta = new_c.saturating_sub(old_c);
+                absorbed_m += cnt.min(delta);
+            }
+            let ratio = if total_m > 0 {
+                f64::from(absorbed_m) / f64::from(total_m)
+            } else {
+                0.0
+            };
+            if ratio >= 0.70 {
+                score += 0.35 * ratio;
+                details.push(format!("mnemonic delta absorption {:.0}%", ratio * 100.0));
+            }
+        }
+
+        if score >= 0.45 && (has_semantic_absorption || (size_grew && score >= 0.45)) {
+            let clamped = score.clamp(0.0, 1.0);
+            callers_in_new.push(c_new);
+            if clamped > best_conf {
+                best_conf = clamped;
+            }
+            all_evidence.push(format!(
+                "inlined into caller 0x{c_new:x} (was 0x{c_old:x}): {}",
+                details.join("; ")
+            ));
+        }
+    }
+
+    if callers_in_new.is_empty() {
+        None
+    } else {
+        callers_in_new.sort_unstable();
+        callers_in_new.dedup();
+        Some((callers_in_new, best_conf, all_evidence))
+    }
+}

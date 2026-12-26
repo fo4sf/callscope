@@ -1,0 +1,15 @@
+[package]
+name = "rtti"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pe64 = { workspace = true }
+graph = { workspace = true }
+iced-x86 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+regex = { workspace = true }
+indexmap = { workspace = true }
+hashbrown = { workspace = true }

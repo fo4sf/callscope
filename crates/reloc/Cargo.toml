@@ -1,0 +1,17 @@
+[package]
+name = "reloc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pe64 = { workspace = true }
+graph = { workspace = true }
+rtti = { workspace = true }
+hookaudit = { workspace = true }
+iced-x86 = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+hashbrown = { workspace = true }
+indexmap = { workspace = true }

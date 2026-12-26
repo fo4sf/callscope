@@ -1,0 +1,5 @@
+LIBRARY synthetic_host.dll
+EXPORTS
+    DllMain
+    host_trace_sink
+    host_alloc

@@ -1,0 +1,1753 @@
+#!/usr/bin/env python3
+"""Indexed SQLite cache and query CLI for `callscope` `callmap.v1` JSON bundles.
+
+100% Python 3.12 standard library (zero external dependencies).
+
+Ingests a `callmap.v1` bundle produced by `callscope export --bundle <out.json>`
+into a normalized, B-tree-indexed local SQLite database for instant repeat queries
+on large Win64 PE32+ binaries.
+
+Tables created:
+  - meta
+  - symbols
+  - functions
+  - call_edges
+  - indirect_calls
+  - classes
+  - vtables
+  - vtable_slots
+  - vcall_resolutions
+  - hook_audits
+  - strings
+
+Subcommands:
+  ingest <bundle.json> --db <callmap.sqlite3> [--json]
+  stats --db <db> [--json]
+  search <query> --db <db> [--limit N] [--json]
+  callers <rva_or_name> --db <db> [--json]
+  callees <rva_or_name> --db <db> [--depth N] [--json]
+  class <pattern> --db <db> [--json]
+  hooks [--verdict Safe|Caution|Unsafe|NotApplicable] --db <db> [--json]
+  sql "<SELECT ...>" --db <db> [--json]
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import pathlib
+import sqlite3
+import sys
+import urllib.parse
+from typing import Any
+
+CALLMAP_SCHEMA_V1 = "callmap.v1"
+SQLITE_CACHE_SCHEMA_V1 = "callmap.sqlite.v1"
+
+CHD_MULTINH = 0x1
+CHD_VIRTINH = 0x2
+
+VALID_VERDICTS: dict[str, str] = {
+    "safe": "Safe",
+    "caution": "Caution",
+    "unsafe": "Unsafe",
+    "notapplicable": "NotApplicable",
+    "not_applicable": "NotApplicable",
+}
+
+SCHEMA_DDL = """
+DROP TABLE IF EXISTS strings;
+DROP TABLE IF EXISTS hook_audits;
+DROP TABLE IF EXISTS vcall_resolutions;
+DROP TABLE IF EXISTS vtable_slots;
+DROP TABLE IF EXISTS vtables;
+DROP TABLE IF EXISTS classes;
+DROP TABLE IF EXISTS indirect_calls;
+DROP TABLE IF EXISTS call_edges;
+DROP TABLE IF EXISTS functions;
+DROP TABLE IF EXISTS symbols;
+DROP TABLE IF EXISTS meta;
+
+CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE symbols (
+    rva INTEGER PRIMARY KEY,
+    name TEXT NOT NULL
+);
+
+CREATE TABLE functions (
+    primary_rva INTEGER PRIMARY KEY,
+    name TEXT,
+    display_name TEXT NOT NULL,
+    primary_end INTEGER NOT NULL,
+    chunk_count INTEGER NOT NULL,
+    chunks_json TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    insn_count INTEGER NOT NULL,
+    is_leaf_inferred INTEGER NOT NULL,
+    is_thunk INTEGER NOT NULL,
+    has_cold_chunks INTEGER NOT NULL,
+    icf_group_id INTEGER,
+    prolog_size INTEGER NOT NULL,
+    stack_alloc_bytes INTEGER NOT NULL,
+    has_ehandler INTEGER NOT NULL,
+    eh_kind TEXT NOT NULL,
+    callers_count INTEGER NOT NULL,
+    callees_count INTEGER NOT NULL
+);
+
+CREATE TABLE call_edges (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    caller_rva INTEGER NOT NULL,
+    site_rva INTEGER NOT NULL,
+    raw_target_rva INTEGER NOT NULL,
+    callee_rva INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    via_thunk INTEGER NOT NULL,
+    import_iat_rva INTEGER,
+    import_dll TEXT,
+    import_name TEXT,
+    import_ordinal INTEGER,
+    import_display TEXT
+);
+
+CREATE TABLE indirect_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    caller_rva INTEGER NOT NULL,
+    site_rva INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    base_reg TEXT,
+    slot_offset INTEGER,
+    rip_target INTEGER,
+    is_tail INTEGER NOT NULL
+);
+
+CREATE TABLE classes (
+    demangled_name TEXT PRIMARY KEY,
+    mangled_name TEXT NOT NULL,
+    type_descriptor_rva INTEGER NOT NULL,
+    hierarchy_rva INTEGER NOT NULL,
+    attributes INTEGER NOT NULL,
+    has_multiple_inheritance INTEGER NOT NULL,
+    has_virtual_inheritance INTEGER NOT NULL,
+    direct_bases_json TEXT NOT NULL,
+    derived_classes_json TEXT NOT NULL,
+    bases_json TEXT NOT NULL,
+    ctors_json TEXT NOT NULL,
+    dtors_json TEXT NOT NULL,
+    vtable_count INTEGER NOT NULL
+);
+
+CREATE TABLE vtables (
+    vtable_rva INTEGER PRIMARY KEY,
+    class_name TEXT NOT NULL,
+    mangled_class_name TEXT NOT NULL,
+    col_rva INTEGER NOT NULL,
+    subobject_offset INTEGER NOT NULL,
+    cd_offset INTEGER NOT NULL,
+    is_primary INTEGER NOT NULL,
+    base_subobject TEXT,
+    slot_count INTEGER NOT NULL
+);
+
+CREATE TABLE vtable_slots (
+    vtable_rva INTEGER NOT NULL,
+    slot_index INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    func_rva INTEGER NOT NULL,
+    is_pure_stub INTEGER NOT NULL,
+    adjustor_delta INTEGER,
+    resolved_target_rva INTEGER NOT NULL,
+    class_name TEXT NOT NULL,
+    subobject_offset INTEGER NOT NULL,
+    is_primary INTEGER NOT NULL,
+    base_subobject TEXT,
+    PRIMARY KEY (vtable_rva, slot_index)
+);
+
+CREATE TABLE vcall_resolutions (
+    site_rva INTEGER PRIMARY KEY,
+    caller_rva INTEGER NOT NULL,
+    slot_offset INTEGER NOT NULL,
+    slot_index INTEGER NOT NULL,
+    base_reg TEXT,
+    is_tail INTEGER NOT NULL,
+    confidence TEXT NOT NULL,
+    narrowed_class TEXT,
+    candidate_count INTEGER NOT NULL,
+    candidates_json TEXT NOT NULL
+);
+
+CREATE TABLE hook_audits (
+    target_rva INTEGER PRIMARY KEY,
+    target_va INTEGER NOT NULL,
+    func_primary_rva INTEGER,
+    is_mid_function INTEGER NOT NULL,
+    overall_verdict TEXT NOT NULL,
+    recommended_strategy TEXT,
+    export_names_json TEXT NOT NULL,
+    signature_pattern TEXT,
+    signature_is_unique INTEGER,
+    signature_match_count INTEGER,
+    detour_5b_verdict TEXT,
+    detour_14b_verdict TEXT,
+    reloc_5b_count INTEGER NOT NULL,
+    reloc_14b_count INTEGER NOT NULL,
+    branch_hazard_5b_count INTEGER NOT NULL,
+    branch_hazard_14b_count INTEGER NOT NULL,
+    splits_prolog INTEGER NOT NULL,
+    has_non_standard_abi INTEGER NOT NULL,
+    report_json TEXT NOT NULL
+);
+
+CREATE TABLE strings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    func_rva INTEGER NOT NULL,
+    value TEXT NOT NULL,
+    value_lower TEXT NOT NULL
+);
+"""
+
+INDEX_DDL = """
+CREATE INDEX idx_symbols_name ON symbols(name COLLATE NOCASE);
+CREATE INDEX idx_functions_name ON functions(name COLLATE NOCASE);
+CREATE INDEX idx_functions_display_name ON functions(display_name COLLATE NOCASE);
+CREATE INDEX idx_functions_icf ON functions(icf_group_id);
+CREATE INDEX idx_functions_eh ON functions(eh_kind);
+CREATE INDEX idx_call_edges_caller ON call_edges(caller_rva);
+CREATE INDEX idx_call_edges_callee ON call_edges(callee_rva);
+CREATE INDEX idx_call_edges_site ON call_edges(site_rva);
+CREATE INDEX idx_call_edges_import ON call_edges(import_display COLLATE NOCASE);
+CREATE INDEX idx_indirect_calls_caller ON indirect_calls(caller_rva);
+CREATE INDEX idx_indirect_calls_slot ON indirect_calls(slot_offset);
+CREATE INDEX idx_classes_mangled ON classes(mangled_name);
+CREATE INDEX idx_vtables_class ON vtables(class_name COLLATE NOCASE);
+CREATE INDEX idx_vtable_slots_func ON vtable_slots(func_rva);
+CREATE INDEX idx_vtable_slots_target ON vtable_slots(resolved_target_rva);
+CREATE INDEX idx_vtable_slots_class_idx ON vtable_slots(class_name COLLATE NOCASE, slot_index);
+CREATE INDEX idx_vcall_caller ON vcall_resolutions(caller_rva);
+CREATE INDEX idx_vcall_slot ON vcall_resolutions(slot_offset);
+CREATE INDEX idx_vcall_narrowed ON vcall_resolutions(narrowed_class COLLATE NOCASE);
+CREATE INDEX idx_hook_audits_verdict ON hook_audits(overall_verdict);
+CREATE INDEX idx_hook_audits_func ON hook_audits(func_primary_rva);
+CREATE INDEX idx_strings_func ON strings(func_rva);
+CREATE INDEX idx_strings_value_lower ON strings(value_lower);
+"""
+
+_READONLY_ALLOWED_ACTIONS = frozenset({
+    sqlite3.SQLITE_SELECT,
+    sqlite3.SQLITE_READ,
+    sqlite3.SQLITE_FUNCTION,
+    sqlite3.SQLITE_RECURSIVE,
+})
+
+
+def _fmt_rva(rva: int) -> str:
+    return f"0x{rva:x}"
+
+
+def _parse_int_key(raw: Any) -> int:
+    if isinstance(raw, int):
+        return raw
+    s = str(raw).strip()
+    if s.lower().startswith("0x"):
+        return int(s, 16)
+    return int(s, 10)
+
+
+def _format_import_display(imp: dict[str, Any] | None) -> str | None:
+    if not imp:
+        return None
+    dll = str(imp.get("dll", ""))
+    name = imp.get("name")
+    ordinal = imp.get("ordinal")
+    if name:
+        return f"{dll}!{name}"
+    if ordinal is not None:
+        return f"{dll}!#{ordinal}"
+    return f"{dll}!?"
+
+
+def _sqlite_ro_uri(db_path: pathlib.Path) -> str:
+    resolved = db_path.resolve()
+    posix_path = resolved.as_posix()
+    if not posix_path.startswith("/"):
+        posix_path = "/" + posix_path
+    quoted = urllib.parse.quote(posix_path, safe="/:")
+    return f"file:{quoted}?mode=ro"
+
+
+def _readonly_authorizer(
+    action: int,
+    arg1: str | None,
+    arg2: str | None,
+    dbname: str | None,
+    source: str | None,
+) -> int:
+    if action in _READONLY_ALLOWED_ACTIONS:
+        return sqlite3.SQLITE_OK
+    # Allow read-only inspection pragmas (no value argument) such as table_info/index_list.
+    if action == sqlite3.SQLITE_PRAGMA and arg2 is None:
+        if arg1 and arg1.lower() in {
+            "table_info",
+            "table_xinfo",
+            "table_list",
+            "index_list",
+            "index_info",
+            "database_list",
+            "query_only",
+        }:
+            return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
+
+
+def open_readonly(db_path: pathlib.Path, *, enforce_authorizer: bool = False) -> sqlite3.Connection:
+    if not db_path.exists():
+        raise FileNotFoundError(f"SQLite database not found: {db_path}")
+    conn = sqlite3.connect(_sqlite_ro_uri(db_path), uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = ON")
+    if enforce_authorizer:
+        conn.set_authorizer(_readonly_authorizer)
+    return conn
+
+
+def _get_meta(conn: sqlite3.Connection) -> dict[str, str]:
+    rows = conn.execute("SELECT key, value FROM meta").fetchall()
+    return {str(r["key"]): str(r["value"]) for r in rows}
+
+
+def _display_name_for_rva(conn: sqlite3.Connection, rva: int) -> str:
+    row = conn.execute(
+        "SELECT display_name FROM functions WHERE primary_rva = ?",
+        (rva,),
+    ).fetchone()
+    if row is not None:
+        return str(row["display_name"])
+    row = conn.execute("SELECT name FROM symbols WHERE rva = ?", (rva,)).fetchone()
+    if row is not None:
+        return str(row["name"])
+    row = conn.execute(
+        "SELECT import_display FROM call_edges WHERE callee_rva = ? AND import_display IS NOT NULL LIMIT 1",
+        (rva,),
+    ).fetchone()
+    if row is not None:
+        return str(row["import_display"])
+    row = conn.execute(
+        "SELECT class_name, base_subobject FROM vtables WHERE vtable_rva = ?",
+        (rva,),
+    ).fetchone()
+    if row is not None:
+        if row["base_subobject"]:
+            return f"{row['class_name']}::`vftable'{{for `{row['base_subobject']}`}}"
+        return f"{row['class_name']}::`vftable'"
+    row = conn.execute(
+        "SELECT class_name, base_subobject, slot_index FROM vtable_slots "
+        "WHERE resolved_target_rva = ? OR func_rva = ? ORDER BY is_primary DESC, slot_index ASC LIMIT 1",
+        (rva, rva),
+    ).fetchone()
+    if row is not None:
+        if row["base_subobject"]:
+            return f"{row['class_name']}[{row['base_subobject']}]::slot_{row['slot_index']}"
+        return f"{row['class_name']}::slot_{row['slot_index']}"
+    return f"sub_{rva:x}"
+
+
+def resolve_target(conn: sqlite3.Connection, spec: str) -> tuple[int, str]:
+    """Resolve a hex RVA, hex VA, decimal RVA, `sub_<hex>`, symbol name, or import label."""
+    raw = spec.strip()
+    if not raw:
+        raise ValueError("target specification cannot be empty")
+
+    meta = _get_meta(conn)
+    image_base = int(meta.get("image_base", "0"))
+
+    def _normalize_numeric(val: int) -> int:
+        if image_base > 0 and val >= image_base:
+            rva = val - image_base
+        else:
+            rva = val
+        if rva < 0 or rva > 0xFFFFFFFF:
+            raise ValueError(f"address 0x{val:x} out of 32-bit RVA range (image_base=0x{image_base:x})")
+        return rva
+
+    # 1. Explicit hex 0x... or sub_<hex>
+    low = raw.lower()
+    if low.startswith("0x"):
+        rva = _normalize_numeric(int(low[2:], 16))
+        return rva, _display_name_for_rva(conn, rva)
+    if low.startswith("sub_") and len(low) > 4 and all(c in "0123456789abcdef" for c in low[4:]):
+        rva = _normalize_numeric(int(low[4:], 16))
+        return rva, _display_name_for_rva(conn, rva)
+
+    # 2. Exact case-sensitive match in functions.name, functions.display_name, symbols.name, or import_display
+    row = conn.execute(
+        "SELECT primary_rva, display_name FROM functions WHERE name = ? OR display_name = ? LIMIT 1",
+        (raw, raw),
+    ).fetchone()
+    if row is not None:
+        return int(row["primary_rva"]), str(row["display_name"])
+
+    row = conn.execute("SELECT rva, name FROM symbols WHERE name = ? LIMIT 1", (raw,)).fetchone()
+    if row is not None:
+        return int(row["rva"]), str(row["name"])
+
+    row = conn.execute(
+        "SELECT callee_rva, import_display FROM call_edges WHERE import_display = ? LIMIT 1",
+        (raw,),
+    ).fetchone()
+    if row is not None:
+        return int(row["callee_rva"]), str(row["import_display"])
+
+    # 3. Exact case-insensitive match
+    row = conn.execute(
+        "SELECT primary_rva, display_name FROM functions "
+        "WHERE name = ? COLLATE NOCASE OR display_name = ? COLLATE NOCASE LIMIT 1",
+        (raw, raw),
+    ).fetchone()
+    if row is not None:
+        return int(row["primary_rva"]), str(row["display_name"])
+
+    row = conn.execute(
+        "SELECT rva, name FROM symbols WHERE name = ? COLLATE NOCASE LIMIT 1",
+        (raw,),
+    ).fetchone()
+    if row is not None:
+        return int(row["rva"]), str(row["name"])
+
+    row = conn.execute(
+        "SELECT callee_rva, import_display FROM call_edges WHERE import_display = ? COLLATE NOCASE LIMIT 1",
+        (raw,),
+    ).fetchone()
+    if row is not None:
+        return int(row["callee_rva"]), str(row["import_display"])
+
+    # 4. Bare hex or decimal number (e.g., "11d0" or "4560")
+    if all(c in "0123456789abcdefABCDEF" for c in raw):
+        if any(c in "abcdefABCDEF" for c in raw):
+            rva = _normalize_numeric(int(raw, 16))
+            return rva, _display_name_for_rva(conn, rva)
+        dec_val = _normalize_numeric(int(raw, 10))
+        # Prefer decimal if it matches a known function/symbol/import; otherwise check hex
+        known_dec = conn.execute(
+            "SELECT 1 FROM functions WHERE primary_rva = ? UNION SELECT 1 FROM symbols WHERE rva = ? LIMIT 1",
+            (dec_val, dec_val),
+        ).fetchone()
+        if known_dec is not None:
+            return dec_val, _display_name_for_rva(conn, dec_val)
+        hex_val = _normalize_numeric(int(raw, 16))
+        known_hex = conn.execute(
+            "SELECT 1 FROM functions WHERE primary_rva = ? UNION SELECT 1 FROM symbols WHERE rva = ? LIMIT 1",
+            (hex_val, hex_val),
+        ).fetchone()
+        if known_hex is not None:
+            return hex_val, _display_name_for_rva(conn, hex_val)
+        return dec_val, _display_name_for_rva(conn, dec_val)
+
+    # 5. Unambiguous case-insensitive substring fallback across functions & symbols
+    like_pat = f"%{raw}%"
+    matches = conn.execute(
+        "SELECT primary_rva AS rva, display_name AS label FROM functions "
+        "WHERE name LIKE ? COLLATE NOCASE OR display_name LIKE ? COLLATE NOCASE "
+        "UNION "
+        "SELECT rva, name AS label FROM symbols WHERE name LIKE ? COLLATE NOCASE "
+        "ORDER BY rva LIMIT 10",
+        (like_pat, like_pat, like_pat),
+    ).fetchall()
+    unique_by_rva: dict[int, str] = {}
+    for m in matches:
+        unique_by_rva.setdefault(int(m["rva"]), str(m["label"]))
+    if len(unique_by_rva) == 1:
+        rva, label = next(iter(unique_by_rva.items()))
+        return rva, label
+    if len(unique_by_rva) > 1:
+        choices = ", ".join(f"{lbl} ({_fmt_rva(r)})" for r, lbl in list(unique_by_rva.items())[:5])
+        raise ValueError(f"ambiguous target {spec!r}; candidates: {choices}")
+
+    raise ValueError(f"target not found in database: {spec!r}")
+
+
+def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str, Any]:
+    """Ingest a `callmap.v1` JSON bundle into a freshly indexed SQLite database."""
+    raw_text = bundle_path.read_text(encoding="utf-8")
+    bundle = json.loads(raw_text)
+    if not isinstance(bundle, dict):
+        raise ValueError("bundle JSON root must be an object")
+
+    schema = bundle.get("schema")
+    if schema != CALLMAP_SCHEMA_V1:
+        raise ValueError(f"unsupported bundle schema {schema!r} (expected {CALLMAP_SCHEMA_V1!r})")
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("PRAGMA synchronous = OFF")
+        conn.execute("PRAGMA journal_mode = MEMORY")
+        conn.executescript(SCHEMA_DDL)
+
+        binary_name = str(bundle.get("binary_name", ""))
+        image_base = int(bundle.get("image_base", 0))
+        symbols_raw = bundle.get("symbols") or {}
+        functions_raw = bundle.get("functions") or []
+        call_edges_raw = bundle.get("call_edges") or []
+        indirect_calls_raw = bundle.get("indirect_calls") or []
+        classes_raw = bundle.get("classes") or []
+        vtables_raw = bundle.get("vtables") or []
+        vcall_resolutions_raw = bundle.get("vcall_resolutions") or []
+        hook_audits_raw = bundle.get("hook_audits") or []
+
+        with conn:
+            # 1. meta
+            meta_rows: list[tuple[str, str]] = [
+                ("cache_schema", SQLITE_CACHE_SCHEMA_V1),
+                ("schema", str(schema)),
+                ("binary_name", binary_name),
+                ("image_base", str(image_base)),
+                ("image_base_hex", f"0x{image_base:x}"),
+                ("source_bundle", bundle_path.name),
+                ("pe_summary_json", json.dumps(bundle.get("pe_summary") or {}, sort_keys=True)),
+                ("graph_summary_json", json.dumps(bundle.get("graph_summary") or {}, sort_keys=True)),
+                ("rtti_summary_json", json.dumps(bundle.get("rtti_summary") or {}, sort_keys=True)),
+            ]
+            for opt_key in (
+                "reloc",
+                "hook_portfolio",
+                "unwind",
+                "merged_trace",
+                "addrlib_validation",
+                "contract_report",
+            ):
+                opt_val = bundle.get(opt_key)
+                if opt_val is not None:
+                    meta_rows.append((f"{opt_key}_json", json.dumps(opt_val, sort_keys=True)))
+            conn.executemany("INSERT INTO meta(key, value) VALUES (?, ?)", meta_rows)
+
+            # 2. symbols
+            sym_rows: list[tuple[int, str]] = []
+            if isinstance(symbols_raw, dict):
+                for k, v in symbols_raw.items():
+                    if v is None:
+                        continue
+                    sym_rows.append((_parse_int_key(k), str(v)))
+            conn.executemany("INSERT OR REPLACE INTO symbols(rva, name) VALUES (?, ?)", sym_rows)
+
+            # 3. functions + strings
+            func_rows: list[tuple[Any, ...]] = []
+            string_rows: list[tuple[int, str, str]] = []
+            for fn in functions_raw:
+                primary_rva = int(fn["primary_rva"])
+                name = fn.get("name")
+                display_name = str(name) if name else f"sub_{primary_rva:x}"
+                chunks = fn.get("chunks") or []
+                primary_end = int(chunks[0]["end"]) if chunks else primary_rva
+                func_rows.append((
+                    primary_rva,
+                    str(name) if name is not None else None,
+                    display_name,
+                    primary_end,
+                    len(chunks),
+                    json.dumps(chunks, separators=(",", ":")),
+                    int(fn.get("size_bytes", 0)),
+                    int(fn.get("insn_count", 0)),
+                    1 if fn.get("is_leaf_inferred") else 0,
+                    1 if fn.get("is_thunk") else 0,
+                    1 if fn.get("has_cold_chunks") else 0,
+                    int(fn["icf_group_id"]) if fn.get("icf_group_id") is not None else None,
+                    int(fn.get("prolog_size", 0)),
+                    int(fn.get("stack_alloc_bytes", 0)),
+                    1 if fn.get("has_ehandler") else 0,
+                    str(fn.get("eh_kind", "None")),
+                    int(fn.get("callers_count", 0)),
+                    int(fn.get("callees_count", 0)),
+                ))
+                for s_val in fn.get("strings") or []:
+                    s_str = str(s_val)
+                    string_rows.append((primary_rva, s_str, s_str.lower()))
+
+            conn.executemany(
+                """
+                INSERT INTO functions(
+                    primary_rva, name, display_name, primary_end, chunk_count, chunks_json,
+                    size_bytes, insn_count, is_leaf_inferred, is_thunk, has_cold_chunks,
+                    icf_group_id, prolog_size, stack_alloc_bytes, has_ehandler, eh_kind,
+                    callers_count, callees_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                func_rows,
+            )
+            conn.executemany(
+                "INSERT INTO strings(func_rva, value, value_lower) VALUES (?, ?, ?)",
+                string_rows,
+            )
+
+            # 4. call_edges
+            edge_rows: list[tuple[Any, ...]] = []
+            for edge in call_edges_raw:
+                imp = edge.get("import")
+                edge_rows.append((
+                    int(edge["caller_rva"]),
+                    int(edge["site_rva"]),
+                    int(edge.get("raw_target_rva", edge["callee_rva"])),
+                    int(edge["callee_rva"]),
+                    str(edge.get("kind", "DirectCall")),
+                    1 if edge.get("via_thunk") else 0,
+                    int(imp["iat_rva"]) if imp and imp.get("iat_rva") is not None else None,
+                    str(imp["dll"]) if imp and imp.get("dll") is not None else None,
+                    str(imp["name"]) if imp and imp.get("name") is not None else None,
+                    int(imp["ordinal"]) if imp and imp.get("ordinal") is not None else None,
+                    _format_import_display(imp),
+                ))
+            conn.executemany(
+                """
+                INSERT INTO call_edges(
+                    caller_rva, site_rva, raw_target_rva, callee_rva, kind, via_thunk,
+                    import_iat_rva, import_dll, import_name, import_ordinal, import_display
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                edge_rows,
+            )
+
+            # 5. indirect_calls
+            ind_rows: list[tuple[Any, ...]] = []
+            for ic in indirect_calls_raw:
+                ind_rows.append((
+                    int(ic["caller_rva"]),
+                    int(ic["site_rva"]),
+                    str(ic.get("kind", "OtherMem")),
+                    str(ic["base_reg"]) if ic.get("base_reg") is not None else None,
+                    int(ic["slot_offset"]) if ic.get("slot_offset") is not None else None,
+                    int(ic["rip_target"]) if ic.get("rip_target") is not None else None,
+                    1 if ic.get("is_tail") else 0,
+                ))
+            conn.executemany(
+                """
+                INSERT INTO indirect_calls(
+                    caller_rva, site_rva, kind, base_reg, slot_offset, rip_target, is_tail
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                ind_rows,
+            )
+
+            # 6. classes
+            class_rows: list[tuple[Any, ...]] = []
+            for cls in classes_raw:
+                attrs = int(cls.get("attributes", 0))
+                class_rows.append((
+                    str(cls["demangled_name"]),
+                    str(cls.get("mangled_name", "")),
+                    int(cls.get("type_descriptor_rva", 0)),
+                    int(cls.get("hierarchy_rva", 0)),
+                    attrs,
+                    1 if (attrs & CHD_MULTINH) else 0,
+                    1 if (attrs & CHD_VIRTINH) else 0,
+                    json.dumps(cls.get("direct_bases") or [], separators=(",", ":")),
+                    json.dumps(cls.get("derived_classes") or [], separators=(",", ":")),
+                    json.dumps(cls.get("bases") or [], separators=(",", ":")),
+                    json.dumps(cls.get("ctors") or [], separators=(",", ":")),
+                    json.dumps(cls.get("dtors") or [], separators=(",", ":")),
+                    len(cls.get("vtables") or []),
+                ))
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO classes(
+                    demangled_name, mangled_name, type_descriptor_rva, hierarchy_rva,
+                    attributes, has_multiple_inheritance, has_virtual_inheritance,
+                    direct_bases_json, derived_classes_json, bases_json,
+                    ctors_json, dtors_json, vtable_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                class_rows,
+            )
+
+            # 7. vtables & vtable_slots (also collect from classes[*].vtables if top-level vtables is empty)
+            vt_list = list(vtables_raw)
+            if not vt_list and classes_raw:
+                for cls in classes_raw:
+                    vt_list.extend(cls.get("vtables") or [])
+
+            vt_rows: list[tuple[Any, ...]] = []
+            slot_rows: list[tuple[Any, ...]] = []
+            for vt in vt_list:
+                vtable_rva = int(vt["vtable_rva"])
+                class_name = str(vt["class_name"])
+                suboff = int(vt.get("subobject_offset", 0))
+                is_primary = 1 if vt.get("is_primary", suboff == 0) else 0
+                base_subobject = str(vt["base_subobject"]) if vt.get("base_subobject") is not None else None
+                slots = vt.get("slots") or []
+                vt_rows.append((
+                    vtable_rva,
+                    class_name,
+                    str(vt.get("mangled_class_name", "")),
+                    int(vt.get("col_rva", 0)),
+                    suboff,
+                    int(vt.get("cd_offset", 0)),
+                    is_primary,
+                    base_subobject,
+                    len(slots),
+                ))
+                for sl in slots:
+                    slot_rows.append((
+                        vtable_rva,
+                        int(sl["index"]),
+                        int(sl.get("byte_offset", int(sl["index"]) * 8)),
+                        int(sl["func_rva"]),
+                        1 if sl.get("is_pure_stub") else 0,
+                        int(sl["adjustor_delta"]) if sl.get("adjustor_delta") is not None else None,
+                        int(sl.get("resolved_target_rva", sl["func_rva"])),
+                        class_name,
+                        suboff,
+                        is_primary,
+                        base_subobject,
+                    ))
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO vtables(
+                    vtable_rva, class_name, mangled_class_name, col_rva,
+                    subobject_offset, cd_offset, is_primary, base_subobject, slot_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                vt_rows,
+            )
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO vtable_slots(
+                    vtable_rva, slot_index, byte_offset, func_rva, is_pure_stub,
+                    adjustor_delta, resolved_target_rva, class_name,
+                    subobject_offset, is_primary, base_subobject
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                slot_rows,
+            )
+
+            # 8. vcall_resolutions
+            vcall_rows: list[tuple[Any, ...]] = []
+            for vc in vcall_resolutions_raw:
+                cands = vc.get("candidates") or []
+                vcall_rows.append((
+                    int(vc["site_rva"]),
+                    int(vc["caller_rva"]),
+                    int(vc.get("slot_offset", 0)),
+                    int(vc.get("slot_index", 0)),
+                    str(vc["base_reg"]) if vc.get("base_reg") is not None else None,
+                    1 if vc.get("is_tail") else 0,
+                    str(vc.get("confidence", "SlotWide")),
+                    str(vc["narrowed_class"]) if vc.get("narrowed_class") is not None else None,
+                    len(cands),
+                    json.dumps(cands, separators=(",", ":")),
+                ))
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO vcall_resolutions(
+                    site_rva, caller_rva, slot_offset, slot_index, base_reg,
+                    is_tail, confidence, narrowed_class, candidate_count, candidates_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                vcall_rows,
+            )
+
+            # 9. hook_audits
+            hook_rows: list[tuple[Any, ...]] = []
+            for ha in hook_audits_raw:
+                d5 = ha.get("detour_5b")
+                d14 = ha.get("detour_14b")
+                sig = ha.get("signature")
+                splits_prolog = bool(
+                    (d5 and (d5.get("unwind") or {}).get("splits_prolog"))
+                    or (d14 and (d14.get("unwind") or {}).get("splits_prolog"))
+                )
+                non_std_abi = bool(
+                    (d5 and (d5.get("liveness") or {}).get("has_non_standard_abi"))
+                    or (d14 and (d14.get("liveness") or {}).get("has_non_standard_abi"))
+                )
+                hook_rows.append((
+                    int(ha["target_rva"]),
+                    int(ha.get("target_va", image_base + int(ha["target_rva"]))),
+                    int(ha["func_primary_rva"]) if ha.get("func_primary_rva") is not None else None,
+                    1 if ha.get("is_mid_function") else 0,
+                    str(ha.get("overall_verdict", "NotApplicable")),
+                    str(ha["recommended_strategy"]) if ha.get("recommended_strategy") is not None else None,
+                    json.dumps(ha.get("export_names") or [], separators=(",", ":")),
+                    str(sig["pattern"]) if sig and sig.get("pattern") is not None else None,
+                    (1 if sig.get("is_unique") else 0) if sig is not None else None,
+                    int(sig["match_count"]) if sig and sig.get("match_count") is not None else None,
+                    str(d5["verdict"]) if d5 and d5.get("verdict") is not None else None,
+                    str(d14["verdict"]) if d14 and d14.get("verdict") is not None else None,
+                    len(d5.get("reloc_patches") or []) if d5 else 0,
+                    len(d14.get("reloc_patches") or []) if d14 else 0,
+                    len(d5.get("branch_hazards") or []) if d5 else 0,
+                    len(d14.get("branch_hazards") or []) if d14 else 0,
+                    1 if splits_prolog else 0,
+                    1 if non_std_abi else 0,
+                    json.dumps(ha, separators=(",", ":")),
+                ))
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO hook_audits(
+                    target_rva, target_va, func_primary_rva, is_mid_function,
+                    overall_verdict, recommended_strategy, export_names_json,
+                    signature_pattern, signature_is_unique, signature_match_count,
+                    detour_5b_verdict, detour_14b_verdict,
+                    reloc_5b_count, reloc_14b_count,
+                    branch_hazard_5b_count, branch_hazard_14b_count,
+                    splits_prolog, has_non_standard_abi, report_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                hook_rows,
+            )
+
+        conn.executescript(INDEX_DDL)
+        conn.execute("ANALYZE")
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "schema": schema,
+        "binary_name": binary_name,
+        "image_base": image_base,
+        "image_base_hex": f"0x{image_base:x}",
+        "db_path": str(db_path),
+        "counts": {
+            "symbols": len(sym_rows),
+            "functions": len(func_rows),
+            "call_edges": len(edge_rows),
+            "indirect_calls": len(ind_rows),
+            "classes": len(class_rows),
+            "vtables": len(vt_rows),
+            "vtable_slots": len(slot_rows),
+            "vcall_resolutions": len(vcall_rows),
+            "hook_audits": len(hook_rows),
+            "strings": len(string_rows),
+        },
+    }
+
+
+def query_stats(conn: sqlite3.Connection) -> dict[str, Any]:
+    meta = _get_meta(conn)
+    tables = [
+        "functions",
+        "call_edges",
+        "indirect_calls",
+        "classes",
+        "vtables",
+        "vtable_slots",
+        "vcall_resolutions",
+        "hook_audits",
+        "strings",
+        "symbols",
+    ]
+    counts: dict[str, int] = {}
+    for tbl in tables:
+        counts[tbl] = int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+
+    eh_rows = conn.execute(
+        "SELECT eh_kind, COUNT(*) AS cnt FROM functions WHERE eh_kind != 'None' GROUP BY eh_kind ORDER BY eh_kind"
+    ).fetchall()
+    eh_kinds = {str(r["eh_kind"]): int(r["cnt"]) for r in eh_rows}
+
+    verdict_rows = conn.execute(
+        "SELECT overall_verdict, COUNT(*) AS cnt FROM hook_audits GROUP BY overall_verdict ORDER BY overall_verdict"
+    ).fetchall()
+    hook_verdicts = {str(r["overall_verdict"]): int(r["cnt"]) for r in verdict_rows}
+
+    optional_sections = [
+        sec
+        for sec in ("reloc", "hook_portfolio", "unwind", "merged_trace", "addrlib_validation", "contract_report")
+        if f"{sec}_json" in meta
+    ]
+
+    return {
+        "schema": meta.get("schema", ""),
+        "cache_schema": meta.get("cache_schema", ""),
+        "binary_name": meta.get("binary_name", ""),
+        "image_base": int(meta.get("image_base", "0")),
+        "image_base_hex": meta.get("image_base_hex", "0x0"),
+        "source_bundle": meta.get("source_bundle", ""),
+        "counts": counts,
+        "eh_kinds": eh_kinds,
+        "hook_verdicts": hook_verdicts,
+        "optional_sections": optional_sections,
+        "pe_summary": json.loads(meta.get("pe_summary_json", "{}")),
+        "graph_summary": json.loads(meta.get("graph_summary_json", "{}")),
+        "rtti_summary": json.loads(meta.get("rtti_summary_json", "{}")),
+    }
+
+
+def query_search(conn: sqlite3.Connection, query: str, limit: int = 25) -> dict[str, Any]:
+    q = query.strip()
+    like = f"%{q}%"
+    like_lower = f"%{q.lower()}%"
+
+    fn_rows = conn.execute(
+        """
+        SELECT primary_rva, name, display_name, size_bytes, insn_count,
+               callers_count, callees_count, has_cold_chunks, is_leaf_inferred, eh_kind
+        FROM functions
+        WHERE name LIKE ? COLLATE NOCASE
+           OR display_name LIKE ? COLLATE NOCASE
+           OR printf('0x%x', primary_rva) LIKE ? COLLATE NOCASE
+        ORDER BY primary_rva
+        LIMIT ?
+        """,
+        (like, like, like, limit),
+    ).fetchall()
+    functions = [
+        {
+            "primary_rva": int(r["primary_rva"]),
+            "rva_hex": _fmt_rva(int(r["primary_rva"])),
+            "name": r["name"],
+            "display_name": str(r["display_name"]),
+            "size_bytes": int(r["size_bytes"]),
+            "insn_count": int(r["insn_count"]),
+            "callers_count": int(r["callers_count"]),
+            "callees_count": int(r["callees_count"]),
+            "has_cold_chunks": bool(r["has_cold_chunks"]),
+            "is_leaf_inferred": bool(r["is_leaf_inferred"]),
+            "eh_kind": str(r["eh_kind"]),
+        }
+        for r in fn_rows
+    ]
+
+    cls_rows = conn.execute(
+        """
+        SELECT demangled_name, mangled_name, has_multiple_inheritance,
+               has_virtual_inheritance, direct_bases_json, derived_classes_json, vtable_count
+        FROM classes
+        WHERE demangled_name LIKE ? COLLATE NOCASE
+           OR mangled_name LIKE ? COLLATE NOCASE
+           OR direct_bases_json LIKE ? COLLATE NOCASE
+           OR derived_classes_json LIKE ? COLLATE NOCASE
+        ORDER BY demangled_name
+        LIMIT ?
+        """,
+        (like, like, like, like, limit),
+    ).fetchall()
+    classes = [
+        {
+            "demangled_name": str(r["demangled_name"]),
+            "mangled_name": str(r["mangled_name"]),
+            "has_multiple_inheritance": bool(r["has_multiple_inheritance"]),
+            "has_virtual_inheritance": bool(r["has_virtual_inheritance"]),
+            "direct_bases": json.loads(r["direct_bases_json"]),
+            "derived_classes": json.loads(r["derived_classes_json"]),
+            "vtable_count": int(r["vtable_count"]),
+        }
+        for r in cls_rows
+    ]
+
+    str_rows = conn.execute(
+        """
+        SELECT s.func_rva, COALESCE(f.display_name, printf('sub_%x', s.func_rva)) AS func_name, s.value
+        FROM strings s
+        LEFT JOIN functions f ON f.primary_rva = s.func_rva
+        WHERE s.value_lower LIKE ?
+        ORDER BY s.func_rva, s.value
+        LIMIT ?
+        """,
+        (like_lower, limit),
+    ).fetchall()
+    strings = [
+        {
+            "func_rva": int(r["func_rva"]),
+            "func_rva_hex": _fmt_rva(int(r["func_rva"])),
+            "func_name": str(r["func_name"]),
+            "value": str(r["value"]),
+        }
+        for r in str_rows
+    ]
+
+    return {
+        "query": q,
+        "limit": limit,
+        "functions": functions,
+        "classes": classes,
+        "strings": strings,
+    }
+
+
+def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
+    target_rva, target_name = resolve_target(conn, target_spec)
+
+    edge_rows = conn.execute(
+        """
+        SELECT e.caller_rva, e.site_rva, e.raw_target_rva, e.callee_rva, e.kind, e.via_thunk,
+               e.import_display, COALESCE(f.display_name, printf('sub_%x', e.caller_rva)) AS caller_name
+        FROM call_edges e
+        LEFT JOIN functions f ON f.primary_rva = e.caller_rva
+        WHERE e.callee_rva = ? OR e.raw_target_rva = ?
+        ORDER BY e.caller_rva, e.site_rva
+        """,
+        (target_rva, target_rva),
+    ).fetchall()
+    direct_callers = [
+        {
+            "caller_rva": int(r["caller_rva"]),
+            "caller_rva_hex": _fmt_rva(int(r["caller_rva"])),
+            "caller_name": str(r["caller_name"]),
+            "site_rva": int(r["site_rva"]),
+            "site_rva_hex": _fmt_rva(int(r["site_rva"])),
+            "kind": str(r["kind"]),
+            "via_thunk": bool(r["via_thunk"]),
+            "import_display": r["import_display"],
+        }
+        for r in edge_rows
+    ]
+
+    slot_rows = conn.execute(
+        """
+        SELECT vtable_rva, slot_index, byte_offset, func_rva, resolved_target_rva,
+               adjustor_delta, is_pure_stub, class_name, subobject_offset, is_primary, base_subobject
+        FROM vtable_slots
+        WHERE resolved_target_rva = ? OR func_rva = ?
+        ORDER BY class_name, subobject_offset, slot_index
+        """,
+        (target_rva, target_rva),
+    ).fetchall()
+    vtable_slots = [
+        {
+            "class_name": str(r["class_name"]),
+            "vtable_rva": int(r["vtable_rva"]),
+            "vtable_rva_hex": _fmt_rva(int(r["vtable_rva"])),
+            "subobject_offset": int(r["subobject_offset"]),
+            "is_primary": bool(r["is_primary"]),
+            "base_subobject": r["base_subobject"],
+            "slot_index": int(r["slot_index"]),
+            "byte_offset": int(r["byte_offset"]),
+            "func_rva": int(r["func_rva"]),
+            "func_rva_hex": _fmt_rva(int(r["func_rva"])),
+            "resolved_target_rva": int(r["resolved_target_rva"]),
+            "resolved_target_rva_hex": _fmt_rva(int(r["resolved_target_rva"])),
+            "adjustor_delta": r["adjustor_delta"],
+            "is_pure_stub": bool(r["is_pure_stub"]),
+        }
+        for r in slot_rows
+    ]
+
+    vcall_rows = conn.execute(
+        """
+        SELECT v.site_rva, v.caller_rva, v.slot_offset, v.slot_index, v.confidence,
+               v.narrowed_class, v.candidates_json,
+               COALESCE(f.display_name, printf('sub_%x', v.caller_rva)) AS caller_name
+        FROM vcall_resolutions v
+        LEFT JOIN functions f ON f.primary_rva = v.caller_rva
+        ORDER BY v.caller_rva, v.site_rva
+        """
+    ).fetchall()
+    vcall_callers: list[dict[str, Any]] = []
+    for r in vcall_rows:
+        cands = json.loads(r["candidates_json"])
+        matched_classes = sorted({
+            str(c.get("class_name", ""))
+            for c in cands
+            if int(c.get("resolved_target_rva", -1)) == target_rva or int(c.get("func_rva", -1)) == target_rva
+        })
+        if matched_classes:
+            vcall_callers.append({
+                "caller_rva": int(r["caller_rva"]),
+                "caller_rva_hex": _fmt_rva(int(r["caller_rva"])),
+                "caller_name": str(r["caller_name"]),
+                "site_rva": int(r["site_rva"]),
+                "site_rva_hex": _fmt_rva(int(r["site_rva"])),
+                "slot_offset": int(r["slot_offset"]),
+                "slot_index": int(r["slot_index"]),
+                "confidence": str(r["confidence"]),
+                "narrowed_class": r["narrowed_class"],
+                "matched_classes": matched_classes,
+            })
+
+    return {
+        "target_rva": target_rva,
+        "target_rva_hex": _fmt_rva(target_rva),
+        "target_name": target_name,
+        "direct_callers": direct_callers,
+        "vtable_slots": vtable_slots,
+        "vcall_callers": vcall_callers,
+    }
+
+
+def query_callees(conn: sqlite3.Connection, target_spec: str, depth: int = 1) -> dict[str, Any]:
+    if depth < 1:
+        raise ValueError("--depth must be >= 1")
+    target_rva, target_name = resolve_target(conn, target_spec)
+
+    direct_callees: list[dict[str, Any]] = []
+    visited: set[int] = {target_rva}
+    queue: collections.deque[tuple[int, int]] = collections.deque([(target_rva, 1)])
+
+    while queue:
+        cur_rva, cur_depth = queue.popleft()
+        rows = conn.execute(
+            """
+            SELECT e.caller_rva, e.site_rva, e.callee_rva, e.kind, e.via_thunk, e.import_display
+            FROM call_edges e
+            WHERE e.caller_rva = ?
+            ORDER BY e.site_rva, e.callee_rva
+            """,
+            (cur_rva,),
+        ).fetchall()
+        for r in rows:
+            callee_rva = int(r["callee_rva"])
+            callee_name = str(r["import_display"]) if r["import_display"] else _display_name_for_rva(conn, callee_rva)
+            direct_callees.append({
+                "depth": cur_depth,
+                "caller_rva": int(r["caller_rva"]),
+                "caller_rva_hex": _fmt_rva(int(r["caller_rva"])),
+                "site_rva": int(r["site_rva"]),
+                "site_rva_hex": _fmt_rva(int(r["site_rva"])),
+                "callee_rva": callee_rva,
+                "callee_rva_hex": _fmt_rva(callee_rva),
+                "callee_name": callee_name,
+                "kind": str(r["kind"]),
+                "via_thunk": bool(r["via_thunk"]),
+                "import_display": r["import_display"],
+            })
+            if cur_depth < depth and not r["import_display"] and callee_rva not in visited:
+                visited.add(callee_rva)
+                queue.append((callee_rva, cur_depth + 1))
+
+    ind_rows = conn.execute(
+        """
+        SELECT site_rva, kind, base_reg, slot_offset, rip_target, is_tail
+        FROM indirect_calls
+        WHERE caller_rva = ?
+        ORDER BY site_rva
+        """,
+        (target_rva,),
+    ).fetchall()
+    indirect_calls = [
+        {
+            "site_rva": int(r["site_rva"]),
+            "site_rva_hex": _fmt_rva(int(r["site_rva"])),
+            "kind": str(r["kind"]),
+            "base_reg": r["base_reg"],
+            "slot_offset": r["slot_offset"],
+            "rip_target": r["rip_target"],
+            "rip_target_hex": _fmt_rva(int(r["rip_target"])) if r["rip_target"] is not None else None,
+            "is_tail": bool(r["is_tail"]),
+        }
+        for r in ind_rows
+    ]
+
+    vcall_rows = conn.execute(
+        """
+        SELECT site_rva, slot_offset, slot_index, base_reg, is_tail,
+               confidence, narrowed_class, candidate_count, candidates_json
+        FROM vcall_resolutions
+        WHERE caller_rva = ?
+        ORDER BY site_rva
+        """,
+        (target_rva,),
+    ).fetchall()
+    vcalls = [
+        {
+            "site_rva": int(r["site_rva"]),
+            "site_rva_hex": _fmt_rva(int(r["site_rva"])),
+            "slot_offset": int(r["slot_offset"]),
+            "slot_index": int(r["slot_index"]),
+            "base_reg": r["base_reg"],
+            "is_tail": bool(r["is_tail"]),
+            "confidence": str(r["confidence"]),
+            "narrowed_class": r["narrowed_class"],
+            "candidate_count": int(r["candidate_count"]),
+            "candidates": [
+                {
+                    "class_name": str(c.get("class_name", "")),
+                    "subobject_offset": int(c.get("subobject_offset", 0)),
+                    "resolved_target_rva": int(c.get("resolved_target_rva", 0)),
+                    "resolved_target_rva_hex": _fmt_rva(int(c.get("resolved_target_rva", 0))),
+                    "target_name": _display_name_for_rva(conn, int(c.get("resolved_target_rva", 0))),
+                    "adjustor_delta": c.get("adjustor_delta"),
+                }
+                for c in json.loads(r["candidates_json"])
+            ],
+        }
+        for r in vcall_rows
+    ]
+
+    return {
+        "target_rva": target_rva,
+        "target_rva_hex": _fmt_rva(target_rva),
+        "target_name": target_name,
+        "depth": depth,
+        "direct_callees": direct_callees,
+        "indirect_calls": indirect_calls,
+        "vcall_resolutions": vcalls,
+    }
+
+
+def query_class(conn: sqlite3.Connection, pattern: str) -> dict[str, Any]:
+    pat = pattern.strip()
+    like = f"%{pat}%"
+    cls_rows = conn.execute(
+        """
+        SELECT demangled_name, mangled_name, type_descriptor_rva, hierarchy_rva,
+               attributes, has_multiple_inheritance, has_virtual_inheritance,
+               direct_bases_json, derived_classes_json, ctors_json, dtors_json
+        FROM classes
+        WHERE demangled_name LIKE ? COLLATE NOCASE OR mangled_name LIKE ? COLLATE NOCASE
+        ORDER BY demangled_name
+        """,
+        (like, like),
+    ).fetchall()
+
+    results: list[dict[str, Any]] = []
+    for r in cls_rows:
+        cls_name = str(r["demangled_name"])
+        ctors = [
+            {"rva": int(c), "rva_hex": _fmt_rva(int(c)), "name": _display_name_for_rva(conn, int(c))}
+            for c in json.loads(r["ctors_json"])
+        ]
+        dtors = [
+            {"rva": int(d), "rva_hex": _fmt_rva(int(d)), "name": _display_name_for_rva(conn, int(d))}
+            for d in json.loads(r["dtors_json"])
+        ]
+        vt_rows = conn.execute(
+            """
+            SELECT vtable_rva, col_rva, subobject_offset, cd_offset, is_primary, base_subobject, slot_count
+            FROM vtables
+            WHERE class_name = ?
+            ORDER BY subobject_offset, vtable_rva
+            """,
+            (cls_name,),
+        ).fetchall()
+        vtables: list[dict[str, Any]] = []
+        for vt in vt_rows:
+            vt_rva = int(vt["vtable_rva"])
+            sl_rows = conn.execute(
+                """
+                SELECT slot_index, byte_offset, func_rva, is_pure_stub, adjustor_delta, resolved_target_rva
+                FROM vtable_slots
+                WHERE vtable_rva = ?
+                ORDER BY slot_index
+                """,
+                (vt_rva,),
+            ).fetchall()
+            slots = [
+                {
+                    "slot_index": int(s["slot_index"]),
+                    "byte_offset": int(s["byte_offset"]),
+                    "func_rva": int(s["func_rva"]),
+                    "func_rva_hex": _fmt_rva(int(s["func_rva"])),
+                    "resolved_target_rva": int(s["resolved_target_rva"]),
+                    "resolved_target_rva_hex": _fmt_rva(int(s["resolved_target_rva"])),
+                    "target_name": _display_name_for_rva(conn, int(s["resolved_target_rva"])),
+                    "is_pure_stub": bool(s["is_pure_stub"]),
+                    "adjustor_delta": s["adjustor_delta"],
+                }
+                for s in sl_rows
+            ]
+            vtables.append({
+                "vtable_rva": vt_rva,
+                "vtable_rva_hex": _fmt_rva(vt_rva),
+                "col_rva": int(vt["col_rva"]),
+                "col_rva_hex": _fmt_rva(int(vt["col_rva"])),
+                "subobject_offset": int(vt["subobject_offset"]),
+                "cd_offset": int(vt["cd_offset"]),
+                "is_primary": bool(vt["is_primary"]),
+                "base_subobject": vt["base_subobject"],
+                "slot_count": int(vt["slot_count"]),
+                "slots": slots,
+            })
+
+        results.append({
+            "demangled_name": cls_name,
+            "mangled_name": str(r["mangled_name"]),
+            "type_descriptor_rva": int(r["type_descriptor_rva"]),
+            "type_descriptor_rva_hex": _fmt_rva(int(r["type_descriptor_rva"])),
+            "hierarchy_rva": int(r["hierarchy_rva"]),
+            "hierarchy_rva_hex": _fmt_rva(int(r["hierarchy_rva"])),
+            "attributes": int(r["attributes"]),
+            "has_multiple_inheritance": bool(r["has_multiple_inheritance"]),
+            "has_virtual_inheritance": bool(r["has_virtual_inheritance"]),
+            "direct_bases": json.loads(r["direct_bases_json"]),
+            "derived_classes": json.loads(r["derived_classes_json"]),
+            "ctors": ctors,
+            "dtors": dtors,
+            "vtables": vtables,
+        })
+
+    return {"pattern": pat, "match_count": len(results), "classes": results}
+
+
+def query_hooks(conn: sqlite3.Connection, verdict: str | None = None) -> dict[str, Any]:
+    norm_verdict: str | None = None
+    if verdict is not None:
+        key = verdict.strip().lower().replace("-", "").replace(" ", "")
+        if key not in VALID_VERDICTS:
+            raise ValueError(
+                f"invalid --verdict {verdict!r} (expected one of: Safe, Caution, Unsafe, NotApplicable)"
+            )
+        norm_verdict = VALID_VERDICTS[key]
+
+    if norm_verdict is not None:
+        rows = conn.execute(
+            """
+            SELECT target_rva, target_va, func_primary_rva, is_mid_function,
+                   overall_verdict, recommended_strategy, export_names_json,
+                   signature_pattern, signature_is_unique, signature_match_count,
+                   detour_5b_verdict, detour_14b_verdict,
+                   reloc_5b_count, reloc_14b_count,
+                   branch_hazard_5b_count, branch_hazard_14b_count,
+                   splits_prolog, has_non_standard_abi
+            FROM hook_audits
+            WHERE overall_verdict = ?
+            ORDER BY target_rva
+            """,
+            (norm_verdict,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT target_rva, target_va, func_primary_rva, is_mid_function,
+                   overall_verdict, recommended_strategy, export_names_json,
+                   signature_pattern, signature_is_unique, signature_match_count,
+                   detour_5b_verdict, detour_14b_verdict,
+                   reloc_5b_count, reloc_14b_count,
+                   branch_hazard_5b_count, branch_hazard_14b_count,
+                   splits_prolog, has_non_standard_abi
+            FROM hook_audits
+            ORDER BY target_rva
+            """
+        ).fetchall()
+
+    audits = []
+    for r in rows:
+        t_rva = int(r["target_rva"])
+        audits.append({
+            "target_rva": t_rva,
+            "target_rva_hex": _fmt_rva(t_rva),
+            "target_va": int(r["target_va"]),
+            "target_va_hex": f"0x{int(r['target_va']):x}",
+            "target_name": _display_name_for_rva(conn, t_rva),
+            "func_primary_rva": r["func_primary_rva"],
+            "is_mid_function": bool(r["is_mid_function"]),
+            "overall_verdict": str(r["overall_verdict"]),
+            "recommended_strategy": r["recommended_strategy"],
+            "export_names": json.loads(r["export_names_json"]),
+            "detour_5b_verdict": r["detour_5b_verdict"],
+            "detour_14b_verdict": r["detour_14b_verdict"],
+            "reloc_5b_count": int(r["reloc_5b_count"]),
+            "reloc_14b_count": int(r["reloc_14b_count"]),
+            "branch_hazard_5b_count": int(r["branch_hazard_5b_count"]),
+            "branch_hazard_14b_count": int(r["branch_hazard_14b_count"]),
+            "splits_prolog": bool(r["splits_prolog"]),
+            "has_non_standard_abi": bool(r["has_non_standard_abi"]),
+            "signature_is_unique": (
+                bool(r["signature_is_unique"]) if r["signature_is_unique"] is not None else None
+            ),
+            "signature_match_count": r["signature_match_count"],
+            "signature_pattern": r["signature_pattern"],
+        })
+
+    return {"verdict_filter": norm_verdict, "count": len(audits), "hook_audits": audits}
+
+
+def query_sql(db_path: pathlib.Path, sql_text: str) -> dict[str, Any]:
+    stmt = sql_text.strip()
+    if not stmt:
+        raise ValueError("SQL query cannot be empty")
+    conn = open_readonly(db_path, enforce_authorizer=True)
+    try:
+        cur = conn.execute(stmt)
+        columns = [desc[0] for desc in cur.description] if cur.description else []
+        raw_rows = cur.fetchall()
+        rows = [dict(zip(columns, tuple(r))) for r in raw_rows]
+    finally:
+        conn.close()
+    return {"query": stmt, "columns": columns, "row_count": len(rows), "rows": rows}
+
+
+def _print_table(headers: list[str], rows: list[list[str]]) -> None:
+    if not headers:
+        return
+    widths = [len(h) for h in headers]
+    for row in rows:
+        for i, cell in enumerate(row):
+            if i < len(widths):
+                widths[i] = max(widths[i], len(cell))
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    print(fmt.format(*headers))
+    print("  ".join("-" * w for w in widths))
+    for row in rows:
+        padded = row + [""] * (len(headers) - len(row))
+        print(fmt.format(*padded[: len(headers)]))
+
+
+def _cmd_ingest(args: argparse.Namespace) -> int:
+    summary = ingest_bundle(pathlib.Path(args.bundle), pathlib.Path(args.db))
+    if args.json:
+        print(json.dumps(summary, indent=2))
+        return 0
+    print(f"Ingested {summary['binary_name']} ({summary['schema']}, base={summary['image_base_hex']}) -> {summary['db_path']}")
+    for k, v in summary["counts"].items():
+        print(f"  {k:<18} {v}")
+    return 0
+
+
+def _cmd_stats(args: argparse.Namespace) -> int:
+    conn = open_readonly(pathlib.Path(args.db))
+    try:
+        data = query_stats(conn)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    print(f"Binary: {data['binary_name']}  Schema: {data['schema']}  ImageBase: {data['image_base_hex']}")
+    print("Table Counts:")
+    for k, v in data["counts"].items():
+        print(f"  {k:<18} {v}")
+    if data["eh_kinds"]:
+        print("EH Kinds: " + ", ".join(f"{k}={v}" for k, v in data["eh_kinds"].items()))
+    if data["hook_verdicts"]:
+        print("Hook Verdicts: " + ", ".join(f"{k}={v}" for k, v in data["hook_verdicts"].items()))
+    if data["optional_sections"]:
+        print("Optional Sections: " + ", ".join(data["optional_sections"]))
+    return 0
+
+
+def _cmd_search(args: argparse.Namespace) -> int:
+    conn = open_readonly(pathlib.Path(args.db))
+    try:
+        data = query_search(conn, args.query, limit=args.limit)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    print(f"Search {data['query']!r} (limit={data['limit']}):")
+    print(f"\nFunctions ({len(data['functions'])}):")
+    if data["functions"]:
+        _print_table(
+            ["RVA", "Name", "Size", "Insns", "Callers", "Callees", "EH"],
+            [
+                [
+                    f["rva_hex"],
+                    f["display_name"],
+                    str(f["size_bytes"]),
+                    str(f["insn_count"]),
+                    str(f["callers_count"]),
+                    str(f["callees_count"]),
+                    f["eh_kind"],
+                ]
+                for f in data["functions"]
+            ],
+        )
+    print(f"\nClasses ({len(data['classes'])}):")
+    if data["classes"]:
+        _print_table(
+            ["Class", "Bases", "Derived", "Vtables", "MI"],
+            [
+                [
+                    c["demangled_name"],
+                    ", ".join(c["direct_bases"]) or "-",
+                    ", ".join(c["derived_classes"]) or "-",
+                    str(c["vtable_count"]),
+                    "yes" if c["has_multiple_inheritance"] else "no",
+                ]
+                for c in data["classes"]
+            ],
+        )
+    print(f"\nString Xrefs ({len(data['strings'])}):")
+    if data["strings"]:
+        _print_table(
+            ["Func RVA", "Function", "String"],
+            [[s["func_rva_hex"], s["func_name"], s["value"]] for s in data["strings"]],
+        )
+    return 0
+
+
+def _cmd_callers(args: argparse.Namespace) -> int:
+    conn = open_readonly(pathlib.Path(args.db))
+    try:
+        data = query_callers(conn, args.target)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    print(f"Callers of {data['target_name']} ({data['target_rva_hex']}):")
+    print(f"\nDirect / Tail / Import Edges ({len(data['direct_callers'])}):")
+    if data["direct_callers"]:
+        _print_table(
+            ["Caller RVA", "Caller", "Site RVA", "Kind", "Via Thunk"],
+            [
+                [
+                    c["caller_rva_hex"],
+                    c["caller_name"],
+                    c["site_rva_hex"],
+                    c["kind"],
+                    "yes" if c["via_thunk"] else "no",
+                ]
+                for c in data["direct_callers"]
+            ],
+        )
+    if data["vtable_slots"]:
+        print(f"\nVtable Slots ({len(data['vtable_slots'])}):")
+        _print_table(
+            ["Class", "Table", "Slot", "Vtable RVA", "Adjustor"],
+            [
+                [
+                    s["class_name"],
+                    "primary" if s["is_primary"] else f"secondary({s['base_subobject'] or s['subobject_offset']})",
+                    f"{s['slot_index']} (+0x{s['byte_offset']:x})",
+                    s["vtable_rva_hex"],
+                    str(s["adjustor_delta"]) if s["adjustor_delta"] is not None else "-",
+                ]
+                for s in data["vtable_slots"]
+            ],
+        )
+    if data["vcall_callers"]:
+        print(f"\nResolved Vcall Sites ({len(data['vcall_callers'])}):")
+        _print_table(
+            ["Caller RVA", "Caller", "Site RVA", "Slot", "Confidence", "Matched Classes"],
+            [
+                [
+                    v["caller_rva_hex"],
+                    v["caller_name"],
+                    v["site_rva_hex"],
+                    f"{v['slot_index']} (+0x{v['slot_offset']:x})",
+                    v["confidence"],
+                    ", ".join(v["matched_classes"]),
+                ]
+                for v in data["vcall_callers"]
+            ],
+        )
+    return 0
+
+
+def _cmd_callees(args: argparse.Namespace) -> int:
+    conn = open_readonly(pathlib.Path(args.db))
+    try:
+        data = query_callees(conn, args.target, depth=args.depth)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    print(f"Callees of {data['target_name']} ({data['target_rva_hex']}, depth={data['depth']}):")
+    print(f"\nDirect / Tail / Import Callees ({len(data['direct_callees'])}):")
+    if data["direct_callees"]:
+        _print_table(
+            ["Depth", "Site RVA", "Callee RVA", "Callee", "Kind", "Via Thunk"],
+            [
+                [
+                    str(c["depth"]),
+                    c["site_rva_hex"],
+                    c["callee_rva_hex"],
+                    c["callee_name"],
+                    c["kind"],
+                    "yes" if c["via_thunk"] else "no",
+                ]
+                for c in data["direct_callees"]
+            ],
+        )
+    if data["indirect_calls"]:
+        print(f"\nIndirect Call Sites ({len(data['indirect_calls'])}):")
+        _print_table(
+            ["Site RVA", "Kind", "Reg", "Slot Offset", "Tail"],
+            [
+                [
+                    ic["site_rva_hex"],
+                    ic["kind"],
+                    ic["base_reg"] or "-",
+                    f"+0x{ic['slot_offset']:x}" if ic["slot_offset"] is not None else "-",
+                    "yes" if ic["is_tail"] else "no",
+                ]
+                for ic in data["indirect_calls"]
+            ],
+        )
+    if data["vcall_resolutions"]:
+        print(f"\nVcall Resolutions ({len(data['vcall_resolutions'])}):")
+        _print_table(
+            ["Site RVA", "Slot", "Confidence", "Narrowed", "Candidates"],
+            [
+                [
+                    vc["site_rva_hex"],
+                    f"{vc['slot_index']} (+0x{vc['slot_offset']:x})",
+                    vc["confidence"],
+                    vc["narrowed_class"] or "-",
+                    ", ".join(f"{c['class_name']}->{c['target_name']}" for c in vc["candidates"][:4]),
+                ]
+                for vc in data["vcall_resolutions"]
+            ],
+        )
+    return 0
+
+
+def _cmd_class(args: argparse.Namespace) -> int:
+    conn = open_readonly(pathlib.Path(args.db))
+    try:
+        data = query_class(conn, args.pattern)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    if not data["classes"]:
+        print(f"No classes matching {data['pattern']!r}")
+        return 0
+    for cls in data["classes"]:
+        bases = ", ".join(cls["direct_bases"]) or "-"
+        derived = ", ".join(cls["derived_classes"]) or "-"
+        flags = []
+        if cls["has_multiple_inheritance"]:
+            flags.append("MI")
+        if cls["has_virtual_inheritance"]:
+            flags.append("VI")
+        flag_str = f" [{','.join(flags)}]" if flags else ""
+        print(f"Class {cls['demangled_name']} ({cls['mangled_name']}){flag_str}")
+        print(f"  Direct bases: {bases} | Derived: {derived} | Ctors: {len(cls['ctors'])} | Dtors: {len(cls['dtors'])}")
+        for vt in cls["vtables"]:
+            kind = "primary" if vt["is_primary"] else f"secondary({vt['base_subobject'] or '?'}, +0x{vt['subobject_offset']:x})"
+            print(f"  Vtable {vt['vtable_rva_hex']} ({kind}, {vt['slot_count']} slots):")
+            _print_table(
+                ["Slot", "Off", "Func RVA", "Resolved RVA", "Target", "Notes"],
+                [
+                    [
+                        str(s["slot_index"]),
+                        f"+0x{s['byte_offset']:x}",
+                        s["func_rva_hex"],
+                        s["resolved_target_rva_hex"],
+                        s["target_name"],
+                        " ".join(
+                            p
+                            for p in (
+                                "pure" if s["is_pure_stub"] else "",
+                                f"this{s['adjustor_delta']:+d}" if s["adjustor_delta"] is not None else "",
+                            )
+                            if p
+                        )
+                        or "-",
+                    ]
+                    for s in vt["slots"]
+                ],
+            )
+        print()
+    return 0
+
+
+def _cmd_hooks(args: argparse.Namespace) -> int:
+    conn = open_readonly(pathlib.Path(args.db))
+    try:
+        data = query_hooks(conn, verdict=args.verdict)
+    finally:
+        conn.close()
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    label = f" (verdict={data['verdict_filter']})" if data["verdict_filter"] else ""
+    print(f"Hook Audits{label}: {data['count']}")
+    if data["hook_audits"]:
+        _print_table(
+            ["Target RVA", "Name", "Verdict", "Strategy", "5B", "14B", "Sig Unique"],
+            [
+                [
+                    h["target_rva_hex"],
+                    h["target_name"],
+                    h["overall_verdict"],
+                    h["recommended_strategy"] or "-",
+                    h["detour_5b_verdict"] or "-",
+                    h["detour_14b_verdict"] or "-",
+                    (
+                        "yes"
+                        if h["signature_is_unique"] is True
+                        else ("no" if h["signature_is_unique"] is False else "-")
+                    ),
+                ]
+                for h in data["hook_audits"]
+            ],
+        )
+    return 0
+
+
+def _cmd_sql(args: argparse.Namespace) -> int:
+    data = query_sql(pathlib.Path(args.db), args.query)
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0
+    if not data["columns"]:
+        print("(0 rows)")
+        return 0
+    _print_table(
+        data["columns"],
+        [["" if row[c] is None else str(row[c]) for c in data["columns"]] for row in data["rows"]],
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="callmap_sqlite.py",
+        description="Ingest and query callscope callmap.v1 JSON bundles in an indexed SQLite database.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ingest = sub.add_parser("ingest", help="Ingest a callmap.v1 JSON bundle into SQLite.")
+    p_ingest.add_argument("bundle", help="Path to callmap.v1 JSON bundle.")
+    p_ingest.add_argument("--db", required=True, help="Output SQLite database path.")
+    p_ingest.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_ingest.set_defaults(_handler=_cmd_ingest)
+
+    p_stats = sub.add_parser("stats", help="Show database metadata and table counts.")
+    p_stats.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_stats.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_stats.set_defaults(_handler=_cmd_stats)
+
+    p_search = sub.add_parser("search", help="Search functions, RTTI classes, and string xrefs.")
+    p_search.add_argument("query", help="Case-insensitive substring query.")
+    p_search.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_search.add_argument("--limit", type=int, default=25, help="Max results per category (default: 25).")
+    p_search.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_search.set_defaults(_handler=_cmd_search)
+
+    p_callers = sub.add_parser("callers", help="List direct callers, vtable slots, and vcalls targeting a function.")
+    p_callers.add_argument("target", help="Hex RVA, hex VA, decimal RVA, or symbol/import name.")
+    p_callers.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_callers.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_callers.set_defaults(_handler=_cmd_callers)
+
+    p_callees = sub.add_parser("callees", help="List callees, indirect call sites, and vcalls inside a function.")
+    p_callees.add_argument("target", help="Hex RVA, hex VA, decimal RVA, or symbol name.")
+    p_callees.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_callees.add_argument("--depth", type=int, default=1, help="BFS depth for direct callees (default: 1).")
+    p_callees.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_callees.set_defaults(_handler=_cmd_callees)
+
+    p_class = sub.add_parser("class", help="Show RTTI class hierarchy and vtable slots matching a pattern.")
+    p_class.add_argument("pattern", help="Case-insensitive class name substring.")
+    p_class.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_class.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_class.set_defaults(_handler=_cmd_class)
+
+    p_hooks = sub.add_parser("hooks", help="List audited hook targets, optionally filtered by verdict.")
+    p_hooks.add_argument("--verdict", help="Filter by verdict: Safe, Caution, Unsafe, or NotApplicable.")
+    p_hooks.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_hooks.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_hooks.set_defaults(_handler=_cmd_hooks)
+
+    p_sql = sub.add_parser("sql", help="Run a read-only SELECT query against the SQLite database.")
+    p_sql.add_argument("query", help="SQL SELECT statement.")
+    p_sql.add_argument("--db", required=True, help="Path to SQLite database.")
+    p_sql.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_sql.set_defaults(_handler=_cmd_sql)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args._handler(args))
+    except (FileNotFoundError, ValueError, sqlite3.Error, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

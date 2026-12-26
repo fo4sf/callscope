@@ -1,0 +1,1414 @@
+//! Zero-dependency command-line argument parser and help text for `callscope`.
+
+use std::path::PathBuf;
+
+/// Global options accepted before or after any subcommand.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalOpts {
+    /// Symbol overlay files (`--symbols <file>`, repeatable).
+    pub symbols: Vec<PathBuf>,
+    /// Address Library binary (`--addrlib <versionlib.bin>`).
+    pub addrlib: Option<PathBuf>,
+    /// Emit structured JSON output instead of human-readable tables.
+    pub json: bool,
+    /// Write primary command output to `<file>` instead of stdout.
+    pub out: Option<PathBuf>,
+}
+
+/// Top-level parsed CLI invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    Help(Option<String>),
+    Version,
+    Run {
+        global: GlobalOpts,
+        command: Box<Command>,
+    },
+}
+
+/// All 15 `callscope` subcommands with strongly typed arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Info(InfoArgs),
+    Funcs(FuncsArgs),
+    Callers(CallersArgs),
+    Callees(CalleesArgs),
+    Path(PathArgs),
+    Xrefs(XrefsArgs),
+    Rtti(RttiArgs),
+    Vcall(VcallArgs),
+    Hook(HookArgs),
+    Sig(SigArgs),
+    Reloc(RelocArgs),
+    UnwindDump(UnwindDumpArgs),
+    MergeTrace(MergeTraceArgs),
+    AddrlibCheck(AddrlibCheckArgs),
+    Export(Box<ExportArgs>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InfoArgs {
+    pub pe: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FuncsArgs {
+    pub pe: PathBuf,
+    pub filter: Option<String>,
+    pub cold_only: bool,
+    pub leaf_only: bool,
+    pub icf_only: bool,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallersArgs {
+    pub pe: PathBuf,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalleesArgs {
+    pub pe: PathBuf,
+    pub target: String,
+    pub depth: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathArgs {
+    pub pe: PathBuf,
+    pub from: String,
+    pub to: String,
+    pub max_depth: usize,
+    pub max_paths: usize,
+    pub trace: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct XrefsArgs {
+    pub pe: PathBuf,
+    pub target: Option<String>,
+    pub string_substr: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RttiArgs {
+    pub pe: PathBuf,
+    pub class_pat: Option<String>,
+    pub vtable: Option<String>,
+    pub overrides: Option<(String, String)>,
+    pub subobject_offset: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VcallArgs {
+    pub pe: PathBuf,
+    pub slot: Option<String>,
+    pub func: Option<String>,
+    pub class_pat: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookArgs {
+    pub pe: PathBuf,
+    pub target: String,
+    pub callsite: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SigArgs {
+    pub pe: PathBuf,
+    pub target: Option<String>,
+    pub scan: Option<String>,
+    pub min_len: usize,
+    pub max_len: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelocArgs {
+    pub old_pe: PathBuf,
+    pub new_pe: PathBuf,
+    pub hooks: Option<PathBuf>,
+    pub use_exports: bool,
+    pub old_symbols: Vec<PathBuf>,
+    pub new_symbols: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnwindDumpArgs {
+    pub pe: PathBuf,
+    pub dump: PathBuf,
+    pub thread: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeTraceArgs {
+    pub pe: PathBuf,
+    pub trace: PathBuf,
+    pub hooks: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddrlibCheckArgs {
+    pub pe: PathBuf,
+    pub versionlib: PathBuf,
+    pub contracts: Option<PathBuf>,
+    pub cpp_out: Option<PathBuf>,
+    pub namespace: Option<String>,
+    pub diff: Option<(PathBuf, PathBuf)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportArgs {
+    pub pe: PathBuf,
+    pub bundle: Option<PathBuf>,
+    pub html: Option<PathBuf>,
+    pub dot: Option<PathBuf>,
+    pub mermaid_calls: Option<PathBuf>,
+    pub mermaid_rtti: Option<PathBuf>,
+    pub safe_summary_md: Option<PathBuf>,
+    pub safe_summary_json: Option<PathBuf>,
+    pub root: Option<String>,
+    pub depth: usize,
+    pub max_nodes: Option<usize>,
+    pub class_filter: Option<String>,
+    pub hook_targets: Vec<String>,
+    pub reloc_with: Option<PathBuf>,
+    pub use_exports: bool,
+    pub hooks: Option<PathBuf>,
+    pub dump: Option<PathBuf>,
+    pub trace: Option<PathBuf>,
+    pub contracts: Option<PathBuf>,
+}
+
+impl ExportArgs {
+    /// Returns true if at least one output artifact path was requested.
+    pub fn has_any_output(&self) -> bool {
+        self.bundle.is_some()
+            || self.html.is_some()
+            || self.dot.is_some()
+            || self.mermaid_calls.is_some()
+            || self.mermaid_rtti.is_some()
+            || self.safe_summary_md.is_some()
+            || self.safe_summary_json.is_some()
+    }
+}
+
+/// Cursor over raw argument strings supporting `--flag=value` and `--flag value`.
+struct ArgCursor {
+    args: Vec<String>,
+    idx: usize,
+}
+
+impl ArgCursor {
+    fn new(args: Vec<String>) -> Self {
+        Self { args, idx: 0 }
+    }
+
+    fn peek(&self) -> Option<&str> {
+        self.args.get(self.idx).map(String::as_str)
+    }
+
+    fn next(&mut self) -> Option<String> {
+        if self.idx < self.args.len() {
+            let item = self.args[self.idx].clone();
+            self.idx += 1;
+            Some(item)
+        } else {
+            None
+        }
+    }
+
+    /// Take the value for a single-argument option, accepting inline `inline_val` from `--opt=val`
+    /// or the next CLI token.
+    fn take_value(&mut self, flag: &str, inline_val: Option<String>) -> Result<String, String> {
+        if let Some(v) = inline_val {
+            return Ok(v);
+        }
+        self.next()
+            .ok_or_else(|| format!("missing value for option `{flag}`"))
+    }
+}
+
+/// Split `--option=value` into `("--option", Some("value"))`; plain flags yield `(raw, None)`.
+fn split_flag(raw: &str) -> (&str, Option<String>) {
+    if raw.starts_with("--") {
+        if let Some(pos) = raw.find('=') {
+            return (&raw[..pos], Some(raw[pos + 1..].to_string()));
+        }
+    }
+    (raw, None)
+}
+
+/// Parse an unsigned 32-bit integer accepting decimal or `0x`-prefixed hexadecimal.
+pub fn parse_u32_auto(s: &str, label: &str) -> Result<u32, String> {
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16)
+            .map_err(|_| format!("invalid hex value `{s}` for {label}"))
+    } else {
+        trimmed
+            .parse::<u32>()
+            .map_err(|_| format!("invalid integer value `{s}` for {label}"))
+    }
+}
+
+/// Parse an unsigned `usize` accepting decimal or `0x`-prefixed hexadecimal.
+pub fn parse_usize_auto(s: &str, label: &str) -> Result<usize, String> {
+    let trimmed = s.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        usize::from_str_radix(hex, 16)
+            .map_err(|_| format!("invalid hex value `{s}` for {label}"))
+    } else {
+        trimmed
+            .parse::<usize>()
+            .map_err(|_| format!("invalid integer value `{s}` for {label}"))
+    }
+}
+
+/// Try to consume a global option (`--symbols`, `--addrlib`, `--json`, `--out`).
+/// Returns `Ok(true)` if consumed, `Ok(false)` if not a global option.
+fn try_parse_global_flag(
+    flag: &str,
+    inline: Option<String>,
+    cur: &mut ArgCursor,
+    global: &mut GlobalOpts,
+) -> Result<bool, String> {
+    match flag {
+        "--symbols" => {
+            let val = cur.take_value("--symbols", inline)?;
+            global.symbols.push(PathBuf::from(val));
+            Ok(true)
+        }
+        "--addrlib" => {
+            let val = cur.take_value("--addrlib", inline)?;
+            global.addrlib = Some(PathBuf::from(val));
+            Ok(true)
+        }
+        "--json" => {
+            if inline.is_some() {
+                return Err("`--json` does not accept a value".to_string());
+            }
+            global.json = true;
+            Ok(true)
+        }
+        "--out" => {
+            let val = cur.take_value("--out", inline)?;
+            global.out = Some(PathBuf::from(val));
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Parse raw CLI arguments (excluding `argv[0]`).
+pub fn parse_args<I, S>(iter: I) -> Result<CliAction, String>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+{
+    let raw: Vec<String> = iter.into_iter().map(Into::into).collect();
+    if raw.is_empty() {
+        return Err("no subcommand provided (run `callscope --help` for usage)".to_string());
+    }
+
+    let mut cur = ArgCursor::new(raw);
+    let mut global = GlobalOpts::default();
+
+    // Parse any global options or top-level flags appearing before the subcommand.
+    let subcmd = loop {
+        let Some(tok) = cur.next() else {
+            return Err("missing subcommand (run `callscope --help` for usage)".to_string());
+        };
+        let (flag, inline) = split_flag(&tok);
+        match flag {
+            "-h" | "--help" => return Ok(CliAction::Help(None)),
+            "-V" | "--version" => return Ok(CliAction::Version),
+            "help" => {
+                let topic = cur.next();
+                return Ok(CliAction::Help(topic));
+            }
+            _ if flag.starts_with('-') => {
+                if !try_parse_global_flag(flag, inline, &mut cur, &mut global)? {
+                    return Err(format!(
+                        "unknown global option `{tok}` (run `callscope --help`)"
+                    ));
+                }
+            }
+            _ => break tok,
+        }
+    };
+
+    // Quick scan for `-h`/`--help` anywhere in the remaining subcommand args (before `--`).
+    {
+        let mut scan_idx = cur.idx;
+        while let Some(arg) = cur.args.get(scan_idx) {
+            if arg == "--" {
+                break;
+            }
+            if arg == "-h" || arg == "--help" {
+                return Ok(CliAction::Help(Some(subcmd)));
+            }
+            scan_idx += 1;
+        }
+    }
+
+    let command = match subcmd.as_str() {
+        "info" => parse_info(&mut cur, &mut global)?,
+        "funcs" => parse_funcs(&mut cur, &mut global)?,
+        "callers" => parse_callers(&mut cur, &mut global)?,
+        "callees" => parse_callees(&mut cur, &mut global)?,
+        "path" => parse_path(&mut cur, &mut global)?,
+        "xrefs" => parse_xrefs(&mut cur, &mut global)?,
+        "rtti" => parse_rtti(&mut cur, &mut global)?,
+        "vcall" => parse_vcall(&mut cur, &mut global)?,
+        "hook" => parse_hook(&mut cur, &mut global)?,
+        "sig" => parse_sig(&mut cur, &mut global)?,
+        "reloc" => parse_reloc(&mut cur, &mut global)?,
+        "unwind-dump" => parse_unwind_dump(&mut cur, &mut global)?,
+        "merge-trace" => parse_merge_trace(&mut cur, &mut global)?,
+        "addrlib-check" => parse_addrlib_check(&mut cur, &mut global)?,
+        "export" => parse_export(&mut cur, &mut global)?,
+        other => {
+            return Err(format!(
+                "unknown subcommand `{other}` (run `callscope --help` for available subcommands)"
+            ));
+        }
+    };
+
+    Ok(CliAction::Run {
+        global,
+        command: Box::new(command),
+    })
+}
+
+fn require_no_extra_positionals(
+    subcmd: &str,
+    positionals: &[String],
+    max: usize,
+) -> Result<(), String> {
+    if positionals.len() > max {
+        return Err(format!(
+            "`{subcmd}` received unexpected extra argument `{}`",
+            positionals[max]
+        ));
+    }
+    Ok(())
+}
+
+fn parse_info(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut literal = false;
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline, cur, global)? {
+                continue;
+            }
+            return Err(format!("unknown option `{tok}` for `info`"));
+        }
+        pos.push(tok);
+    }
+    require_no_extra_positionals("info", &pos, 1)?;
+    let pe = pos
+        .into_iter()
+        .next()
+        .ok_or_else(|| "usage: callscope info <pe>".to_string())?;
+    Ok(Command::Info(InfoArgs {
+        pe: PathBuf::from(pe),
+    }))
+}
+
+fn parse_funcs(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut filter = None;
+    let mut cold_only = false;
+    let mut leaf_only = false;
+    let mut icf_only = false;
+    let mut limit = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--filter" => filter = Some(cur.take_value("--filter", inline)?),
+                "--cold-only" => {
+                    if inline.is_some() {
+                        return Err("`--cold-only` does not accept a value".to_string());
+                    }
+                    cold_only = true;
+                }
+                "--leaf-only" => {
+                    if inline.is_some() {
+                        return Err("`--leaf-only` does not accept a value".to_string());
+                    }
+                    leaf_only = true;
+                }
+                "--icf-only" => {
+                    if inline.is_some() {
+                        return Err("`--icf-only` does not accept a value".to_string());
+                    }
+                    icf_only = true;
+                }
+                "--limit" => {
+                    let v = cur.take_value("--limit", inline)?;
+                    limit = Some(parse_usize_auto(&v, "--limit")?);
+                }
+                _ => return Err(format!("unknown option `{tok}` for `funcs`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("funcs", &pos, 1)?;
+    let pe = pos
+        .into_iter()
+        .next()
+        .ok_or_else(|| "usage: callscope funcs <pe> [options]".to_string())?;
+    Ok(Command::Funcs(FuncsArgs {
+        pe: PathBuf::from(pe),
+        filter,
+        cold_only,
+        leaf_only,
+        icf_only,
+        limit,
+    }))
+}
+
+fn parse_callers(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut literal = false;
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline, cur, global)? {
+                continue;
+            }
+            return Err(format!("unknown option `{tok}` for `callers`"));
+        }
+        pos.push(tok);
+    }
+    require_no_extra_positionals("callers", &pos, 2)?;
+    if pos.len() < 2 {
+        return Err("usage: callscope callers <pe> <target>".to_string());
+    }
+    Ok(Command::Callers(CallersArgs {
+        pe: PathBuf::from(&pos[0]),
+        target: pos[1].clone(),
+    }))
+}
+
+fn parse_callees(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut depth = 2usize;
+    let mut literal = false;
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--depth" => {
+                    let v = cur.take_value("--depth", inline)?;
+                    depth = parse_usize_auto(&v, "--depth")?;
+                }
+                _ => return Err(format!("unknown option `{tok}` for `callees`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+    require_no_extra_positionals("callees", &pos, 2)?;
+    if pos.len() < 2 {
+        return Err("usage: callscope callees <pe> <target> [--depth N]".to_string());
+    }
+    Ok(Command::Callees(CalleesArgs {
+        pe: PathBuf::from(&pos[0]),
+        target: pos[1].clone(),
+        depth,
+    }))
+}
+
+fn parse_path(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut max_depth = 8usize;
+    let mut max_paths = 5usize;
+    let mut trace = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--max-depth" => {
+                    let v = cur.take_value("--max-depth", inline)?;
+                    max_depth = parse_usize_auto(&v, "--max-depth")?;
+                }
+                "--max-paths" => {
+                    let v = cur.take_value("--max-paths", inline)?;
+                    max_paths = parse_usize_auto(&v, "--max-paths")?;
+                }
+                "--trace" => {
+                    let v = cur.take_value("--trace", inline)?;
+                    trace = Some(PathBuf::from(v));
+                }
+                _ => return Err(format!("unknown option `{tok}` for `path`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+    require_no_extra_positionals("path", &pos, 3)?;
+    if pos.len() < 3 {
+        return Err(
+            "usage: callscope path <pe> <from> <to> [--max-depth N] [--max-paths N] [--trace <trace.jsonl>]"
+                .to_string(),
+        );
+    }
+    Ok(Command::Path(PathArgs {
+        pe: PathBuf::from(&pos[0]),
+        from: pos[1].clone(),
+        to: pos[2].clone(),
+        max_depth,
+        max_paths,
+        trace,
+    }))
+}
+
+fn parse_xrefs(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut string_substr = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--string" => {
+                    string_substr = Some(cur.take_value("--string", inline)?);
+                }
+                _ => return Err(format!("unknown option `{tok}` for `xrefs`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    if pos.is_empty() {
+        return Err("usage: callscope xrefs <pe> (<target> | --string <substr>)".to_string());
+    }
+    require_no_extra_positionals("xrefs", &pos, 2)?;
+    let pe = PathBuf::from(&pos[0]);
+    let target = pos.get(1).cloned();
+
+    if target.is_some() && string_substr.is_some() {
+        return Err("`xrefs` accepts either `<target>` or `--string <substr>`, not both".to_string());
+    }
+    if target.is_none() && string_substr.is_none() {
+        return Err("usage: callscope xrefs <pe> (<target> | --string <substr>)".to_string());
+    }
+
+    Ok(Command::Xrefs(XrefsArgs {
+        pe,
+        target,
+        string_substr,
+    }))
+}
+
+fn parse_rtti(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut class_pat = None;
+    let mut vtable = None;
+    let mut overrides = None;
+    let mut subobject_offset = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--class" => class_pat = Some(cur.take_value("--class", inline)?),
+                "--vtable" => vtable = Some(cur.take_value("--vtable", inline)?),
+                "--overrides" => {
+                    let cls = cur.take_value("--overrides", inline)?;
+                    let slot = cur
+                        .next()
+                        .ok_or_else(|| "missing <slot> value for `--overrides <class> <slot>`".to_string())?;
+                    overrides = Some((cls, slot));
+                }
+                "--subobject-offset" => {
+                    let v = cur.take_value("--subobject-offset", inline)?;
+                    subobject_offset = Some(parse_u32_auto(&v, "--subobject-offset")?);
+                }
+                _ => return Err(format!("unknown option `{tok}` for `rtti`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("rtti", &pos, 1)?;
+    let pe = pos
+        .into_iter()
+        .next()
+        .ok_or_else(|| "usage: callscope rtti <pe> [options]".to_string())?;
+    Ok(Command::Rtti(RttiArgs {
+        pe: PathBuf::from(pe),
+        class_pat,
+        vtable,
+        overrides,
+        subobject_offset,
+    }))
+}
+
+fn parse_vcall(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut slot = None;
+    let mut func = None;
+    let mut class_pat = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--slot" => slot = Some(cur.take_value("--slot", inline)?),
+                "--func" => func = Some(cur.take_value("--func", inline)?),
+                "--class" => class_pat = Some(cur.take_value("--class", inline)?),
+                _ => return Err(format!("unknown option `{tok}` for `vcall`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("vcall", &pos, 1)?;
+    let pe = pos
+        .into_iter()
+        .next()
+        .ok_or_else(|| "usage: callscope vcall <pe> [--slot N] [--func <target>] [--class <pat>]".to_string())?;
+    Ok(Command::Vcall(VcallArgs {
+        pe: PathBuf::from(pe),
+        slot,
+        func,
+        class_pat,
+    }))
+}
+
+fn parse_hook(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut callsite = false;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--callsite" => {
+                    if inline.is_some() {
+                        return Err("`--callsite` does not accept a value".to_string());
+                    }
+                    callsite = true;
+                }
+                _ => return Err(format!("unknown option `{tok}` for `hook`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("hook", &pos, 2)?;
+    if pos.len() < 2 {
+        return Err("usage: callscope hook <pe> <target> [--callsite]".to_string());
+    }
+    Ok(Command::Hook(HookArgs {
+        pe: PathBuf::from(&pos[0]),
+        target: pos[1].clone(),
+        callsite,
+    }))
+}
+
+fn parse_sig(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut scan = None;
+    let mut min_len = 12usize;
+    let mut max_len = 64usize;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--scan" => scan = Some(cur.take_value("--scan", inline)?),
+                "--min-len" => {
+                    let v = cur.take_value("--min-len", inline)?;
+                    min_len = parse_usize_auto(&v, "--min-len")?;
+                }
+                "--max-len" => {
+                    let v = cur.take_value("--max-len", inline)?;
+                    max_len = parse_usize_auto(&v, "--max-len")?;
+                }
+                _ => return Err(format!("unknown option `{tok}` for `sig`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    if pos.is_empty() {
+        return Err(
+            "usage: callscope sig <pe> (<target> | --scan <pattern>) [--min-len N] [--max-len N]"
+                .to_string(),
+        );
+    }
+    require_no_extra_positionals("sig", &pos, 2)?;
+    let pe = PathBuf::from(&pos[0]);
+    let target = pos.get(1).cloned();
+
+    if target.is_some() && scan.is_some() {
+        return Err("`sig` accepts either `<target>` or `--scan <pattern>`, not both".to_string());
+    }
+    if target.is_none() && scan.is_none() {
+        return Err(
+            "usage: callscope sig <pe> (<target> | --scan <pattern>) [--min-len N] [--max-len N]"
+                .to_string(),
+        );
+    }
+    if min_len == 0 || max_len == 0 || min_len > max_len {
+        return Err(format!(
+            "invalid signature length bounds: --min-len ({min_len}) must be 1..=--max-len ({max_len})"
+        ));
+    }
+
+    Ok(Command::Sig(SigArgs {
+        pe,
+        target,
+        scan,
+        min_len,
+        max_len,
+    }))
+}
+
+fn parse_reloc(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut hooks = None;
+    let mut use_exports = false;
+    let mut old_symbols = Vec::new();
+    let mut new_symbols = Vec::new();
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--hooks" => hooks = Some(PathBuf::from(cur.take_value("--hooks", inline)?)),
+                "--use-exports" => {
+                    if inline.is_some() {
+                        return Err("`--use-exports` does not accept a value".to_string());
+                    }
+                    use_exports = true;
+                }
+                "--old-symbols" => {
+                    old_symbols.push(PathBuf::from(cur.take_value("--old-symbols", inline)?));
+                }
+                "--new-symbols" => {
+                    new_symbols.push(PathBuf::from(cur.take_value("--new-symbols", inline)?));
+                }
+                _ => return Err(format!("unknown option `{tok}` for `reloc`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("reloc", &pos, 2)?;
+    if pos.len() < 2 {
+        return Err(
+            "usage: callscope reloc <old_pe> <new_pe> [--hooks <hooks.json>] [--use-exports] [--old-symbols <file>] [--new-symbols <file>]"
+                .to_string(),
+        );
+    }
+    Ok(Command::Reloc(RelocArgs {
+        old_pe: PathBuf::from(&pos[0]),
+        new_pe: PathBuf::from(&pos[1]),
+        hooks,
+        use_exports,
+        old_symbols,
+        new_symbols,
+    }))
+}
+
+fn parse_unwind_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut thread = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--thread" => {
+                    let v = cur.take_value("--thread", inline)?;
+                    thread = Some(parse_u32_auto(&v, "--thread")?);
+                }
+                _ => return Err(format!("unknown option `{tok}` for `unwind-dump`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("unwind-dump", &pos, 2)?;
+    if pos.len() < 2 {
+        return Err("usage: callscope unwind-dump <pe> <dump.dmp> [--thread <tid>]".to_string());
+    }
+    Ok(Command::UnwindDump(UnwindDumpArgs {
+        pe: PathBuf::from(&pos[0]),
+        dump: PathBuf::from(&pos[1]),
+        thread,
+    }))
+}
+
+fn parse_merge_trace(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut hooks = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--hooks" => hooks = Some(PathBuf::from(cur.take_value("--hooks", inline)?)),
+                _ => return Err(format!("unknown option `{tok}` for `merge-trace`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("merge-trace", &pos, 2)?;
+    if pos.len() < 2 {
+        return Err(
+            "usage: callscope merge-trace <pe> <trace.jsonl> [--hooks <hooks.json>]".to_string(),
+        );
+    }
+    Ok(Command::MergeTrace(MergeTraceArgs {
+        pe: PathBuf::from(&pos[0]),
+        trace: PathBuf::from(&pos[1]),
+        hooks,
+    }))
+}
+
+fn parse_addrlib_check(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut contracts = None;
+    let mut cpp_out = None;
+    let mut namespace = None;
+    let mut diff = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--contracts" => {
+                    contracts = Some(PathBuf::from(cur.take_value("--contracts", inline)?));
+                }
+                "--cpp-out" => {
+                    cpp_out = Some(PathBuf::from(cur.take_value("--cpp-out", inline)?));
+                }
+                "--namespace" => {
+                    namespace = Some(cur.take_value("--namespace", inline)?);
+                }
+                "--diff" => {
+                    let new_pe = PathBuf::from(cur.take_value("--diff", inline)?);
+                    let new_lib = PathBuf::from(cur.next().ok_or_else(|| {
+                        "missing <new_versionlib.bin> for `--diff <new_pe> <new_versionlib.bin>`"
+                            .to_string()
+                    })?);
+                    diff = Some((new_pe, new_lib));
+                }
+                _ => return Err(format!("unknown option `{tok}` for `addrlib-check`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("addrlib-check", &pos, 2)?;
+    if pos.len() < 2 {
+        return Err(
+            "usage: callscope addrlib-check <pe> <versionlib.bin> [--contracts <manifest.json>] [--cpp-out <header.hpp>] [--namespace <ns>] [--diff <new_pe> <new_versionlib.bin>]"
+                .to_string(),
+        );
+    }
+    if cpp_out.is_some() && contracts.is_none() {
+        return Err("`--cpp-out` requires `--contracts <manifest.json>`".to_string());
+    }
+
+    Ok(Command::AddrlibCheck(AddrlibCheckArgs {
+        pe: PathBuf::from(&pos[0]),
+        versionlib: PathBuf::from(&pos[1]),
+        contracts,
+        cpp_out,
+        namespace,
+        diff,
+    }))
+}
+
+fn parse_export(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut bundle = None;
+    let mut html = None;
+    let mut dot = None;
+    let mut mermaid_calls = None;
+    let mut mermaid_rtti = None;
+    let mut safe_summary_md = None;
+    let mut safe_summary_json = None;
+    let mut root = None;
+    let mut depth = 3usize;
+    let mut max_nodes = None;
+    let mut class_filter = None;
+    let mut hook_targets = Vec::new();
+    let mut reloc_with = None;
+    let mut use_exports = false;
+    let mut hooks = None;
+    let mut dump = None;
+    let mut trace = None;
+    let mut contracts = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--bundle" => bundle = Some(PathBuf::from(cur.take_value("--bundle", inline)?)),
+                "--html" => html = Some(PathBuf::from(cur.take_value("--html", inline)?)),
+                "--dot" => dot = Some(PathBuf::from(cur.take_value("--dot", inline)?)),
+                "--mermaid-calls" => {
+                    mermaid_calls = Some(PathBuf::from(cur.take_value("--mermaid-calls", inline)?));
+                }
+                "--mermaid-rtti" => {
+                    mermaid_rtti = Some(PathBuf::from(cur.take_value("--mermaid-rtti", inline)?));
+                }
+                "--safe-summary-md" => {
+                    safe_summary_md =
+                        Some(PathBuf::from(cur.take_value("--safe-summary-md", inline)?));
+                }
+                "--safe-summary-json" => {
+                    safe_summary_json =
+                        Some(PathBuf::from(cur.take_value("--safe-summary-json", inline)?));
+                }
+                "--root" => root = Some(cur.take_value("--root", inline)?),
+                "--depth" => {
+                    let v = cur.take_value("--depth", inline)?;
+                    depth = parse_usize_auto(&v, "--depth")?;
+                }
+                "--max-nodes" => {
+                    let v = cur.take_value("--max-nodes", inline)?;
+                    max_nodes = Some(parse_usize_auto(&v, "--max-nodes")?);
+                }
+                "--class" => class_filter = Some(cur.take_value("--class", inline)?),
+                "--hook-targets" => {
+                    let list = cur.take_value("--hook-targets", inline)?;
+                    for item in list.split(',') {
+                        let trimmed = item.trim();
+                        if !trimmed.is_empty() {
+                            hook_targets.push(trimmed.to_string());
+                        }
+                    }
+                }
+                "--reloc-with" => {
+                    reloc_with = Some(PathBuf::from(cur.take_value("--reloc-with", inline)?));
+                }
+                "--use-exports" => {
+                    if inline.is_some() {
+                        return Err("`--use-exports` does not accept a value".to_string());
+                    }
+                    use_exports = true;
+                }
+                "--hooks" => hooks = Some(PathBuf::from(cur.take_value("--hooks", inline)?)),
+                "--dump" => dump = Some(PathBuf::from(cur.take_value("--dump", inline)?)),
+                "--trace" => trace = Some(PathBuf::from(cur.take_value("--trace", inline)?)),
+                "--contracts" => {
+                    contracts = Some(PathBuf::from(cur.take_value("--contracts", inline)?));
+                }
+                _ => return Err(format!("unknown option `{tok}` for `export`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("export", &pos, 1)?;
+    let pe = pos
+        .into_iter()
+        .next()
+        .ok_or_else(|| "usage: callscope export <pe> [export options]".to_string())?;
+
+    let args = ExportArgs {
+        pe: PathBuf::from(pe),
+        bundle,
+        html,
+        dot,
+        mermaid_calls,
+        mermaid_rtti,
+        safe_summary_md,
+        safe_summary_json,
+        root,
+        depth,
+        max_nodes,
+        class_filter,
+        hook_targets,
+        reloc_with,
+        use_exports,
+        hooks,
+        dump,
+        trace,
+        contracts,
+    };
+
+    if !args.has_any_output() {
+        return Err(
+            "`export` requires at least one output flag (--bundle, --html, --dot, --mermaid-calls, --mermaid-rtti, --safe-summary-md, --safe-summary-json)"
+                .to_string(),
+        );
+    }
+
+    // Consume any remaining unused check cleanly (peek is used in tests if needed)
+    let _ = cur.peek();
+    Ok(Command::Export(Box::new(args)))
+}
+
+/// Render top-level or per-subcommand usage help text.
+pub fn format_help(subcommand: Option<&str>) -> String {
+    match subcommand {
+        Some("info") => "\
+callscope info <pe> [global options]
+
+Display PE32+ image headers, sections, .pdata/.xdata/cold-chunk summary,
+MSVC x64 RTTI/vtable summary, and static call-graph summary."
+            .to_string(),
+        Some("funcs") => "\
+callscope funcs <pe> [--filter <pat>] [--cold-only] [--leaf-only] [--icf-only] [--limit N]
+
+List discovered functions with RVA, size, instruction count, cold chunks,
+.xdata frame/EH info, ICF cluster, and symbol name."
+            .to_string(),
+        Some("callers") => "\
+callscope callers <pe> <target>
+
+Show direct callers, tail callers, addr_taken_by callbacks, DIR64 data_ptrs_to
+tables, and RTTI vtable slots referencing <target>."
+            .to_string(),
+        Some("callees") => "\
+callscope callees <pe> <target> [--depth N]
+
+BFS reachable callees up to depth N (default: 2) plus indirect/virtual call sites
+inside <target>."
+            .to_string(),
+        Some("path") => "\
+callscope path <pe> <from> <to> [--max-depth N] [--max-paths N] [--trace <trace.jsonl>]
+
+Find shortest call path(s) connecting <from> to <to>. When --trace is supplied,
+merges trace.edge.v1 runtime edges onto the static graph before searching."
+            .to_string(),
+        Some("xrefs") => "\
+callscope xrefs <pe> (<target> | --string <substr>)
+
+Inspect RIP-relative code/data/string cross-references and DIR64 pointer xrefs."
+            .to_string(),
+        Some("rtti") => "\
+callscope rtti <pe> [--class <pat>] [--vtable <rva>] [--overrides <class> <slot>] [--subobject-offset <n>]
+
+Inspect MSVC x64 RTTI class hierarchies, primary & secondary vtables, pure-virtual
+stubs, this-adjustor thunks, constructors, and per-slot override matrices."
+            .to_string(),
+        Some("vcall") => "\
+callscope vcall <pe> [--slot <byte_off_or_idx>] [--func <target>] [--class <pat>]
+
+List statically resolved virtual call sites with confidence (ExactLocal,
+HierarchyNarrowed, SlotWide) and concrete candidate methods.
+--slot accepts hex byte offset (0x10), index (2 or idx:2), or decimal byte offset."
+            .to_string(),
+        Some("hook") => "\
+callscope hook <pe> <target> [--callsite]
+
+Run full hookaudit safety analysis (ranked strategies, 5B/14B detour stolen bytes,
+RIP-relocs, branch hazards, .xdata unwind overlap, LTCG liveness, cave feasibility,
+and verified-unique masked signature), or audit a single call site with --callsite."
+            .to_string(),
+        Some("sig") => "\
+callscope sig <pe> (<target> | --scan <pattern>) [--min-len N] [--max-len N]
+
+Emit a verified-unique IDA-style masked byte signature (or ICF anchor suggestions),
+or scan an IDA pattern (e.g. \"48 8D 05 ? ? ? ?\") across all executable sections."
+            .to_string(),
+        Some("reloc") => "\
+callscope reloc <old_pe> <new_pe> [--hooks <hooks.json>] [--use-exports] [--old-symbols <file>] [--new-symbols <file>]
+
+Run 3-wave stripped/hinted cross-build relocation, RTTI vtable slot diffs, and
+optional hook portfolio re-audit."
+            .to_string(),
+        Some("unwind-dump") => "\
+callscope unwind-dump <pe> <dump.dmp> [--thread <tid>]
+
+Perform true Win64 .pdata/.xdata minidump stack unwinding with RTTI slot annotation,
+static call-graph edge verification, and rejected stale pointer diagnostics."
+            .to_string(),
+        Some("merge-trace") => "\
+callscope merge-trace <pe> <trace.jsonl> [--hooks <hooks.json>]
+
+Fuse trace.edge.v1 indirect/virtual edges onto the static graph, inspect resolved
+indirect sites and concrete runtime RTTI classes, and report optional hook coverage."
+            .to_string(),
+        Some("addrlib-check") => "\
+callscope addrlib-check <pe> <versionlib.bin> [--contracts <manifest.json>] [--cpp-out <header.hpp>] [--namespace <ns>] [--diff <new_pe> <new_versionlib.bin>]
+
+Validate Address Library v2/v5 mappings against PE/.pdata/RTTI/vtables, run
+fail-closed declarative contract verification (exiting non-zero on error/refusal),
+and optionally emit a clean-room C++17 guard header."
+            .to_string(),
+        Some("export") => "\
+callscope export <pe> [output flags] [enrichment flags]
+
+Export any combination of callmap.v1 JSON, standalone HTML5 explorer, Graphviz DOT,
+Mermaid call/RTTI diagrams, and D-PIP-34 clean-room safe summaries in one command.
+
+Output flags:
+  --bundle <out.json>            Unified callmap.v1 JSON bundle
+  --html <out.html>              Self-contained single-file HTML5 explorer
+  --dot <out.dot>                Graphviz DOT call graph
+  --mermaid-calls <out.mmd>      Mermaid flowchart LR call graph
+  --mermaid-rtti <out.mmd>       Mermaid classDiagram RTTI hierarchy
+  --safe-summary-md <out.md>     D-PIP-34 clean-room redacted Markdown summary
+  --safe-summary-json <out.json> D-PIP-34 clean-room redacted JSON summary
+
+Diagram & enrichment flags:
+  --root <target>                Center DOT/Mermaid call diagram around target
+  --depth N                      Neighborhood depth around --root (default: 3)
+  --max-nodes N                  Cap diagram node count
+  --class <pat>                  Filter RTTI classDiagram to matching classes
+  --hook-targets <t1,t2,...>     Targets to run hookaudit on (repeatable)
+  --reloc-with <new_pe>          Attach cross-build relocation diff vs <new_pe>
+  --use-exports                  Allow PE export names as Wave 1 reloc anchors
+  --hooks <hooks.json>           Hook portfolio JSON (for reloc/hook audits)
+  --dump <dump.dmp>              Attach Win64 minidump virtual unwind
+  --trace <trace.jsonl>          Attach merged trace.edge.v1 call graph
+  --contracts <manifest.json>    Attach declarative contract verification report"
+            .to_string(),
+        _ => format!(
+            "\
+callscope {version} — Win64 PE32+ call-graph, RTTI, hook-audit, relocation, unwind & Address Library analyzer
+
+USAGE:
+  callscope [global options] <subcommand> [args...]
+
+GLOBAL OPTIONS:
+  --symbols <file>           Load symbol overlay (JSON/JSONL/CSV; repeatable)
+  --addrlib <versionlib.bin> Load Address Library v2/v5 for id:<N> target resolution
+  --json                     Emit structured JSON output
+  --out <file>               Write output to file instead of stdout
+  -h, --help                 Show help (global or per-subcommand)
+  -V, --version              Show version
+
+TARGET SPECIFIERS (<target>, <from>, <to>):
+  0x1250 | 1250              Hex RVA
+  0x140001250                Hex VA (auto-subtracts PE ImageBase)
+  id:1001                    Address Library ID (requires --addrlib)
+  entry_alpha                PE export, loaded symbol, dll!import, or Class::method / Class::slot_N
+
+SUBCOMMANDS:
+  info           PE32+ summary, sections, .pdata/.xdata, RTTI, and graph overview
+  funcs          List functions with filters (--filter, --cold-only, --leaf-only, --icf-only)
+  callers        Direct/tail callers, addr_taken_by, data_ptrs_to, and vtable slots
+  callees        BFS callees up to --depth N plus indirect/virtual call sites
+  path           Shortest call path(s) between functions (supports --trace)
+  xrefs          RIP-relative code/data/string xrefs and DIR64 pointer xrefs
+  rtti           MSVC x64 RTTI class hierarchies, vtables, adjustors, and override matrices
+  vcall          Resolved virtual call sites with confidence and concrete candidates
+  hook           Full hookaudit report (or single callsite audit with --callsite)
+  sig            Emit verified-unique masked signature or scan an IDA byte pattern
+  reloc          3-wave cross-build relocation, vtable slot diffs, and hook portfolio re-audit
+  unwind-dump    True Win64 .pdata/.xdata minidump stack unwind with stale-pointer diagnostics
+  merge-trace    Fuse trace.edge.v1 runtime edges onto static graph with RTTI annotation
+  addrlib-check  Validate Address Library v2/v5, verify fail-closed contracts, emit C++17 guard
+  export         Export callmap.v1 JSON, standalone HTML, DOT, Mermaid, and safe summaries
+
+Run `callscope <subcommand> --help` for subcommand details.",
+            version = env!("CARGO_PKG_VERSION")
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_global_flags_before_and_after_subcommand() {
+        let act = parse_args([
+            "--json",
+            "--symbols",
+            "a.json",
+            "funcs",
+            "bin.dll",
+            "--symbols=b.csv",
+            "--addrlib",
+            "v.bin",
+            "--cold-only",
+            "--limit=10",
+            "--out",
+            "out.json",
+        ])
+        .unwrap();
+
+        match act {
+            CliAction::Run { global, command } => {
+                assert!(global.json);
+                assert_eq!(global.symbols, vec![PathBuf::from("a.json"), PathBuf::from("b.csv")]);
+                assert_eq!(global.addrlib, Some(PathBuf::from("v.bin")));
+                assert_eq!(global.out, Some(PathBuf::from("out.json")));
+                match *command {
+                    Command::Funcs(f) => {
+                        assert_eq!(f.pe, PathBuf::from("bin.dll"));
+                        assert!(f.cold_only);
+                        assert!(!f.leaf_only);
+                        assert_eq!(f.limit, Some(10));
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_subcommand_help_and_version() {
+        assert_eq!(
+            parse_args(["--version"]).unwrap(),
+            CliAction::Version
+        );
+        assert_eq!(
+            parse_args(["rtti", "--help"]).unwrap(),
+            CliAction::Help(Some("rtti".to_string()))
+        );
+        assert_eq!(
+            parse_args(["help", "export"]).unwrap(),
+            CliAction::Help(Some("export".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_combinations() {
+        assert!(parse_args(["xrefs", "a.dll", "foo", "--string", "bar"]).is_err());
+        assert!(parse_args(["sig", "a.dll", "foo", "--scan", "48 83"]).is_err());
+        assert!(parse_args(["addrlib-check", "a.dll", "v.bin", "--cpp-out", "g.hpp"]).is_err());
+        assert!(parse_args(["export", "a.dll"]).is_err());
+    }
+}

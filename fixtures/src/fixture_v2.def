@@ -1,0 +1,30 @@
+LIBRARY fixture_v2.dll
+EXPORTS
+    DllMain
+    v2_padding_alpha
+    v2_padding_beta
+    v2_padding_gamma
+    v2_asm_padding
+    v2_call_telemetry
+    make_derived
+    make_leaf
+    dispatch_all
+    dispatch_local_leaf
+    entry_alpha
+    leaf_gamma
+    tail_caller
+    tail_target
+    callback_add
+    callback_mul
+    register_callback
+    invoke_callback
+    call_host_bridge
+    g_callback_table DATA
+    hook_clean_frame
+    hook_rip_in_prologue
+    hook_short_leaf
+    hook_branch_into_prologue
+    hook_chained_cold
+    icf_twin_a
+    icf_twin_b
+    call_inferred_leaf
