@@ -107,7 +107,8 @@ fn manifest_rva(manifest: &Value, version: &str, group: &str, name: &str) -> u32
 #[test]
 fn help_version_and_error_exit_codes() {
     let v = assert_ok(&run_cli(["--version"]), "--version");
-    assert!(v.contains("callscope 0.1.0"), "unexpected version: {v}");
+    let expected = format!("callscope {}", env!("CARGO_PKG_VERSION"));
+    assert!(v.contains(&expected), "unexpected version: {v} (expected {expected})");
 
     let h = assert_ok(&run_cli(["--help"]), "--help");
     for sub in [
