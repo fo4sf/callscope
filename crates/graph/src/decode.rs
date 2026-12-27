@@ -9,8 +9,8 @@ use pe64::{AddrRange, Pe64};
 use rayon::prelude::*;
 
 use crate::{
-    CallEdge, CallKind, DataXref, IndirectCallSite, IndirectKind, IntraBranch, ResolvedImport,
-    StoreTarget, ThunkTarget, XrefKind,
+    CallEdge, CallKind, DataXref, FunctionProvenance, IndirectCallSite, IndirectKind, IntraBranch,
+    ResolvedImport, StoreTarget, ThunkTarget, XrefKind,
 };
 
 /// Upper bound on bytes decoded when bounding a single non-`.pdata` inferred leaf function.
@@ -29,6 +29,7 @@ pub(crate) struct RawFuncSpec {
     pub primary_rva: u32,
     pub chunks: Vec<AddrRange>,
     pub is_leaf_inferred: bool,
+    pub provenance: FunctionProvenance,
 }
 
 impl RawFuncSpec {
@@ -66,6 +67,7 @@ pub(crate) struct DecodedFunction {
     pub primary_rva: u32,
     pub chunks: Vec<AddrRange>,
     pub is_leaf_inferred: bool,
+    pub provenance: FunctionProvenance,
     pub size_bytes: u32,
     pub insn_count: u32,
     pub raw_thunk: Option<ImmediateThunk>,
@@ -327,11 +329,45 @@ fn bound_inferred_leaf(
     }
 }
 
+fn provenance_rank(p: FunctionProvenance) -> u8 {
+    match p {
+        FunctionProvenance::Pdata => 6,
+        FunctionProvenance::Export => 5,
+        FunctionProvenance::EntryPoint => 4,
+        FunctionProvenance::EhHandler => 3,
+        FunctionProvenance::ReferencedLeaf => 2,
+        FunctionProvenance::Gfids => 1,
+        FunctionProvenance::UnreferencedGap => 0,
+    }
+}
+
+fn record_provenance(
+    prov_map: &mut HashMap<u32, FunctionProvenance>,
+    rva: u32,
+    prov: FunctionProvenance,
+) {
+    match prov_map.get_mut(&rva) {
+        Some(existing) => {
+            if provenance_rank(prov) > provenance_rank(*existing) {
+                *existing = prov;
+            }
+        }
+        None => {
+            prov_map.insert(rva, prov);
+        }
+    }
+}
+
 /// Discover all functions: every `.pdata` function (preserving primary + chained cold chunks)
 /// plus all inferred non-`.pdata` leaf functions seeded from `.pdata` direct calls/jumps,
-/// entry point, exports, unwind handlers, executable `DIR64` data pointers, and transitive
-/// calls/jumps from discovered leaves.
-pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -> Vec<RawFuncSpec> {
+/// entry point, exports, unwind handlers, executable `DIR64` data pointers, `GFIDS`, and
+/// transitive calls/jumps from discovered leaves. When `include_unreferenced` is true, also
+/// scans uncovered executable-section gaps for unreferenced non-`.pdata` leaf functions.
+pub(crate) fn discover_all_functions_with_options(
+    pe: &Pe64,
+    sequential: bool,
+    include_unreferenced: bool,
+) -> Vec<RawFuncSpec> {
     let mut specs: Vec<RawFuncSpec> = pe
         .functions
         .iter()
@@ -339,6 +375,11 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
             primary_rva: f.primary_rva,
             chunks: f.chunks.clone(),
             is_leaf_inferred: f.is_leaf_inferred,
+            provenance: if f.is_leaf_inferred {
+                FunctionProvenance::ReferencedLeaf
+            } else {
+                FunctionProvenance::Pdata
+            },
         })
         .collect();
 
@@ -354,24 +395,30 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
     // Known function starts (starts with all `.pdata` primaries & chunks, grows with inferred leaves).
     let mut known_starts: BTreeSet<u32> = pdata_starts.iter().copied().collect();
 
-    // Initial non-`.pdata` leaf candidates.
+    // Initial non-`.pdata` leaf candidates and their strongest discovery provenance.
     let mut candidate_set: BTreeSet<u32> = BTreeSet::new();
+    let mut prov_map: HashMap<u32, FunctionProvenance> = HashMap::new();
 
-    let consider_candidate = |rva: u32, out: &mut BTreeSet<u32>| {
+    let mut consider_candidate = |rva: u32, prov: FunctionProvenance, out: &mut BTreeSet<u32>| {
         if pe.func_containing(rva).is_none() && is_plausible_code_start(pe, rva) {
+            record_provenance(&mut prov_map, rva, prov);
             out.insert(rva);
         }
     };
 
     // Seed 1: PE entry point.
     if pe.entry_point_rva != 0 {
-        consider_candidate(pe.entry_point_rva, &mut candidate_set);
+        consider_candidate(
+            pe.entry_point_rva,
+            FunctionProvenance::EntryPoint,
+            &mut candidate_set,
+        );
     }
 
     // Seed 2: Non-forwarder exports in executable sections (e.g., DllMain, tail_caller, register_callback).
     for exp in &pe.exports {
         if exp.forwarder.is_none() && exp.rva != 0 {
-            consider_candidate(exp.rva, &mut candidate_set);
+            consider_candidate(exp.rva, FunctionProvenance::Export, &mut candidate_set);
         }
     }
 
@@ -379,7 +426,7 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
     for f in &pe.functions {
         if let Some(uw) = &f.unwind {
             if let Some(h) = uw.handler_rva {
-                consider_candidate(h, &mut candidate_set);
+                consider_candidate(h, FunctionProvenance::EhHandler, &mut candidate_set);
             }
         }
     }
@@ -395,7 +442,11 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
         }
         if let Some(va) = pe.read_u64(ptr_rva) {
             if let Some(target_rva) = pe.va_to_rva(va) {
-                consider_candidate(target_rva, &mut candidate_set);
+                consider_candidate(
+                    target_rva,
+                    FunctionProvenance::ReferencedLeaf,
+                    &mut candidate_set,
+                );
             }
         }
     }
@@ -407,7 +458,11 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
         for f in &pe.functions {
             for &chunk in &f.chunks {
                 for target_rva in scan_chunk_for_leaf_targets(pe, &f.chunks, chunk) {
-                    consider_candidate(target_rva, &mut candidate_set);
+                    consider_candidate(
+                        target_rva,
+                        FunctionProvenance::ReferencedLeaf,
+                        &mut candidate_set,
+                    );
                 }
             }
         }
@@ -423,13 +478,17 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
             })
             .collect();
         for target_rva in pdata_targets {
-            consider_candidate(target_rva, &mut candidate_set);
+            consider_candidate(
+                target_rva,
+                FunctionProvenance::ReferencedLeaf,
+                &mut candidate_set,
+            );
         }
     }
 
     // Seed 6: GuardCFFunctionTable (`GFIDS`) entries from `IMAGE_LOAD_CONFIG_DIRECTORY64`.
     for &rva in &pe.guard_cf_function_rvas {
-        consider_candidate(rva, &mut candidate_set);
+        consider_candidate(rva, FunctionProvenance::Gfids, &mut candidate_set);
     }
 
     // Add initial candidates to `known_starts` BEFORE bounding so adjacent leaves clamp each other accurately.
@@ -455,10 +514,12 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
         let chunk_slice = [range];
         let newly_found = scan_chunk_for_leaf_targets(pe, &chunk_slice, range);
         for target_rva in newly_found {
-            if known_starts.contains(&target_rva)
-                || pe.func_containing(target_rva).is_some()
-                || !is_plausible_code_start(pe, target_rva)
+            if pe.func_containing(target_rva).is_some() || !is_plausible_code_start(pe, target_rva)
             {
+                continue;
+            }
+            record_provenance(&mut prov_map, target_rva, FunctionProvenance::ReferencedLeaf);
+            if known_starts.contains(&target_rva) {
                 continue;
             }
             known_starts.insert(target_rva);
@@ -483,13 +544,21 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
 
     // Seed 7: Scan uncovered executable-section gaps for unreferenced non-`.pdata` leaf functions
     // (pure getters/setters/tail-thunks omitted from `.pdata` and stripped of exports).
-    scan_exec_gaps_for_leaves(pe, &pdata_starts, &mut known_starts, &mut inferred_ranges);
+    // Skipped by default because on large binaries most gap hits are unreferenced/duplicated stubs.
+    if include_unreferenced {
+        scan_exec_gaps_for_leaves(pe, &pdata_starts, &mut known_starts, &mut inferred_ranges);
+    }
 
     for (primary_rva, range) in inferred_ranges {
+        let provenance = prov_map
+            .get(&primary_rva)
+            .copied()
+            .unwrap_or(FunctionProvenance::UnreferencedGap);
         specs.push(RawFuncSpec {
             primary_rva,
             chunks: vec![range],
             is_leaf_inferred: true,
+            provenance,
         });
     }
 
@@ -1712,6 +1781,7 @@ pub(crate) fn decode_function(
         primary_rva: caller_rva,
         chunks: spec.chunks.clone(),
         is_leaf_inferred: spec.is_leaf_inferred,
+        provenance: spec.provenance,
         size_bytes,
         insn_count,
         raw_thunk,

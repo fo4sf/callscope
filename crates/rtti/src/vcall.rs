@@ -191,7 +191,7 @@ pub(crate) fn compute_overrides_for_slot(
 
 /// True if `cls` keeps the vtable at `offset` at the same place in every derived class, i.e. it
 /// does not belong to a virtual base.
-fn has_fixed_position(cls: &ClassInfo, offset: u32) -> bool {
+pub fn has_fixed_position(cls: &ClassInfo, offset: u32) -> bool {
     offset == 0
         || cls
             .bases
@@ -205,7 +205,7 @@ fn has_fixed_position(cls: &ClassInfo, offset: u32) -> bool {
 ///
 /// Non-virtual bases have a known position. RTTI does not record where virtual bases end up in a
 /// derived class, so every vtable that belongs to one is returned then.
-pub(crate) fn corresponding_vtables<'a>(
+pub fn corresponding_vtables<'a>(
     cls: &'a ClassInfo,
     root: &'a ClassInfo,
     root_offset: u32,

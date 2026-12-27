@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 pub use demangle::{demangle_rtti_name, demangle_rtti_type, DemangledType, TypeKind};
 pub use thunk::{decode_this_adjustor, decode_this_adjustor_bytes, ThisAdjustor};
-pub use vcall::resolve_vcalls;
+pub use vcall::{corresponding_vtables, has_fixed_position, resolve_vcalls};
 
 type U32Map<V> = FastMap<u32, V, RandomState>;
 type StrMap<V> = FastMap<String, V, RandomState>;

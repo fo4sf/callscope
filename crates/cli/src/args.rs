@@ -20,6 +20,8 @@ pub struct GlobalOpts {
     pub low_ram: bool,
     /// Optional worker thread override (`--threads <N|auto>`; falls back to `CALLSCOPE_THREADS`, then `auto`).
     pub threads: Option<usize>,
+    /// Scan uncovered executable-section gaps for unreferenced non-`.pdata` leaf functions (`--include-unreferenced`).
+    pub include_unreferenced: bool,
     /// Emit structured JSON output instead of human-readable tables.
     pub json: bool,
     /// Write primary command output to `<file>` instead of stdout.
@@ -58,6 +60,7 @@ pub enum Command {
     ScanContracts(ScanContractsArgs),
     UpdateCheck(UpdateCheckArgs),
     Export(Box<ExportArgs>),
+    Db(DbArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +206,7 @@ pub struct UpdateCheckArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportArgs {
     pub pe: PathBuf,
+    pub sqlite: Option<PathBuf>,
     pub bundle: Option<PathBuf>,
     pub html: Option<PathBuf>,
     pub dot: Option<PathBuf>,
@@ -224,8 +228,8 @@ pub struct ExportArgs {
 }
 
 impl ExportArgs {
-    /// Returns true if at least one output artifact path was requested.
-    pub fn has_any_output(&self) -> bool {
+    /// Returns true if any bundle-dependent artifact path was requested.
+    pub fn has_bundle_output(&self) -> bool {
         self.bundle.is_some()
             || self.html.is_some()
             || self.dot.is_some()
@@ -234,6 +238,49 @@ impl ExportArgs {
             || self.safe_summary_md.is_some()
             || self.safe_summary_json.is_some()
     }
+
+    /// Returns true if at least one output artifact path was requested.
+    pub fn has_any_output(&self) -> bool {
+        self.sqlite.is_some() || self.has_bundle_output()
+    }
+}
+
+/// Subcommands under `callscope db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbArgs {
+    Ingest {
+        bundle: PathBuf,
+        db: PathBuf,
+    },
+    Stats {
+        db: PathBuf,
+    },
+    Search {
+        query: String,
+        db: PathBuf,
+        limit: usize,
+    },
+    Callers {
+        target: String,
+        db: PathBuf,
+    },
+    Callees {
+        target: String,
+        db: PathBuf,
+        depth: usize,
+    },
+    Class {
+        pattern: String,
+        db: PathBuf,
+    },
+    Hooks {
+        db: PathBuf,
+        verdict: Option<String>,
+    },
+    Sql {
+        query: String,
+        db: PathBuf,
+    },
 }
 
 /// Cursor over raw argument strings supporting `--flag=value` and `--flag value`.
@@ -364,6 +411,13 @@ fn try_parse_global_flag(
             global.low_ram = true;
             Ok(true)
         }
+        "--include-unreferenced" => {
+            if inline.is_some() {
+                return Err("`--include-unreferenced` does not accept a value".to_string());
+            }
+            global.include_unreferenced = true;
+            Ok(true)
+        }
         "--json" => {
             if inline.is_some() {
                 return Err("`--json` does not accept a value".to_string());
@@ -451,6 +505,7 @@ where
         "scan-contracts" => parse_scan_contracts(&mut cur, &mut global)?,
         "update-check" => parse_update_check(&mut cur, &mut global)?,
         "export" => parse_export(&mut cur, &mut global)?,
+        "db" => parse_db(&mut cur, &mut global)?,
         other => {
             return Err(format!(
                 "unknown subcommand `{other}` (run `callscope --help` for available subcommands)"
@@ -1329,6 +1384,7 @@ fn parse_update_check(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Co
 
 fn parse_export(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
     let mut pos = Vec::new();
+    let mut sqlite = None;
     let mut bundle = None;
     let mut html = None;
     let mut dot = None;
@@ -1360,6 +1416,7 @@ fn parse_export(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command,
                 continue;
             }
             match flag {
+                "--sqlite" => sqlite = Some(PathBuf::from(cur.take_value("--sqlite", inline)?)),
                 "--bundle" => bundle = Some(PathBuf::from(cur.take_value("--bundle", inline)?)),
                 "--html" => html = Some(PathBuf::from(cur.take_value("--html", inline)?)),
                 "--dot" => dot = Some(PathBuf::from(cur.take_value("--dot", inline)?)),
@@ -1426,6 +1483,7 @@ fn parse_export(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command,
 
     let args = ExportArgs {
         pe: PathBuf::from(pe),
+        sqlite,
         bundle,
         html,
         dot,
@@ -1448,7 +1506,7 @@ fn parse_export(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command,
 
     if !args.has_any_output() {
         return Err(
-            "`export` requires at least one output flag (--bundle, --html, --dot, --mermaid-calls, --mermaid-rtti, --safe-summary-md, --safe-summary-json)"
+            "`export` requires at least one output flag (--sqlite, --bundle, --html, --dot, --mermaid-calls, --mermaid-rtti, --safe-summary-md, --safe-summary-json)"
                 .to_string(),
         );
     }
@@ -1456,6 +1514,137 @@ fn parse_export(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command,
     // Consume any remaining unused check cleanly (peek is used in tests if needed)
     let _ = cur.peek();
     Ok(Command::Export(Box::new(args)))
+}
+
+fn parse_db(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let action = cur.next().ok_or_else(|| {
+        "usage: callscope db <ingest|stats|search|callers|callees|class|hooks|sql> [options]"
+            .to_string()
+    })?;
+    let mut pos = Vec::new();
+    let mut db: Option<PathBuf> = None;
+    let mut limit = 25usize;
+    let mut depth = 1usize;
+    let mut verdict: Option<String> = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--db" => db = Some(PathBuf::from(cur.take_value("--db", inline)?)),
+                "--limit" if action == "search" => {
+                    let v = cur.take_value("--limit", inline)?;
+                    limit = parse_usize_auto(&v, "--limit")?;
+                }
+                "--depth" if action == "callees" => {
+                    let v = cur.take_value("--depth", inline)?;
+                    depth = parse_usize_auto(&v, "--depth")?;
+                }
+                "--verdict" if action == "hooks" => {
+                    verdict = Some(cur.take_value("--verdict", inline)?);
+                }
+                _ => return Err(format!("unknown option `{tok}` for `db {action}`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    let db_path = db.ok_or_else(|| format!("`db {action}` requires `--db <path>`"))?;
+    let cmd = match action.as_str() {
+        "ingest" => {
+            require_no_extra_positionals("db ingest", &pos, 1)?;
+            let bundle = pos
+                .into_iter()
+                .next()
+                .ok_or_else(|| "usage: callscope db ingest <bundle.json> --db <path>".to_string())?;
+            DbArgs::Ingest {
+                bundle: PathBuf::from(bundle),
+                db: db_path,
+            }
+        }
+        "stats" => {
+            require_no_extra_positionals("db stats", &pos, 0)?;
+            DbArgs::Stats { db: db_path }
+        }
+        "search" => {
+            require_no_extra_positionals("db search", &pos, 1)?;
+            let query = pos
+                .into_iter()
+                .next()
+                .ok_or_else(|| "usage: callscope db search <query> --db <path> [--limit N]".to_string())?;
+            DbArgs::Search {
+                query,
+                db: db_path,
+                limit,
+            }
+        }
+        "callers" => {
+            require_no_extra_positionals("db callers", &pos, 1)?;
+            let target = pos
+                .into_iter()
+                .next()
+                .ok_or_else(|| "usage: callscope db callers <target> --db <path>".to_string())?;
+            DbArgs::Callers {
+                target,
+                db: db_path,
+            }
+        }
+        "callees" => {
+            require_no_extra_positionals("db callees", &pos, 1)?;
+            let target = pos
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    "usage: callscope db callees <target> --db <path> [--depth N]".to_string()
+                })?;
+            DbArgs::Callees {
+                target,
+                db: db_path,
+                depth,
+            }
+        }
+        "class" => {
+            require_no_extra_positionals("db class", &pos, 1)?;
+            let pattern = pos
+                .into_iter()
+                .next()
+                .ok_or_else(|| "usage: callscope db class <pattern> --db <path>".to_string())?;
+            DbArgs::Class {
+                pattern,
+                db: db_path,
+            }
+        }
+        "hooks" => {
+            require_no_extra_positionals("db hooks", &pos, 0)?;
+            DbArgs::Hooks {
+                db: db_path,
+                verdict,
+            }
+        }
+        "sql" => {
+            require_no_extra_positionals("db sql", &pos, 1)?;
+            let query = pos
+                .into_iter()
+                .next()
+                .ok_or_else(|| "usage: callscope db sql \"<SELECT ...>\" --db <path>".to_string())?;
+            DbArgs::Sql { query, db: db_path }
+        }
+        other => {
+            return Err(format!(
+                "unknown `db` subcommand `{other}` (expected: ingest, stats, search, callers, callees, class, hooks, sql)"
+            ));
+        }
+    };
+    Ok(Command::Db(cmd))
 }
 
 /// Render top-level or per-subcommand usage help text.
@@ -1580,6 +1769,7 @@ Export any combination of callmap.v1 JSON, standalone HTML5 explorer, Graphviz D
 Mermaid call/RTTI diagrams, and D-PIP-34 clean-room safe summaries in one command.
 
 Output flags:
+  --sqlite <out.sqlite3>         Direct indexed callmap.sqlite.v1 cache (skips JSON bundle build)
   --bundle <out.json>            Unified callmap.v1 JSON bundle
   --html <out.html>              Self-contained single-file HTML5 explorer
   --dot <out.dot>                Graphviz DOT call graph
@@ -1601,6 +1791,22 @@ Diagram & enrichment flags:
   --trace <trace.jsonl>          Attach merged trace.edge.v1 call graph
   --contracts <manifest.json>    Attach declarative contract verification report"
             .to_string(),
+        Some("db") => "\
+callscope db <action> --db <cache.sqlite3> [options]
+
+Ingest and query callmap.sqlite.v1 SQLite caches directly in Rust (no Python required).
+
+Actions:
+  ingest <bundle.json> --db <path>                   Ingest a callmap.v1 JSON bundle into SQLite
+  stats --db <path>                                  Show metadata, table counts, EH kinds, hook verdicts
+  search <query> --db <path> [--limit N]             Search functions, RTTI classes, and string xrefs
+  callers <target> --db <path>                       List direct callers, vtable slots, and vcalls
+  callees <target> --db <path> [--depth N]           BFS direct callees plus indirect/virtual call sites
+  class <pattern> --db <path>                        Show RTTI class hierarchy, ctors/dtors, and vtables
+  hooks --db <path> [--verdict Safe|Caution|Unsafe|NotApplicable]
+                                                     List audited hook targets
+  sql \"<SELECT ...>\" --db <path>                     Run an authorizer-guarded read-only SQL query"
+            .to_string(),
         _ => format!(
             "\
 callscope {version} — Win64 PE32+ call-graph, RTTI, hook-audit, relocation, unwind & Address Library analyzer
@@ -1617,6 +1823,7 @@ GLOBAL OPTIONS:
   --max-storage <budget>     Alias for --max-disk (exit code 3, cleans up partial files; CALLSCOPE_MAX_DISK/CALLSCOPE_MAX_STORAGE)
   --low-ram                  Smaller decode batches; sequential decode unless --threads N (>1) enables parallel decode (CALLSCOPE_LOW_RAM=1)
   --threads <N|auto>         Worker threads (default: auto / scales to hardware; also CALLSCOPE_THREADS)
+  --include-unreferenced     Also scan uncovered executable gaps for unreferenced non-.pdata leaf functions
   --json                     Emit structured JSON output
   --out <file>               Write output to file instead of stdout (auto-enables --json for *.json)
   -h, --help                 Show help (global or per-subcommand)
@@ -1646,7 +1853,8 @@ SUBCOMMANDS:
   addrlib-check  Validate Address Library v1/v2/v5, verify fail-closed contracts, emit C++17 guard
   scan-contracts Scan C++/CommonLib plugin source trees into contract manifests & hook portfolios
   update-check   Unified game-update check (SAFE / INCONCLUSIVE / ACTION_REQUIRED + plain-English summary)
-  export         Export callmap.v1 JSON, standalone HTML, DOT, Mermaid, and safe summaries
+  export         Export SQLite cache, callmap.v1 JSON, HTML, DOT, Mermaid, and safe summaries
+  db             Ingest and query callmap.sqlite.v1 SQLite caches directly (no Python)
 
 Run `callscope <subcommand> --help` for subcommand details.",
             version = env!("CARGO_PKG_VERSION")

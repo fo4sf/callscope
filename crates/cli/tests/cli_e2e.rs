@@ -2505,6 +2505,106 @@ fn v0110_code_changed_triggers_inconclusive_while_timestamp_flip_stays_safe() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn milestone_1a_export_sqlite_db_subcommands_and_include_unreferenced() {
+    let dir = temp_dir("milestone_1a_db");
+    let v1 = fixture("fixture_v1.dll");
+    let v1_s = v1.to_str().unwrap();
+    let direct_db = dir.join("direct.sqlite3");
+    let direct_db_s = direct_db.to_str().unwrap();
+    let bundle_json = dir.join("bundle.json");
+    let bundle_json_s = bundle_json.to_str().unwrap();
+    let ingested_db = dir.join("ingested.sqlite3");
+    let ingested_db_s = ingested_db.to_str().unwrap();
+
+    // Direct export --sqlite skips callmap.v1 JSON bundle build.
+    let exp = assert_json_ok(
+        &run_cli([
+            "export",
+            v1_s,
+            "--sqlite",
+            direct_db_s,
+            "--hook-targets",
+            "entry_alpha",
+            "--json",
+        ]),
+        "export --sqlite",
+    );
+    assert_eq!(exp["artifacts"].as_array().map(Vec::len), Some(1));
+    assert_eq!(exp["hook_audit_count"].as_u64(), Some(1));
+    assert!(direct_db.exists());
+
+    // Also test db ingest round-trip.
+    assert_json_ok(
+        &run_cli(["export", v1_s, "--bundle", bundle_json_s, "--json"]),
+        "export --bundle",
+    );
+    let ing = assert_json_ok(
+        &run_cli(["db", "ingest", bundle_json_s, "--db", ingested_db_s, "--json"]),
+        "db ingest",
+    );
+    assert_eq!(ing["schema"].as_str(), Some(CALLMAP_SCHEMA_V1));
+
+    // All 7 query actions via CLI --json.
+    let st = assert_json_ok(&run_cli(["db", "stats", "--db", direct_db_s, "--json"]), "db stats");
+    assert!(st["counts"]["functions"].as_u64().unwrap_or(0) > 0);
+    let sr = assert_json_ok(
+        &run_cli(["db", "search", "entry_alpha", "--db", direct_db_s, "--limit", "5", "--json"]),
+        "db search",
+    );
+    assert!(!sr["functions"].as_array().unwrap().is_empty());
+    let cr = assert_json_ok(
+        &run_cli(["db", "callers", "leaf_gamma", "--db", direct_db_s, "--json"]),
+        "db callers",
+    );
+    assert!(!cr["direct_callers"].as_array().unwrap().is_empty());
+    let ce = assert_json_ok(
+        &run_cli(["db", "callees", "dispatch_all", "--db", direct_db_s, "--depth", "2", "--json"]),
+        "db callees",
+    );
+    assert!(!ce["direct_callees"].as_array().unwrap().is_empty());
+    let cl = assert_json_ok(
+        &run_cli(["db", "class", "Derived", "--db", direct_db_s, "--json"]),
+        "db class",
+    );
+    assert!(cl["match_count"].as_u64().unwrap_or(0) >= 1);
+    let hk = assert_json_ok(
+        &run_cli(["db", "hooks", "--db", direct_db_s, "--json"]),
+        "db hooks",
+    );
+    assert_eq!(hk["count"].as_u64(), Some(1));
+    let sq = assert_json_ok(
+        &run_cli([
+            "db",
+            "sql",
+            "SELECT display_name FROM functions WHERE name = 'entry_alpha'",
+            "--db",
+            direct_db_s,
+            "--json",
+        ]),
+        "db sql",
+    );
+    assert_eq!(sq["row_count"].as_u64(), Some(1));
+
+    // Read-only rejection via CLI.
+    let bad_sql = run_cli(["db", "sql", "DROP TABLE functions", "--db", direct_db_s]);
+    assert!(!bad_sql.status.success());
+
+    // --include-unreferenced flag accepted cleanly and reports unreferenced_gap_count.
+    let info_default = assert_json_ok(&run_cli(["info", v1_s, "--json"]), "info default");
+    let info_inc = assert_json_ok(
+        &run_cli(["info", "--include-unreferenced", v1_s, "--json"]),
+        "info --include-unreferenced",
+    );
+    assert_eq!(info_default["graph"]["unreferenced_gap_count"].as_u64(), Some(0));
+    assert!(
+        info_inc["graph"]["function_count"].as_u64().unwrap_or(0)
+            >= info_default["graph"]["function_count"].as_u64().unwrap_or(0)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
 
 

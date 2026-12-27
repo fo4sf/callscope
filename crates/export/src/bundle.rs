@@ -36,6 +36,9 @@ pub struct ExportFunction {
     pub insn_count: u32,
     /// True if this function lacked `.pdata` and was inferred from call/export/pointer discovery.
     pub is_leaf_inferred: bool,
+    /// Discovery source of this function entry.
+    #[serde(default)]
+    pub provenance: graph::FunctionProvenance,
     /// True if this function is a transparent JMP, IAT, or `this`-adjustor thunk.
     pub is_thunk: bool,
     /// True if this function has one or more non-contiguous `UNW_FLAG_CHAININFO` cold chunks.
@@ -211,6 +214,7 @@ impl CallMapBundle {
                 size_bytes: gf.size_bytes,
                 insn_count: gf.insn_count,
                 is_leaf_inferred: gf.is_leaf_inferred,
+                provenance: gf.provenance,
                 is_thunk: gf.is_thunk,
                 has_cold_chunks: gf.has_cold_chunks,
                 icf_group_id: gf.icf_group_id,

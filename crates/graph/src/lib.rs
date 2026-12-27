@@ -72,6 +72,44 @@ pub enum ThunkTarget {
     ThisAdjustor { target_rva: u32, displacement: i64 },
 }
 
+/// Discovery source of a [`GraphFunction`].
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FunctionProvenance {
+    /// Entry listed in PE `.pdata` (`RUNTIME_FUNCTION`).
+    #[default]
+    Pdata,
+    /// Non-forwarder PE export.
+    Export,
+    /// PE optional-header entry point (`AddressOfEntryPoint`).
+    EntryPoint,
+    /// Exception handler referenced from `.xdata`.
+    EhHandler,
+    /// `GuardCFFunctionTable` (`GFIDS`) entry from Load Config.
+    Gfids,
+    /// Leaf referenced by a direct call/jump, `lea`, or `DIR64` data pointer (or transitively from one).
+    ReferencedLeaf,
+    /// Unreferenced function found by scanning uncovered executable-section gaps.
+    UnreferencedGap,
+}
+
+impl FunctionProvenance {
+    /// Stable lowercase provenance tag used in CLI output and SQLite caches.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pdata => "pdata",
+            Self::Export => "export",
+            Self::EntryPoint => "entry_point",
+            Self::EhHandler => "eh_handler",
+            Self::Gfids => "gfids",
+            Self::ReferencedLeaf => "referenced_leaf",
+            Self::UnreferencedGap => "unreferenced_gap",
+        }
+    }
+}
+
 /// A function node in [`CallGraph`], representing either a `.pdata` function (including all
 /// chained cold/split chunks from `UNW_FLAG_CHAININFO`) or an inferred non-`.pdata` leaf function.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +120,9 @@ pub struct GraphFunction {
     pub chunks: Vec<AddrRange>,
     /// True if this function had no `.pdata` entry and was discovered via call/export/pointer analysis.
     pub is_leaf_inferred: bool,
+    /// Discovery source for this function entry.
+    #[serde(default)]
+    pub provenance: FunctionProvenance,
     /// True if this function is a transparent JMP thunk, IAT thunk, or `this`-adjustor thunk.
     pub is_thunk: bool,
     /// Target metadata when `is_thunk` is true.
@@ -290,6 +331,8 @@ pub struct CallGraphSummary {
     pub function_count: usize,
     pub pdata_function_count: usize,
     pub inferred_leaf_count: usize,
+    #[serde(default)]
+    pub unreferenced_gap_count: usize,
     pub cold_chunk_function_count: usize,
     pub thunk_count: usize,
     pub call_edge_count: usize,
@@ -497,6 +540,9 @@ pub struct GraphBuildOptions {
     /// Run leaf scanning, instruction decoding, and ICF hashing sequentially to minimize
     /// transient multi-thread scratch allocations (`--low-ram`).
     pub sequential: bool,
+    /// Scan uncovered executable-section gaps for unreferenced non-`.pdata` leaf functions
+    /// (default: `false`; opt in via `--include-unreferenced`).
+    pub include_unreferenced: bool,
 }
 
 impl Default for GraphBuildOptions {
@@ -504,6 +550,7 @@ impl Default for GraphBuildOptions {
         Self {
             batch_size: 4096,
             sequential: false,
+            include_unreferenced: false,
         }
     }
 }
@@ -514,6 +561,7 @@ impl GraphBuildOptions {
         Self {
             batch_size: profile.decode_batch_size(),
             sequential: profile.sequential_decode(),
+            include_unreferenced: false,
         }
     }
 }
@@ -546,7 +594,11 @@ impl CallGraph {
         }
         // Phase 1 & 2: Collect all `.pdata` functions (primary + cold chunks) and discover
         // non-`.pdata` leaf functions via call scanning + fixed-point bounding.
-        let func_specs = decode::discover_all_functions_with_options(pe, opts.sequential);
+        let func_specs = decode::discover_all_functions_with_options(
+            pe,
+            opts.sequential,
+            opts.include_unreferenced,
+        );
         let all_func_entries: HashSet<u32> = func_specs.iter().map(|f| f.primary_rva).collect();
         if let Some(g) = guard {
             g.check("after function discovery")?;
@@ -584,6 +636,7 @@ impl CallGraph {
                     primary_rva: d.primary_rva,
                     chunks: d.chunks,
                     is_leaf_inferred: d.is_leaf_inferred,
+                    provenance: d.provenance,
                     is_thunk: false,
                     thunk_target: None,
                     size_bytes: d.size_bytes,
@@ -833,6 +886,11 @@ impl CallGraph {
     /// Return aggregate summary statistics for this call graph.
     pub fn summary(&self) -> CallGraphSummary {
         let inferred_leaf_count = self.functions.iter().filter(|f| f.is_leaf_inferred).count();
+        let unreferenced_gap_count = self
+            .functions
+            .iter()
+            .filter(|f| f.provenance == FunctionProvenance::UnreferencedGap)
+            .count();
         let cold_chunk_function_count = self.functions.iter().filter(|f| f.has_cold_chunks).count();
         let thunk_count = self.functions.iter().filter(|f| f.is_thunk).count();
         let direct_call_count = self
@@ -870,6 +928,7 @@ impl CallGraph {
             function_count: self.functions.len(),
             pdata_function_count: self.functions.len().saturating_sub(inferred_leaf_count),
             inferred_leaf_count,
+            unreferenced_gap_count,
             cold_chunk_function_count,
             thunk_count,
             call_edge_count: self.call_edges.len(),
@@ -2026,10 +2085,25 @@ mod tests {
         text[0x70..0x79].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
 
         let pe = build_synthetic_pe(&text, &[], &[], &[], 0);
-        let cg = CallGraph::build(&pe);
+        let default_cg = CallGraph::build(&pe);
+        assert!(default_cg.func(0x1010).is_none());
+        assert!(default_cg.func(0x1070).is_none());
+        assert_eq!(default_cg.summary().unreferenced_gap_count, 0);
 
-        assert!(cg.func(0x1010).is_some_and(|f| f.is_leaf_inferred));
-        assert!(cg.func(0x1070).is_some_and(|f| f.is_leaf_inferred));
+        let cg = CallGraph::build_with_options(
+            &pe,
+            &GraphBuildOptions {
+                include_unreferenced: true,
+                ..GraphBuildOptions::default()
+            },
+        );
+        assert!(cg
+            .func(0x1010)
+            .is_some_and(|f| f.is_leaf_inferred && f.provenance == FunctionProvenance::UnreferencedGap));
+        assert!(cg
+            .func(0x1070)
+            .is_some_and(|f| f.is_leaf_inferred && f.provenance == FunctionProvenance::UnreferencedGap));
+        assert_eq!(cg.summary().unreferenced_gap_count, 2);
         assert!(cg.func(0x1020).is_none());
         assert!(cg.func(0x1030).is_none());
         assert!(cg.func(0x1040).is_none());

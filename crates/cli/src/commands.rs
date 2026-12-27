@@ -14,6 +14,9 @@ use addrlib::{
     AddrLibValidationReport, ContractManifest, ContractReport, IssueSeverity, OldAddrLibSnapshot,
     PluginScanReport, ScanOptions,
 };
+use db::{
+    ingest_bundle_json, write_cache_db_direct, CacheDb, DbError,
+};
 use export::{
     check_clean_room_leaks, export_dot, export_html, export_mermaid_calls, export_mermaid_rtti,
     export_safe_summary_json, export_safe_summary_markdown, CallMapBundle, DiagramOptions,
@@ -49,8 +52,8 @@ use trace::{
 };
 
 use crate::args::{
-    parse_u32_auto, AddrlibCheckArgs, CalleesArgs, CallersArgs, Command, ExportArgs, FuncsArgs,
-    GlobalOpts, HookArgs, InfoArgs, MergeTraceArgs, PathArgs, RelocArgs, RttiArgs,
+    parse_u32_auto, AddrlibCheckArgs, CalleesArgs, CallersArgs, Command, DbArgs, ExportArgs,
+    FuncsArgs, GlobalOpts, HookArgs, InfoArgs, MergeTraceArgs, PathArgs, RelocArgs, RttiArgs,
     ScanContractsArgs, SigArgs, UnwindDumpArgs, UpdateCheckArgs, VcallArgs, XrefsArgs,
 };
 use crate::format::{
@@ -76,6 +79,15 @@ impl From<String> for CommandError {
 impl From<MemoryLimitExceeded> for CommandError {
     fn from(e: MemoryLimitExceeded) -> Self {
         Self::MemoryLimit(e)
+    }
+}
+
+impl From<DbError> for CommandError {
+    fn from(e: DbError) -> Self {
+        match e {
+            DbError::MemoryLimit(lim) => Self::MemoryLimit(lim),
+            other => Self::Message(other.to_string()),
+        }
     }
 }
 
@@ -177,6 +189,7 @@ impl AnalysisContext {
 
         let mut graph_opts = GraphBuildOptions::for_profile(profile);
         graph_opts.sequential = decode_seq;
+        graph_opts.include_unreferenced = global.include_unreferenced;
         let graph = CallGraph::build_checked(&pe, &graph_opts, Some(guard))?;
         guard.check(&format!(
             "after building call graph for `{}`",
@@ -586,6 +599,7 @@ pub fn execute(
         Command::ScanContracts(args) => cmd_scan_contracts(&args, global, guard),
         Command::UpdateCheck(args) => cmd_update_check(&args, global, guard),
         Command::Export(args) => cmd_export(&args, global, guard),
+        Command::Db(args) => cmd_db(&args, global, guard),
     }
 }
 
@@ -3630,6 +3644,7 @@ fn cmd_reloc(
         max_disk: global.max_disk,
         low_ram: global.low_ram,
         threads: global.threads,
+        include_unreferenced: global.include_unreferenced,
         json: global.json,
         out: None,
     };
@@ -5386,6 +5401,7 @@ fn cmd_update_check(
         max_disk: global.max_disk,
         low_ram: global.low_ram,
         threads: global.threads,
+        include_unreferenced: global.include_unreferenced,
         json: global.json,
         out: None,
     };
@@ -6577,6 +6593,42 @@ struct ExportOutput {
     has_contract_report: bool,
 }
 
+fn render_export_output(
+    payload: &ExportOutput,
+    global: &GlobalOpts,
+) -> Result<CommandOutcome, CommandError> {
+    if global.json {
+        return Ok(CommandOutcome::ok(to_pretty_json(payload)?));
+    }
+
+    let mut out = String::new();
+    write_section(
+        &mut out,
+        &format!(
+            "Exported {} Artifact(s) for {}",
+            payload.artifacts.len(),
+            payload.binary
+        ),
+    );
+    let mut tbl = Table::new(&[
+        ("Artifact", Align::Left),
+        ("Bytes", Align::Right),
+        ("CleanRoom", Align::Left),
+        ("Path", Align::Left),
+    ]);
+    for a in &payload.artifacts {
+        let cr = match a.clean_room_leaks {
+            Some(0) => "PASS (0 leaks)".to_string(),
+            Some(n) => format!("FAIL ({n})"),
+            None => "-".to_string(),
+        };
+        tbl.push_row([a.kind.clone(), a.bytes.to_string(), cr, a.path.clone()]);
+    }
+    out.push_str(&tbl.render());
+
+    Ok(CommandOutcome::ok(out))
+}
+
 fn cmd_export(
     args: &ExportArgs,
     global: &GlobalOpts,
@@ -6590,15 +6642,6 @@ fn cmd_export(
         .and_then(|n| n.to_str())
         .unwrap_or("binary.dll")
         .to_string();
-
-    let mut bundle = CallMapBundle::build(
-        &binary_name,
-        &ctx.pe,
-        &ctx.graph,
-        &ctx.rtti,
-        &ctx.symbols,
-    );
-    guard.check("after building callmap.v1 bundle")?;
 
     // Optional hook audits from --hook-targets (or from --hooks when no --reloc-with).
     let mut audited_rvas = BTreeSet::new();
@@ -6619,6 +6662,76 @@ fn cmd_export(
             }
         }
     }
+
+    let mut artifacts = Vec::new();
+    let low_ram = guard.select_profile() == MemoryProfile::LowRam;
+    if let Some(sqlite_path) = &args.sqlite {
+        write_cache_db_direct(
+            sqlite_path,
+            &binary_name,
+            &ctx.pe,
+            &ctx.graph,
+            &ctx.rtti,
+            &ctx.symbols,
+            &hook_audits,
+            low_ram,
+            Some(guard),
+        )?;
+        let bytes = fs::metadata(sqlite_path)
+            .map(|m| m.len() as usize)
+            .unwrap_or(0);
+        artifacts.push(ExportedArtifact {
+            kind: "sqlite (callmap.sqlite.v1)".to_string(),
+            path: sqlite_path.display().to_string(),
+            bytes,
+            clean_room_leaks: None,
+        });
+    }
+
+    // Fast path: skip building `CallMapBundle` completely when only `--sqlite` was requested.
+    if !args.has_bundle_output() {
+        let mut unsupported = Vec::new();
+        if args.reloc_with.is_some() {
+            unsupported.push("--reloc-with");
+        }
+        if args.dump.is_some() {
+            unsupported.push("--dump");
+        }
+        if args.trace.is_some() {
+            unsupported.push("--trace");
+        }
+        if args.contracts.is_some() {
+            unsupported.push("--contracts");
+        }
+        if !unsupported.is_empty() {
+            return Err(CommandError::Message(format!(
+                "{} cannot be used with `--sqlite` alone because those enrichment reports are not stored in the core SQLite cache yet; pass a bundle/report flag (`--bundle`, `--html`, or `--safe-summary-*`) as well",
+                unsupported.join(", ")
+            )));
+        }
+        let payload = ExportOutput {
+            binary: binary_name,
+            artifacts,
+            hook_audit_count: hook_audits.len(),
+            has_reloc: false,
+            has_hook_portfolio: false,
+            has_unwind: false,
+            has_merged_trace: false,
+            has_addrlib_validation: false,
+            has_contract_report: false,
+        };
+        return render_export_output(&payload, global);
+    }
+
+    let mut bundle = CallMapBundle::build(
+        &binary_name,
+        &ctx.pe,
+        &ctx.graph,
+        &ctx.rtti,
+        &ctx.symbols,
+    );
+    guard.check("after building callmap.v1 bundle")?;
+
     if !hook_audits.is_empty() {
         bundle = bundle.with_hook_audits(hook_audits);
     }
@@ -6634,6 +6747,7 @@ fn cmd_export(
             .map_err(|e| format!("failed to load new PE `{}`: {e}", new_pe_path.display()))?;
         let mut reloc_graph_opts = GraphBuildOptions::for_profile(reloc_profile);
         reloc_graph_opts.sequential = guard.decode_sequential();
+        reloc_graph_opts.include_unreferenced = global.include_unreferenced;
         let new_graph = CallGraph::build_checked(&new_pe, &reloc_graph_opts, Some(guard))?;
         let new_rtti = RttiIndex::scan_checked(
             &new_pe,
@@ -6754,8 +6868,6 @@ fn cmd_export(
     drop(ctx.symbols);
     drop(ctx.addrlib);
 
-    let mut artifacts = Vec::new();
-
     if let Some(path) = &args.bundle {
         let bytes = write_bundle_json_streaming(guard, path, &bundle)?;
         artifacts.push(ExportedArtifact {
@@ -6858,36 +6970,548 @@ fn cmd_export(
         has_contract_report: bundle.contract_report.is_some(),
     };
 
-    if global.json {
-        return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
-    }
+    render_export_output(&payload, global)
+}
 
-    let mut out = String::new();
-    write_section(
-        &mut out,
-        &format!(
-            "Exported {} Artifact(s) for {}",
-            payload.artifacts.len(),
-            payload.binary
-        ),
-    );
-    let mut tbl = Table::new(&[
-        ("Artifact", Align::Left),
-        ("Bytes", Align::Right),
-        ("CleanRoom", Align::Left),
-        ("Path", Align::Left),
-    ]);
-    for a in &payload.artifacts {
-        let cr = match a.clean_room_leaks {
-            Some(0) => "PASS (0 leaks)".to_string(),
-            Some(n) => format!("FAIL ({n})"),
-            None => "-".to_string(),
-        };
-        tbl.push_row([a.kind.clone(), a.bytes.to_string(), cr, a.path.clone()]);
+fn cmd_db(
+    args: &DbArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    match args {
+        DbArgs::Ingest { bundle, db } => {
+            let low_ram = guard.select_profile() == MemoryProfile::LowRam;
+            let stats = ingest_bundle_json(bundle, db, low_ram, Some(guard))?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&stats)?));
+            }
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "Ingested {} ({}, base={}) -> {}",
+                stats.binary_name, stats.schema, stats.image_base_hex, stats.db_path
+            );
+            for (name, val) in [
+                ("symbols", stats.counts.symbols),
+                ("functions", stats.counts.functions),
+                ("call_edges", stats.counts.call_edges),
+                ("indirect_calls", stats.counts.indirect_calls),
+                ("classes", stats.counts.classes),
+                ("vtables", stats.counts.vtables),
+                ("vtable_slots", stats.counts.vtable_slots),
+                ("vcall_resolutions", stats.counts.vcall_resolutions),
+                ("hook_audits", stats.counts.hook_audits),
+                ("strings", stats.counts.strings),
+            ] {
+                let _ = writeln!(out, "  {name:<18} {val}");
+            }
+            Ok(CommandOutcome::ok(out))
+        }
+        DbArgs::Stats { db } => {
+            let cache = CacheDb::open_readonly(db)?;
+            let data = cache.stats()?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&data)?));
+            }
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "Binary: {}  Schema: {}  ImageBase: {}",
+                data.binary_name, data.schema, data.image_base_hex
+            );
+            out.push_str("Table Counts:\n");
+            for (name, val) in [
+                ("functions", data.counts.functions),
+                ("call_edges", data.counts.call_edges),
+                ("indirect_calls", data.counts.indirect_calls),
+                ("classes", data.counts.classes),
+                ("vtables", data.counts.vtables),
+                ("vtable_slots", data.counts.vtable_slots),
+                ("vcall_resolutions", data.counts.vcall_resolutions),
+                ("hook_audits", data.counts.hook_audits),
+                ("strings", data.counts.strings),
+                ("symbols", data.counts.symbols),
+            ] {
+                let _ = writeln!(out, "  {name:<18} {val}");
+            }
+            if !data.eh_kinds.is_empty() {
+                let parts: Vec<String> = data
+                    .eh_kinds
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                let _ = writeln!(out, "EH Kinds: {}", parts.join(", "));
+            }
+            if !data.hook_verdicts.is_empty() {
+                let parts: Vec<String> = data
+                    .hook_verdicts
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect();
+                let _ = writeln!(out, "Hook Verdicts: {}", parts.join(", "));
+            }
+            if !data.optional_sections.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "Optional Sections: {}",
+                    data.optional_sections.join(", ")
+                );
+            }
+            Ok(CommandOutcome::ok(out))
+        }
+        DbArgs::Search { query, db, limit } => {
+            let cache = CacheDb::open_readonly(db)?;
+            let data = cache.search(query, *limit)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&data)?));
+            }
+            let mut out = String::new();
+            let _ = writeln!(out, "Search {:?} (limit={}):", data.query, data.limit);
+            let _ = writeln!(out, "\nFunctions ({}):", data.functions.len());
+            if !data.functions.is_empty() {
+                let mut tbl = Table::new(&[
+                    ("RVA", Align::Left),
+                    ("Name", Align::Left),
+                    ("Size", Align::Right),
+                    ("Insns", Align::Right),
+                    ("Callers", Align::Right),
+                    ("Callees", Align::Right),
+                    ("EH", Align::Left),
+                ]);
+                for f in &data.functions {
+                    tbl.push_row([
+                        f.rva_hex.clone(),
+                        f.display_name.clone(),
+                        f.size_bytes.to_string(),
+                        f.insn_count.to_string(),
+                        f.callers_count.to_string(),
+                        f.callees_count.to_string(),
+                        f.eh_kind.clone(),
+                    ]);
+                }
+                out.push_str(&tbl.render());
+            }
+            let _ = writeln!(out, "\nClasses ({}):", data.classes.len());
+            if !data.classes.is_empty() {
+                let mut tbl = Table::new(&[
+                    ("Class", Align::Left),
+                    ("Bases", Align::Left),
+                    ("Derived", Align::Left),
+                    ("Vtables", Align::Right),
+                    ("MI", Align::Left),
+                ]);
+                for c in &data.classes {
+                    let bases = if c.direct_bases.is_empty() {
+                        "-".to_string()
+                    } else {
+                        c.direct_bases.join(", ")
+                    };
+                    let derived = if c.derived_classes.is_empty() {
+                        "-".to_string()
+                    } else {
+                        c.derived_classes.join(", ")
+                    };
+                    tbl.push_row([
+                        c.demangled_name.clone(),
+                        bases,
+                        derived,
+                        c.vtable_count.to_string(),
+                        if c.has_multiple_inheritance {
+                            "yes".to_string()
+                        } else {
+                            "no".to_string()
+                        },
+                    ]);
+                }
+                out.push_str(&tbl.render());
+            }
+            let _ = writeln!(out, "\nString Xrefs ({}):", data.strings.len());
+            if !data.strings.is_empty() {
+                let mut tbl = Table::new(&[
+                    ("Func RVA", Align::Left),
+                    ("Function", Align::Left),
+                    ("String", Align::Left),
+                ]);
+                for s in &data.strings {
+                    tbl.push_row([s.func_rva_hex.clone(), s.func_name.clone(), s.value.clone()]);
+                }
+                out.push_str(&tbl.render());
+            }
+            Ok(CommandOutcome::ok(out))
+        }
+        DbArgs::Callers { target, db } => {
+            let cache = CacheDb::open_readonly(db)?;
+            let data = cache.callers(target)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&data)?));
+            }
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "Callers of {} ({}):",
+                data.target_name, data.target_rva_hex
+            );
+            let _ = writeln!(
+                out,
+                "\nDirect / Tail / Import Edges ({}):",
+                data.direct_callers.len()
+            );
+            if !data.direct_callers.is_empty() {
+                let mut tbl = Table::new(&[
+                    ("Caller RVA", Align::Left),
+                    ("Caller", Align::Left),
+                    ("Site RVA", Align::Left),
+                    ("Kind", Align::Left),
+                    ("Via Thunk", Align::Left),
+                ]);
+                for c in &data.direct_callers {
+                    tbl.push_row([
+                        c.caller_rva_hex.clone(),
+                        c.caller_name.clone(),
+                        c.site_rva_hex.clone(),
+                        c.kind.clone(),
+                        if c.via_thunk { "yes" } else { "no" }.to_string(),
+                    ]);
+                }
+                out.push_str(&tbl.render());
+            }
+            if !data.vtable_slots.is_empty() {
+                let _ = writeln!(out, "\nVtable Slots ({}):", data.vtable_slots.len());
+                let mut tbl = Table::new(&[
+                    ("Class", Align::Left),
+                    ("Table", Align::Left),
+                    ("Slot", Align::Left),
+                    ("Vtable RVA", Align::Left),
+                    ("Adjustor", Align::Left),
+                ]);
+                for s in &data.vtable_slots {
+                    let table = if s.is_primary {
+                        "primary".to_string()
+                    } else if let Some(b) = &s.base_subobject {
+                        format!("secondary({b})")
+                    } else {
+                        format!("secondary({})", s.subobject_offset)
+                    };
+                    tbl.push_row([
+                        s.class_name.clone(),
+                        table,
+                        format!("{} (+0x{:x})", s.slot_index, s.byte_offset),
+                        s.vtable_rva_hex.clone(),
+                        s.adjustor_delta
+                            .map_or_else(|| "-".to_string(), |d| d.to_string()),
+                    ]);
+                }
+                out.push_str(&tbl.render());
+            }
+            if !data.vcall_callers.is_empty() {
+                let _ = writeln!(out, "\nResolved Vcall Sites ({}):", data.vcall_callers.len());
+                let mut tbl = Table::new(&[
+                    ("Caller RVA", Align::Left),
+                    ("Caller", Align::Left),
+                    ("Site RVA", Align::Left),
+                    ("Slot", Align::Left),
+                    ("Confidence", Align::Left),
+                    ("Matched Classes", Align::Left),
+                ]);
+                for v in &data.vcall_callers {
+                    tbl.push_row([
+                        v.caller_rva_hex.clone(),
+                        v.caller_name.clone(),
+                        v.site_rva_hex.clone(),
+                        format!("{} (+0x{:x})", v.slot_index, v.slot_offset),
+                        v.confidence.clone(),
+                        v.matched_classes.join(", "),
+                    ]);
+                }
+                out.push_str(&tbl.render());
+            }
+            Ok(CommandOutcome::ok(out))
+        }
+        DbArgs::Callees { target, db, depth } => {
+            let cache = CacheDb::open_readonly(db)?;
+            let data = cache.callees(target, *depth)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&data)?));
+            }
+            let mut out = String::new();
+            let _ = writeln!(
+                out,
+                "Callees of {} ({}, depth={}):",
+                data.target_name, data.target_rva_hex, data.depth
+            );
+            let _ = writeln!(
+                out,
+                "\nDirect / Tail / Import Callees ({}):",
+                data.direct_callees.len()
+            );
+            if !data.direct_callees.is_empty() {
+                let mut tbl = Table::new(&[
+                    ("Depth", Align::Right),
+                    ("Site RVA", Align::Left),
+                    ("Callee RVA", Align::Left),
+                    ("Callee", Align::Left),
+                    ("Kind", Align::Left),
+                    ("Via Thunk", Align::Left),
+                ]);
+                for c in &data.direct_callees {
+                    tbl.push_row([
+                        c.depth.to_string(),
+                        c.site_rva_hex.clone(),
+                        c.callee_rva_hex.clone(),
+                        c.callee_name.clone(),
+                        c.kind.clone(),
+                        if c.via_thunk { "yes" } else { "no" }.to_string(),
+                    ]);
+                }
+                out.push_str(&tbl.render());
+            }
+            if !data.indirect_calls.is_empty() {
+                let _ = writeln!(out, "\nIndirect Call Sites ({}):", data.indirect_calls.len());
+                let mut tbl = Table::new(&[
+                    ("Site RVA", Align::Left),
+                    ("Kind", Align::Left),
+                    ("Reg", Align::Left),
+                    ("Slot Offset", Align::Left),
+                    ("Tail", Align::Left),
+                ]);
+                for ic in &data.indirect_calls {
+                    tbl.push_row([
+                        ic.site_rva_hex.clone(),
+                        ic.kind.clone(),
+                        ic.base_reg.clone().unwrap_or_else(|| "-".to_string()),
+                        ic.slot_offset
+                            .map_or_else(|| "-".to_string(), |o| format!("+0x{o:x}")),
+                        if ic.is_tail { "yes" } else { "no" }.to_string(),
+                    ]);
+                }
+                out.push_str(&tbl.render());
+            }
+            if !data.vcall_resolutions.is_empty() {
+                let _ = writeln!(out, "\nVcall Resolutions ({}):", data.vcall_resolutions.len());
+                let mut tbl = Table::new(&[
+                    ("Site RVA", Align::Left),
+                    ("Slot", Align::Left),
+                    ("Confidence", Align::Left),
+                    ("Narrowed", Align::Left),
+                    ("Candidates", Align::Left),
+                ]);
+                for vc in &data.vcall_resolutions {
+                    let listed: Vec<String> = vc
+                        .candidates
+                        .iter()
+                        .take(4)
+                        .map(|c| format!("{}->{}", c.class_name, c.target_name))
+                        .collect();
+                    let cand_text = if vc.candidates_truncated {
+                        if listed.is_empty() {
+                            format!("({} candidates omitted)", vc.candidate_count)
+                        } else {
+                            let omitted = vc.candidate_count.saturating_sub(listed.len());
+                            format!(
+                                "{} (+{omitted} more, {} total)",
+                                listed.join(", "),
+                                vc.candidate_count
+                            )
+                        }
+                    } else if vc.candidates.len() > 4 {
+                        format!(
+                            "{} (+{} more)",
+                            listed.join(", "),
+                            vc.candidates.len() - 4
+                        )
+                    } else if listed.is_empty() {
+                        "(0 candidates)".to_string()
+                    } else {
+                        listed.join(", ")
+                    };
+                    let narrowed = if vc.narrowed_classes.is_empty() {
+                        "-".to_string()
+                    } else {
+                        vc.narrowed_classes.join(", ")
+                    };
+                    tbl.push_row([
+                        vc.site_rva_hex.clone(),
+                        format!("{} (+0x{:x})", vc.slot_index, vc.slot_offset),
+                        vc.confidence.clone(),
+                        narrowed,
+                        cand_text,
+                    ]);
+                }
+                out.push_str(&tbl.render());
+            }
+            Ok(CommandOutcome::ok(out))
+        }
+        DbArgs::Class { pattern, db } => {
+            let cache = CacheDb::open_readonly(db)?;
+            let data = cache.query_class(pattern)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&data)?));
+            }
+            if data.classes.is_empty() {
+                return Ok(CommandOutcome::ok(format!(
+                    "No classes matching {:?}",
+                    data.pattern
+                )));
+            }
+            let mut out = String::new();
+            for cls in &data.classes {
+                let bases = if cls.direct_bases.is_empty() {
+                    "-".to_string()
+                } else {
+                    cls.direct_bases.join(", ")
+                };
+                let derived = if cls.derived_classes.is_empty() {
+                    "-".to_string()
+                } else {
+                    cls.derived_classes.join(", ")
+                };
+                let mut flags = Vec::new();
+                if cls.has_multiple_inheritance {
+                    flags.push("MI");
+                }
+                if cls.has_virtual_inheritance {
+                    flags.push("VI");
+                }
+                let flag_str = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", flags.join(","))
+                };
+                let _ = writeln!(
+                    out,
+                    "Class {} ({}){flag_str}",
+                    cls.demangled_name, cls.mangled_name
+                );
+                let _ = writeln!(
+                    out,
+                    "  Direct bases: {bases} | Derived: {derived} | Ctors: {} | Dtors: {}",
+                    cls.ctors.len(),
+                    cls.dtors.len()
+                );
+                for vt in &cls.vtables {
+                    let kind = if vt.is_primary {
+                        "primary".to_string()
+                    } else {
+                        format!(
+                            "secondary({}, +0x{:x})",
+                            vt.base_subobject.as_deref().unwrap_or("?"),
+                            vt.subobject_offset
+                        )
+                    };
+                    let _ = writeln!(
+                        out,
+                        "  Vtable {} ({kind}, {} slots):",
+                        vt.vtable_rva_hex, vt.slot_count
+                    );
+                    let mut tbl = Table::new(&[
+                        ("Slot", Align::Right),
+                        ("Off", Align::Left),
+                        ("Func RVA", Align::Left),
+                        ("Resolved RVA", Align::Left),
+                        ("Target", Align::Left),
+                        ("Notes", Align::Left),
+                    ]);
+                    for s in &vt.slots {
+                        let mut notes = Vec::new();
+                        if s.is_pure_stub {
+                            notes.push("pure".to_string());
+                        }
+                        if let Some(d) = s.adjustor_delta {
+                            notes.push(format!("this{d:+}"));
+                        }
+                        tbl.push_row([
+                            s.slot_index.to_string(),
+                            format!("+0x{:x}", s.byte_offset),
+                            s.func_rva_hex.clone(),
+                            s.resolved_target_rva_hex.clone(),
+                            s.target_name.clone(),
+                            if notes.is_empty() {
+                                "-".to_string()
+                            } else {
+                                notes.join(" ")
+                            },
+                        ]);
+                    }
+                    out.push_str(&tbl.render());
+                }
+                out.push('\n');
+            }
+            Ok(CommandOutcome::ok(out))
+        }
+        DbArgs::Hooks { db, verdict } => {
+            let cache = CacheDb::open_readonly(db)?;
+            let data = cache.hooks(verdict.as_deref())?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&data)?));
+            }
+            let mut out = String::new();
+            let label = match &data.verdict_filter {
+                Some(v) => format!(" (verdict={v})"),
+                None => String::new(),
+            };
+            let _ = writeln!(out, "Hook Audits{label}: {}", data.count);
+            if !data.hook_audits.is_empty() {
+                let mut tbl = Table::new(&[
+                    ("Target RVA", Align::Left),
+                    ("Name", Align::Left),
+                    ("Verdict", Align::Left),
+                    ("Strategy", Align::Left),
+                    ("5B", Align::Left),
+                    ("14B", Align::Left),
+                    ("Sig Unique", Align::Left),
+                ]);
+                for h in &data.hook_audits {
+                    let sig = match h.signature_is_unique {
+                        Some(true) => "yes",
+                        Some(false) => "no",
+                        None => "-",
+                    };
+                    tbl.push_row([
+                        h.target_rva_hex.clone(),
+                        h.target_name.clone(),
+                        h.overall_verdict.clone(),
+                        h.recommended_strategy
+                            .clone()
+                            .unwrap_or_else(|| "-".to_string()),
+                        h.detour_5b_verdict
+                            .clone()
+                            .unwrap_or_else(|| "-".to_string()),
+                        h.detour_14b_verdict
+                            .clone()
+                            .unwrap_or_else(|| "-".to_string()),
+                        sig.to_string(),
+                    ]);
+                }
+                out.push_str(&tbl.render());
+            }
+            Ok(CommandOutcome::ok(out))
+        }
+        DbArgs::Sql { query, db } => {
+            let data = CacheDb::query_sql(db, query)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&data)?));
+            }
+            if data.columns.is_empty() {
+                return Ok(CommandOutcome::ok("(0 rows)".to_string()));
+            }
+            let headers: Vec<(&str, Align)> =
+                data.columns.iter().map(|c| (c.as_str(), Align::Left)).collect();
+            let mut tbl = Table::new(&headers);
+            for row in &data.rows {
+                let cells: Vec<String> = data
+                    .columns
+                    .iter()
+                    .map(|c| match row.get(c) {
+                        None | Some(Value::Null) => String::new(),
+                        Some(Value::String(s)) => s.clone(),
+                        Some(v) => v.to_string(),
+                    })
+                    .collect();
+                tbl.push_row(cells);
+            }
+            Ok(CommandOutcome::ok(tbl.render()))
+        }
     }
-    out.push_str(&tbl.render());
-
-    Ok(CommandOutcome::ok(out))
 }
 
 #[cfg(test)]

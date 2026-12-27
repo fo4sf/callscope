@@ -522,6 +522,7 @@ fn chunked_low_ram_callgraph_matches_fast_build_bit_for_bit() {
             &graph::GraphBuildOptions {
                 batch_size: 4,
                 sequential: false,
+                include_unreferenced: false,
             },
         );
         let low_ram = CallGraph::build_with_options(
@@ -529,6 +530,7 @@ fn chunked_low_ram_callgraph_matches_fast_build_bit_for_bit() {
             &graph::GraphBuildOptions {
                 batch_size: 3,
                 sequential: true,
+                include_unreferenced: false,
             },
         );
 
