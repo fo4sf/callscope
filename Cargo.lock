@@ -105,6 +105,7 @@ dependencies = [
 name = "decomp"
 version = "0.1.10"
 dependencies = [
+ "export",
  "graph",
  "iced-x86",
  "pe64",

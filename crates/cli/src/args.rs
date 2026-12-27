@@ -375,6 +375,15 @@ pub struct DumpArgs {
     pub raw_bytes: bool,
     pub max_insns: Option<usize>,
     pub force_packed: bool,
+    pub timeout_ms: u64,
+    pub workers: Option<usize>,
+    pub recycle_after: usize,
+    pub worker: Option<PathBuf>,
+    pub sleigh_dir: Option<PathBuf>,
+    pub discover: bool,
+    pub filter: Option<String>,
+    pub all: bool,
+    pub limit: Option<usize>,
 }
 
 /// Cursor over raw argument strings supporting `--flag=value` and `--flag value`.
@@ -2087,6 +2096,15 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
     let mut raw_bytes = false;
     let mut max_insns: Option<usize> = None;
     let mut force_packed = false;
+    let mut timeout_ms = 15_000u64;
+    let mut workers: Option<usize> = None;
+    let mut recycle_after = 500usize;
+    let mut worker: Option<PathBuf> = None;
+    let mut sleigh_dir: Option<PathBuf> = None;
+    let mut discover = false;
+    let mut filter: Option<String> = None;
+    let mut all = false;
+    let mut limit: Option<usize> = None;
     let mut literal = false;
 
     while let Some(tok) = cur.next() {
@@ -2117,6 +2135,52 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
                     }
                     force_packed = true;
                 }
+                "--timeout-ms" => {
+                    let v = cur.take_value("--timeout-ms", inline)?;
+                    timeout_ms = v
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid integer `{v}` for `--timeout-ms`"))?;
+                    if timeout_ms == 0 {
+                        return Err("`--timeout-ms` must be greater than 0".to_string());
+                    }
+                }
+                "--workers" => {
+                    let v = cur.take_value("--workers", inline)?;
+                    let n = parse_usize_auto(&v, "--workers")?;
+                    if n == 0 {
+                        return Err("`--workers` must be greater than 0".to_string());
+                    }
+                    workers = Some(n);
+                }
+                "--recycle-after" => {
+                    let v = cur.take_value("--recycle-after", inline)?;
+                    recycle_after = parse_usize_auto(&v, "--recycle-after")?;
+                }
+                "--worker" => {
+                    worker = Some(PathBuf::from(cur.take_value("--worker", inline)?));
+                }
+                "--sleigh-dir" => {
+                    sleigh_dir = Some(PathBuf::from(cur.take_value("--sleigh-dir", inline)?));
+                }
+                "--discover" => {
+                    if inline.is_some() {
+                        return Err("`--discover` does not accept a value".to_string());
+                    }
+                    discover = true;
+                }
+                "--filter" => {
+                    filter = Some(cur.take_value("--filter", inline)?);
+                }
+                "--all" => {
+                    if inline.is_some() {
+                        return Err("`--all` does not accept a value".to_string());
+                    }
+                    all = true;
+                }
+                "--limit" => {
+                    let v = cur.take_value("--limit", inline)?;
+                    limit = Some(parse_usize_auto(&v, "--limit")?);
+                }
                 _ => return Err(format!("unknown option `{tok}` for `dump`")),
             }
             continue;
@@ -2124,9 +2188,9 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
         pos.push(tok);
     }
 
-    if pos.len() < 2 {
+    if pos.is_empty() || (pos.len() == 1 && !all && filter.is_none()) {
         return Err(
-            "usage: callscope dump <pe> <target...> [--mode asm] [--raw-bytes] [--max-insns N] [--force-packed]"
+            "usage: callscope dump <pe> (<target...> | --all | --filter <pat>) [--mode asm|c|both] [--raw-bytes] [--max-insns N] [--force-packed] [--timeout-ms MS] [--workers N] [--recycle-after N] [--worker <path>] [--sleigh-dir <dir>] [--discover] [--limit N]"
                 .to_string(),
         );
     }
@@ -2138,6 +2202,15 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
         raw_bytes,
         max_insns,
         force_packed,
+        timeout_ms,
+        workers,
+        recycle_after,
+        worker,
+        sleigh_dir,
+        discover,
+        filter,
+        all,
+        limit,
     }))
 }
 
@@ -2322,12 +2395,28 @@ Actions:
   export-jsonl [--clean-room]                        Export deterministic JSONL (leak-checked with --clean-room)"
             .to_string(),
         Some("dump") => "\
-callscope dump <pe> <target...> [--mode asm] [--raw-bytes] [--max-insns N] [--force-packed]
+callscope dump <pe> (<target...> | --all | --filter <pat>) [--mode asm|c|both] [options]
 
-Emit labeled Intel-syntax Win64 disassembly (iced-x86) with cold-chunk headers,
-call/tail/import/vcall/string/vtable annotations, and optional --map note overlays.
+Emit labeled Intel-syntax Win64 disassembly (iced-x86) and/or native C++ Ghidra 12.2
+decompilation (callscope-decomp, zero Java/Python) with cold-chunk headers,
+call/tail/import/vcall/string/vtable annotations, lazy RTTI C types, exact-ICF
+deduplication, and optional --map note overlays.
 Refuses packed/high-entropy sections unless --force-packed is passed.
-(--mode c / both requires the Milestone 2 native decompiler worker.)"
+
+Options:
+  --mode asm|c|both        Output mode (default: asm)
+  --all                    Select all discovered functions in the binary
+  --filter <pat>           Select functions whose name/RVA contains <pat> (case-insensitive)
+  --limit <N>              Cap selected function count (applied after targets/--all/--filter)
+  --raw-bytes              Include hex instruction bytes in asm output
+  --max-insns <N>          Cap emitted asm instructions per function
+  --force-packed           Override fail-closed packed/high-entropy section refusal
+  --timeout-ms <ms>        Per-function decompiler timeout (default: 15000)
+  --workers <N>            Worker process count (default: auto from RAM & cores)
+  --recycle-after <N>      Recycle each worker after N functions (default: 500; 0 disables)
+  --worker <path>          Explicit path to callscope-decomp executable
+  --sleigh-dir <dir>       Explicit path to compiled Win64 SLEIGH specs directory
+  --discover               Validate and report newly discovered callee RVAs"
             .to_string(),
         _ => format!(
             "\
@@ -2379,7 +2468,7 @@ SUBCOMMANDS:
   export         Export SQLite cache, callmap.v1 JSON, HTML, DOT, Mermaid, and safe summaries
   db             Ingest and query callmap.sqlite.v1 SQLite caches directly (no Python)
   map            Manage version-portable clean-room annotation maps (callscope.map.v1)
-  dump           Labeled Intel-syntax Win64 disassembly (iced-x86) with packed refusal
+  dump           Labeled Intel disassembly and/or native Ghidra 12.2 C decompilation
 
 Run `callscope <subcommand> --help` for subcommand details.",
             version = env!("CARGO_PKG_VERSION")

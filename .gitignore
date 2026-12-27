@@ -1,4 +1,5 @@
 /target
+worker/build/
 fixtures/build/
 **/*.rs.bk
 *.pdb

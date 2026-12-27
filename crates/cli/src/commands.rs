@@ -18,7 +18,12 @@ use db::{
     ingest_bundle_json, write_cache_db_direct, AddNoteRequest, CacheDb, CarryOverRequest,
     CarryOverSummary, DbError, MapConfidence, MapDb, MapEntityKind, SetNameRequest,
 };
-use decomp::{disassemble_function, render_disasm_text, DumpError, DumpOptions};
+use decomp::{
+    check_target_unpacked, disassemble_function, filter_discovered_functions, locate_worker,
+    render_disasm_text, DecompBatchSummary, DecompError, DecompPool, DecompPoolConfig,
+    DecompStatus, DecompiledFunction, DisassembledFunction, DiscoveredFunctionCandidate,
+    DumpError, DumpOptions,
+};
 use export::{
     check_clean_room_leaks, export_dot, export_html, export_mermaid_calls, export_mermaid_rtti,
     export_safe_summary_json, export_safe_summary_markdown, CallMapBundle, DiagramOptions,
@@ -8073,7 +8078,78 @@ fn cmd_map(
 struct DumpCommandOutput {
     mode: String,
     count: usize,
-    functions: Vec<decomp::DisassembledFunction>,
+    functions: Vec<DisassembledFunction>,
+}
+
+#[derive(Serialize)]
+struct DumpCOutput {
+    mode: String,
+    count: usize,
+    summary: DecompBatchSummary,
+    functions: Vec<DecompiledFunction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovered_candidates: Option<Vec<DiscoveredFunctionCandidate>>,
+}
+
+#[derive(Serialize)]
+struct DumpBothEntry {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+    asm: DisassembledFunction,
+    decomp: DecompiledFunction,
+}
+
+#[derive(Serialize)]
+struct DumpBothOutput {
+    mode: String,
+    count: usize,
+    summary: DecompBatchSummary,
+    functions: Vec<DumpBothEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    discovered_candidates: Option<Vec<DiscoveredFunctionCandidate>>,
+}
+
+fn map_decomp_err(err: DecompError) -> CommandError {
+    match err {
+        DecompError::MemoryLimit(lim) => CommandError::MemoryLimit(lim),
+        other => CommandError::Message(other.to_string()),
+    }
+}
+
+fn format_decomp_text(
+    f: &DecompiledFunction,
+    notes: &[String],
+    include_header: bool,
+) -> String {
+    let mut out = String::new();
+    if include_header {
+        let _ = writeln!(out, "// ===========================================================================");
+        let _ = writeln!(out, "// Function: {} ({} / {})", f.name, f.primary_rva_hex, f.va_hex);
+        for n in notes {
+            let _ = writeln!(out, "// Note: {n}");
+        }
+        let _ = writeln!(out, "// Status: {:?} | Elapsed: {} ms", f.status, f.elapsed_ms);
+        if let Some(canon) = f.deduped_from_rva {
+            let _ = writeln!(out, "// Exact-ICF twin of 0x{canon:x}");
+        }
+        let _ = writeln!(out, "// ===========================================================================");
+    }
+    match &f.c_code {
+        Some(code) => {
+            out.push_str(code);
+            if !code.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        None => {
+            let msg = f.error.as_deref().unwrap_or("no decompiled C emitted");
+            let _ = writeln!(out, "// [decompile {:?}] {msg}", f.status);
+        }
+    }
+    for w in &f.warnings {
+        let _ = writeln!(out, "// Warning: {w}");
+    }
+    out
 }
 
 fn cmd_dump(
@@ -8082,18 +8158,10 @@ fn cmd_dump(
     guard: &MemoryGuard,
 ) -> Result<CommandOutcome, CommandError> {
     let mode = args.mode.trim().to_ascii_lowercase();
-    match mode.as_str() {
-        "asm" => {}
-        "c" | "both" => {
-            return Err(CommandError::Message(format!(
-                "`dump --mode {mode}` requires the native C++ decompiler worker (Milestone 2 `callscope-decomp`), which is not installed yet; use `--mode asm` for labeled Intel-syntax disassembly"
-            )));
-        }
-        other => {
-            return Err(CommandError::Message(format!(
-                "invalid `--mode` value `{other}` for `dump` (supported: asm; upcoming Milestone 2: c, both)"
-            )));
-        }
+    if !matches!(mode.as_str(), "asm" | "c" | "both") {
+        return Err(CommandError::Message(format!(
+            "invalid `--mode` value `{mode}` for `dump` (supported: asm, c, both)"
+        )));
     }
 
     let ctx = AnalysisContext::load(&args.pe, global, guard)?;
@@ -8107,13 +8175,9 @@ fn cmd_dump(
         None => None,
     };
 
-    let opts = DumpOptions {
-        max_insns: args.max_insns,
-        include_raw_bytes: args.raw_bytes,
-        force_packed: args.force_packed,
-    };
-
-    let mut functions = Vec::with_capacity(args.targets.len());
+    // Resolve target list from explicit specifiers, --filter, and/or --all.
+    let mut target_rvas = Vec::new();
+    let mut seen_rvas = BTreeSet::new();
     for target in &args.targets {
         let rva = resolve_target(
             &ctx.pe,
@@ -8123,41 +8187,235 @@ fn cmd_dump(
             ctx.addrlib.as_ref(),
             target,
         )?;
+        let primary = ctx
+            .graph
+            .func(rva)
+            .or_else(|| ctx.graph.func_containing(rva))
+            .map_or(rva, |gf| gf.primary_rva);
+        if seen_rvas.insert(primary) {
+            target_rvas.push(primary);
+        }
+    }
+    if args.all || args.filter.is_some() {
+        let filter_lc = args.filter.as_deref().map(str::to_ascii_lowercase);
+        for gf in &ctx.graph.functions {
+            if let Some(pat) = &filter_lc {
+                let lbl = ctx.label(gf.primary_rva).to_ascii_lowercase();
+                let rva_hex = format!("0x{:x}", gf.primary_rva);
+                if !lbl.contains(pat) && !rva_hex.contains(pat) {
+                    continue;
+                }
+            }
+            if seen_rvas.insert(gf.primary_rva) {
+                target_rvas.push(gf.primary_rva);
+            }
+        }
+    }
+    if let Some(lim) = args.limit {
+        target_rvas.truncate(lim);
+    }
+
+    // Enforce fail-closed packed refusal BEFORE locating/spawning any decompiler worker.
+    for &rva in &target_rvas {
+        if let Some(gf) = ctx.graph.func(rva).or_else(|| ctx.graph.func_containing(rva)) {
+            for chunk in &gf.chunks {
+                check_target_unpacked(&ctx.pe, chunk.start, args.force_packed)
+                    .map_err(|e: DumpError| CommandError::Message(e.to_string()))?;
+            }
+        } else {
+            check_target_unpacked(&ctx.pe, rva, args.force_packed)
+                .map_err(|e: DumpError| CommandError::Message(e.to_string()))?;
+        }
+    }
+
+    let collect_notes = |primary_rva: u32| -> Result<Vec<String>, CommandError> {
+        let mut out = Vec::new();
+        if let Some((db, sha)) = &map_info {
+            let notes = db.notes_for_anchor(sha, primary_rva)?;
+            for n in notes {
+                out.push(format!("[{} | {}] {}", n.confidence, n.agent_id, n.body));
+            }
+        }
+        Ok(out)
+    };
+
+    let dump_opts = DumpOptions {
+        max_insns: args.max_insns,
+        include_raw_bytes: args.raw_bytes,
+        force_packed: args.force_packed,
+    };
+
+    if mode == "asm" {
+        let mut functions = Vec::with_capacity(target_rvas.len());
+        for &rva in &target_rvas {
+            let mut dis = disassemble_function(
+                &ctx.pe,
+                &ctx.graph,
+                &ctx.rtti,
+                &ctx.symbols,
+                rva,
+                &dump_opts,
+            )
+            .map_err(|e: DumpError| CommandError::Message(e.to_string()))?;
+            dis.notes = collect_notes(dis.primary_rva)?;
+            functions.push(dis);
+        }
+        if global.json {
+            let payload = DumpCommandOutput {
+                mode,
+                count: functions.len(),
+                functions,
+            };
+            return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+        }
+        let mut out = String::new();
+        for (i, f) in functions.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            out.push_str(&render_disasm_text(f));
+        }
+        return Ok(CommandOutcome::ok(out));
+    }
+
+    // Native C++ decompiler modes (`c` or `both`).
+    let worker_bin =
+        locate_worker(args.worker.as_deref(), args.sleigh_dir.as_deref()).map_err(map_decomp_err)?;
+    let mut pool_cfg = DecompPoolConfig::new(worker_bin);
+    pool_cfg.workers = args.workers;
+    pool_cfg.timeout_ms = args.timeout_ms;
+    pool_cfg.recycle_after = args.recycle_after;
+    pool_cfg.force_packed = args.force_packed;
+
+    let (decompiled, summary) = DecompPool::decompile_batch(
+        &ctx.pe,
+        &args.pe,
+        &ctx.graph,
+        &ctx.rtti,
+        &ctx.symbols,
+        &target_rvas,
+        &pool_cfg,
+        Some(guard),
+    )
+    .map_err(map_decomp_err)?;
+
+    let discovered_candidates = if args.discover {
+        Some(filter_discovered_functions(
+            &ctx.pe,
+            &ctx.graph,
+            &decompiled,
+            args.force_packed,
+        ))
+    } else {
+        None
+    };
+
+    if mode == "c" {
+        if global.json {
+            let payload = DumpCOutput {
+                mode,
+                count: decompiled.len(),
+                summary,
+                functions: decompiled,
+                discovered_candidates,
+            };
+            return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+        }
+        let mut out = String::new();
+        for (i, f) in decompiled.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            let notes = collect_notes(f.primary_rva)?;
+            out.push_str(&format_decomp_text(f, &notes, true));
+        }
+        let _ = writeln!(
+            out,
+            "\n// Summary: requested={} ok={} deduped_icf={} timed_out={} crashed={} errors={} workers={} recycles={} peak_worker_rss={} elapsed_ms={}",
+            summary.requested,
+            summary.succeeded,
+            summary.deduped_icf,
+            summary.timed_out,
+            summary.crashed,
+            summary.errors,
+            summary.workers_used,
+            summary.worker_recycles,
+            format_bytes(summary.peak_worker_rss_bytes),
+            summary.total_elapsed_ms
+        );
+        if let Some(cands) = &discovered_candidates {
+            let _ = writeln!(out, "// Discovered candidates ({}):", cands.len());
+            for c in cands {
+                let _ = writeln!(out, "//   {} ({})", c.rva_hex, c.first_insn);
+            }
+        }
+        return Ok(CommandOutcome::ok(out));
+    }
+
+    // `mode == "both"`
+    let mut entries = Vec::with_capacity(decompiled.len());
+    for df in decompiled {
         let mut dis = disassemble_function(
             &ctx.pe,
             &ctx.graph,
             &ctx.rtti,
             &ctx.symbols,
-            rva,
-            &opts,
+            df.primary_rva,
+            &dump_opts,
         )
         .map_err(|e: DumpError| CommandError::Message(e.to_string()))?;
-
-        if let Some((db, sha)) = &map_info {
-            let notes = db.notes_for_anchor(sha, dis.primary_rva)?;
-            for n in notes {
-                dis.notes
-                    .push(format!("[{} | {}] {}", n.confidence, n.agent_id, n.body));
-            }
-        }
-        functions.push(dis);
+        let notes = collect_notes(dis.primary_rva)?;
+        dis.notes = notes.clone();
+        entries.push(DumpBothEntry {
+            notes,
+            asm: dis,
+            decomp: df,
+        });
     }
 
     if global.json {
-        let payload = DumpCommandOutput {
+        let payload = DumpBothOutput {
             mode,
-            count: functions.len(),
-            functions,
+            count: entries.len(),
+            summary,
+            functions: entries,
+            discovered_candidates,
         };
         return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
     }
 
     let mut out = String::new();
-    for (i, f) in functions.iter().enumerate() {
+    for (i, e) in entries.iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        out.push_str(&render_disasm_text(f));
+        out.push_str(&render_disasm_text(&e.asm));
+        out.push_str("// --- Decompiled C (callscope-decomp / Ghidra 12.2) ---\n");
+        let show_status = !matches!(e.decomp.status, DecompStatus::Ok);
+        if show_status {
+            let _ = writeln!(out, "// Status: {:?}", e.decomp.status);
+        }
+        out.push_str(&format_decomp_text(&e.decomp, &e.notes, false));
+    }
+    let _ = writeln!(
+        out,
+        "\n// Summary: requested={} ok={} deduped_icf={} timed_out={} crashed={} errors={} workers={} recycles={} peak_worker_rss={} elapsed_ms={}",
+        summary.requested,
+        summary.succeeded,
+        summary.deduped_icf,
+        summary.timed_out,
+        summary.crashed,
+        summary.errors,
+        summary.workers_used,
+        summary.worker_recycles,
+        format_bytes(summary.peak_worker_rss_bytes),
+        summary.total_elapsed_ms
+    );
+    if let Some(cands) = &discovered_candidates {
+        let _ = writeln!(out, "// Discovered candidates ({}):", cands.len());
+        for c in cands {
+            let _ = writeln!(out, "//   {} ({})", c.rva_hex, c.first_insn);
+        }
     }
     Ok(CommandOutcome::ok(out))
 }

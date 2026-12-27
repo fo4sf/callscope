@@ -1,9 +1,24 @@
-//! Pure-Rust labeled x86-64 disassembly dumper (`iced-x86`) enriched with `callscope`
-//! call-graph edges, RTTI vtable/vcall annotations, `.xdata` frame info, and symbols.
+//! Labeled x86-64 disassembly (`iced-x86`) and managed out-of-process native Ghidra 12.2
+//! decompilation worker pool for `callscope`.
 
 pub mod disasm;
+pub mod discovery;
+pub mod pool;
+pub mod types;
+pub mod worker;
 
 pub use disasm::{
     check_target_unpacked, disassemble_function, render_disasm_text, DisassembledChunk,
     DisassembledFunction, DisassembledInsn, DumpError, DumpOptions,
+};
+pub use discovery::{filter_discovered_functions, DiscoveredFunctionCandidate};
+pub use pool::{
+    DecompBatchSummary, DecompPool, DecompPoolConfig, DecompStatus, DecompiledFunction,
+    SwitchTableInfo,
+};
+pub use types::{build_rtti_context_for_func, sanitize_c_ident, RttiTypeContext};
+pub use worker::{
+    locate_worker, DecompError, DecompWorker, DecompWorkerReply, RawSwitchTable,
+    RegisterSymbolsPayload, SymbolDataEntry, SymbolFuncEntry, SymbolImportEntry, WorkerBinary,
+    WorkerCallError, PROTOCOL_VERSION, SYNTHETIC_IMPORT_BASE_VA,
 };

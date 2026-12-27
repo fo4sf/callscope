@@ -2864,12 +2864,20 @@ fn milestone_1b_map_carry_over_overlay_and_dump() {
     );
     assert!(dump_txt.contains("cold chunk"));
 
-    // 6. --mode c and --mode both fail cleanly explaining Milestone 2 worker requirement.
+    // 6. --mode c and --mode both fail cleanly when worker binary is unavailable.
     for m in ["c", "both"] {
-        let out = run_cli(["dump", v1_s, "entry_alpha", "--mode", m]);
+        let out = run_cli([
+            "dump",
+            v1_s,
+            "entry_alpha",
+            "--mode",
+            m,
+            "--worker",
+            "/nonexistent/callscope-decomp",
+        ]);
         assert!(!out.status.success());
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("Milestone 2"), "unexpected stderr: {stderr}");
+        assert!(stderr.contains("not found"), "unexpected stderr: {stderr}");
     }
 
     // 7. Packed section fails closed unless --force-packed is passed.
@@ -2915,6 +2923,177 @@ fn milestone_1b_map_carry_over_overlay_and_dump() {
         "map rollback",
     );
     assert_eq!(rb_j["anchors_reverted"].as_u64(), Some(1));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn milestone_2a_native_dump_c_and_both() {
+    let required = std::env::var("CALLSCOPE_REQUIRE_NATIVE_DECOMP").as_deref() == Ok("1");
+    let worker_exe = if cfg!(windows) {
+        "callscope-decomp.exe"
+    } else {
+        "callscope-decomp"
+    };
+    let wb_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target")
+        .join("worker-build");
+    let worker_candidates = [
+        wb_dir.join(worker_exe),
+        wb_dir.join("Release").join(worker_exe),
+    ];
+    if !worker_candidates.iter().any(|p| p.is_file()) {
+        if required {
+            panic!(
+                "CALLSCOPE_REQUIRE_NATIVE_DECOMP=1 but {} missing under {}",
+                worker_exe,
+                wb_dir.display()
+            );
+        }
+        eprintln!("[cli_e2e] skipping milestone_2a native dump test (worker not built)");
+        return;
+    }
+
+    let dir = temp_dir("milestone_2a");
+    let v1 = fixture("fixture_v1.dll");
+    let v1_s = v1.to_str().unwrap();
+    let map_path = dir.join("m2a.map.sqlite3");
+    let map_s = map_path.to_str().unwrap();
+
+    // Seed renamed symbol + note.
+    assert_json_ok(
+        &run_cli([
+            "map",
+            "set-name",
+            v1_s,
+            "entry_alpha",
+            "AlphaDecompTarget",
+            "--map",
+            map_s,
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "tester",
+            "--batch",
+            "seed",
+            "--json",
+        ]),
+        "m2a set-name",
+    );
+    assert_json_ok(
+        &run_cli([
+            "map",
+            "note",
+            v1_s,
+            "entry_alpha",
+            "Top-level entry verified for decomp",
+            "--map",
+            map_s,
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "tester",
+            "--batch",
+            "seed",
+            "--json",
+        ]),
+        "m2a note",
+    );
+
+    // 1. dump --mode c --json with --map overlay.
+    let c_j = assert_json_ok(
+        &run_cli([
+            "dump",
+            v1_s,
+            "entry_alpha",
+            "dispatch_all",
+            "--mode",
+            "c",
+            "--map",
+            map_s,
+            "--json",
+        ]),
+        "dump --mode c --json",
+    );
+    assert_eq!(c_j["mode"].as_str(), Some("c"));
+    assert_eq!(c_j["count"].as_u64(), Some(2));
+    assert_eq!(c_j["summary"]["succeeded"].as_u64(), Some(2));
+    assert_eq!(c_j["functions"][0]["name"].as_str(), Some("AlphaDecompTarget"));
+    assert!(c_j["functions"][0]["c_code"]
+        .as_str()
+        .unwrap_or("")
+        .contains('{'));
+
+    // 2. dump --mode both text includes asm, C pseudocode, and --map note.
+    let both_txt = assert_ok(
+        &run_cli(["dump", v1_s, "entry_alpha", "--mode", "both", "--map", map_s]),
+        "dump --mode both",
+    );
+    assert!(both_txt.contains("Function: AlphaDecompTarget"));
+    assert!(both_txt.contains("Top-level entry verified for decomp"));
+    assert!(both_txt.contains("Decompiled C (callscope-decomp / Ghidra 12.2)"));
+    assert!(both_txt.contains('{'));
+
+    // 3. dump --all --mode c --workers 2 --discover --json.
+    let all_j = assert_json_ok(
+        &run_cli([
+            "dump",
+            v1_s,
+            "--all",
+            "--mode",
+            "c",
+            "--workers",
+            "2",
+            "--discover",
+            "--json",
+        ]),
+        "dump --all --mode c --workers 2 --discover",
+    );
+    let req = all_j["summary"]["requested"].as_u64().unwrap_or(0);
+    let ok = all_j["summary"]["succeeded"].as_u64().unwrap_or(0);
+    let dedup = all_j["summary"]["deduped_icf"].as_u64().unwrap_or(0);
+    assert!(req > 0);
+    assert_eq!(ok + dedup, req, "unexpected summary: {}", all_j["summary"]);
+    assert!(all_j["discovered_candidates"].is_array());
+
+    // 4. Packed UPX0 binary refused BEFORE spawning worker on --mode c.
+    let mut bytes = fs::read(&v1).unwrap();
+    let e_lfanew = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    let num_sections = u16::from_le_bytes(bytes[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
+    let opt_size = u16::from_le_bytes(bytes[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+    let sec_base = e_lfanew + 24 + opt_size;
+    for i in 0..num_sections {
+        let off = sec_base + i * 40;
+        if std::str::from_utf8(&bytes[off..off + 8])
+            .unwrap_or("")
+            .trim_end_matches('\0')
+            == ".text"
+        {
+            bytes[off..off + 8].copy_from_slice(b"UPX0\0\0\0\0");
+            break;
+        }
+    }
+    let packed = dir.join("packed_m2a.dll");
+    fs::write(&packed, &bytes).unwrap();
+    let packed_out = run_cli([
+        "dump",
+        packed.to_str().unwrap(),
+        "entry_alpha",
+        "--mode",
+        "c",
+        "--worker",
+        "/nonexistent/callscope-decomp",
+    ]);
+    assert!(!packed_out.status.success());
+    let packed_err = String::from_utf8_lossy(&packed_out.stderr);
+    assert!(
+        packed_err.contains("UPX0") && !packed_err.contains("not found"),
+        "expected packed refusal before worker lookup, got: {packed_err}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

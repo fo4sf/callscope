@@ -12,3 +12,10 @@ rtti = { workspace = true }
 iced-x86 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+export = { workspace = true }
+
+[[test]]
+name = "pool_mock"
+harness = false
