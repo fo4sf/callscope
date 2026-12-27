@@ -1,15 +1,16 @@
 //! Parity, query, atomicity, and read-only SQL authorizer tests for `crates/db`.
 
 use std::fs;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use db::{ingest_bundle_json, write_cache_db_direct, CacheDb, CALLMAP_SCHEMA_V1};
+use db::{ingest_bundle_json, write_cache_db_direct, CacheDb, DbError, CALLMAP_SCHEMA_V1};
 use export::CallMapBundle;
 use graph::CallGraph;
 use hookaudit::audit_function;
-use pe64::Pe64;
+use pe64::{MemoryGuard, MemoryLimitSpec, Pe64, StorageLimitSpec};
 use rtti::RttiIndex;
 use rusqlite::Connection;
 use serde_json::{json, Value};
@@ -592,3 +593,356 @@ fn readonly_sql_authorizer_blocks_all_14_forbidden_statements() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn all_table_queries() -> [(&'static str, &'static str); 11] {
+    [
+        ("meta", "SELECT key, value FROM meta WHERE key != 'source_bundle' ORDER BY key"),
+        ("symbols", "SELECT rva, name FROM symbols ORDER BY rva"),
+        (
+            "functions",
+            "SELECT primary_rva, name, display_name, primary_end, chunk_count, chunks_json, \
+             size_bytes, insn_count, is_leaf_inferred, is_thunk, has_cold_chunks, icf_group_id, \
+             prolog_size, stack_alloc_bytes, has_ehandler, eh_kind, callers_count, callees_count, \
+             provenance FROM functions ORDER BY primary_rva",
+        ),
+        (
+            "call_edges",
+            "SELECT caller_rva, site_rva, raw_target_rva, callee_rva, kind, via_thunk, \
+             import_iat_rva, import_dll, import_name, import_ordinal, import_display \
+             FROM call_edges ORDER BY caller_rva, site_rva, raw_target_rva, callee_rva, kind",
+        ),
+        (
+            "indirect_calls",
+            "SELECT caller_rva, site_rva, kind, base_reg, slot_offset, rip_target, is_tail \
+             FROM indirect_calls ORDER BY caller_rva, site_rva, kind",
+        ),
+        (
+            "classes",
+            "SELECT demangled_name, mangled_name, type_descriptor_rva, hierarchy_rva, attributes, \
+             has_multiple_inheritance, has_virtual_inheritance, direct_bases_json, \
+             derived_classes_json, bases_json, ctors_json, dtors_json, vtable_count \
+             FROM classes ORDER BY mangled_name",
+        ),
+        (
+            "vtables",
+            "SELECT vtable_rva, class_name, mangled_class_name, col_rva, subobject_offset, \
+             cd_offset, is_primary, base_subobject, slot_count FROM vtables ORDER BY vtable_rva",
+        ),
+        (
+            "vtable_slots",
+            "SELECT vtable_rva, slot_index, byte_offset, func_rva, is_pure_stub, adjustor_delta, \
+             resolved_target_rva, class_name, subobject_offset, is_primary, base_subobject \
+             FROM vtable_slots ORDER BY vtable_rva, slot_index",
+        ),
+        (
+            "vcall_resolutions",
+            "SELECT site_rva, caller_rva, slot_offset, slot_index, base_reg, is_tail, confidence, \
+             narrowed_class, narrowed_classes_json, narrowed_roots_json, candidate_count, \
+             candidates_truncated, candidates_json FROM vcall_resolutions ORDER BY site_rva",
+        ),
+        (
+            "hook_audits",
+            "SELECT target_rva, target_va, func_primary_rva, is_mid_function, overall_verdict, \
+             recommended_strategy, export_names_json, signature_pattern, signature_is_unique, \
+             signature_match_count, detour_5b_verdict, detour_14b_verdict, reloc_5b_count, \
+             reloc_14b_count, branch_hazard_5b_count, branch_hazard_14b_count, splits_prolog, \
+             has_non_standard_abi, report_json FROM hook_audits ORDER BY target_rva",
+        ),
+        ("strings", "SELECT func_rva, value, value_lower FROM strings ORDER BY func_rva, value"),
+    ]
+}
+
+fn assert_dbs_equal_row_for_row(expected_db: &Path, actual_db: &Path, label: &str) {
+    for (tbl, sql) in all_table_queries() {
+        let expected = dump_query(expected_db, sql);
+        let actual = dump_query(actual_db, sql);
+        assert_eq!(actual, expected, "{label}/{tbl}: row mismatch");
+    }
+}
+
+fn assert_no_temp_files(dir: &Path) {
+    let leftover: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp."))
+        .collect();
+    assert!(leftover.is_empty(), "temp files leaked: {leftover:?}");
+}
+
+#[test]
+fn streaming_reordered_top_level_keys_matches_canonical_row_for_row() {
+    let dir = temp_dir("reordered_keys");
+    let image_base: u64 = 0x1_4000_0000;
+
+    let pe_summary = r#"{"image_base":5368709120,"z":1,"a":2}"#;
+    let graph_summary = r#"{"function_count":3,"call_edge_count":2,"indirect_call_count":1}"#;
+    let rtti_summary = r#"{"class_count":1,"vtable_count":1,"vcall_count":1}"#;
+    let symbols = r#"{"0x1000":"alpha_fn","4352":"beta_leaf"}"#;
+    let functions = r#"[
+        {"primary_rva":4096,"name":"alpha_fn","chunks":[{"start":4096,"end":4160}],"size_bytes":64,"insn_count":12,"is_leaf_inferred":false,"is_thunk":false,"has_cold_chunks":false,"icf_group_id":null,"prolog_size":8,"stack_alloc_bytes":32,"has_ehandler":true,"eh_kind":"CxxEh","callers_count":0,"callees_count":2,"strings":["HelloWorld"]},
+        {"primary_rva":4352,"name":"","chunks":[],"is_leaf_inferred":true,"strings":[]},
+        {"primary_rva":4608,"name":null,"chunks":[{"start":4608,"end":4624}],"is_leaf_inferred":false,"provenance":"custom_src","strings":["Foo","Bar"]}
+    ]"#;
+    let call_edges = r#"[
+        {"caller_rva":4096,"site_rva":4104,"callee_rva":4352,"kind":"DirectCall","via_thunk":false,"import":null},
+        {"caller_rva":4096,"site_rva":4112,"raw_target_rva":8192,"callee_rva":8192,"kind":"ImportCall","via_thunk":true,"import":{"iat_rva":8192,"dll":"kernel32.dll","name":"GetTickCount","ordinal":null}}
+    ]"#;
+    let indirect_calls = r#"[
+        {"caller_rva":4096,"site_rva":4120,"kind":"VtableSlot","base_reg":"rax","slot_offset":16,"rip_target":null,"is_tail":true}
+    ]"#;
+    let classes = r#"[
+        {"demangled_name":"Widget","mangled_name":".?AVWidget@@","type_descriptor_rva":12288,"hierarchy_rva":12352,"attributes":3,"direct_bases":["Base"],"derived_classes":[],"bases":[],"ctors":[4096],"dtors":[],"vtables":[{"vtable_rva":16384}]}
+    ]"#;
+    let vtables = r#"[
+        {"vtable_rva":16384,"class_name":"Widget","mangled_class_name":".?AVWidget@@","col_rva":16400,"subobject_offset":0,"cd_offset":0,"base_subobject":null,"slots":[{"index":2,"func_rva":4096,"is_pure_stub":false,"adjustor_delta":-8}]}
+    ]"#;
+    let vcall_resolutions = r#"[
+        {"site_rva":4120,"caller_rva":4096,"slot_offset":16,"slot_index":2,"base_reg":"rax","is_tail":true,"confidence":"HierarchyNarrowed","narrowed_class":"Widget","narrowed_classes":[],"narrowed_roots":[],"total_candidate_count":1,"candidates_truncated":false,"candidates":[{"class_name":"Widget","resolved_target_rva":4096}]}
+    ]"#;
+    // Covers: omitted target_va, explicit null target_va, and duplicate target_rva override
+    // where the earlier row omitted target_va and the later row provides an explicit non-null target_va.
+    let hook_audits = r#"[
+        {"target_rva":4096,"overall_verdict":"Safe","export_names":["alpha_fn"],"detour_5b":{"verdict":"Safe","reloc_patches":[],"branch_hazards":[],"unwind":{"splits_prolog":true},"liveness":{"has_non_standard_abi":false}},"signature":{"pattern":"48 89 5C","is_unique":true,"match_count":1}},
+        {"target_rva":4352,"target_va":null,"overall_verdict":"Caution","detour_14b":{"verdict":"Caution","reloc_patches":[{}],"branch_hazards":[],"liveness":{"has_non_standard_abi":true}}},
+        {"target_rva":4608,"overall_verdict":"Unsafe"},
+        {"target_rva":4608,"target_va":999999,"overall_verdict":"Safe","recommended_strategy":"VtableSwap"}
+    ]"#;
+
+    let canonical_json = format!(
+        "{{\"schema\":\"callmap.v1\",\"binary_name\":\"reorder.dll\",\"image_base\":{image_base},\
+         \"pe_summary\":{pe_summary},\"graph_summary\":{graph_summary},\"rtti_summary\":{rtti_summary},\
+         \"reloc\":{{\"z\":1,\"a\":2}},\"unwind\":null,\"unknown_future_key\":[1,2,3],\
+         \"symbols\":{symbols},\"functions\":{functions},\"call_edges\":{call_edges},\
+         \"indirect_calls\":{indirect_calls},\"classes\":{classes},\"vtables\":{vtables},\
+         \"vcall_resolutions\":{vcall_resolutions},\"hook_audits\":{hook_audits}}}"
+    );
+    let reordered_json = format!(
+        "{{\"hook_audits\":{hook_audits},\"vtables\":{vtables},\"classes\":{classes},\
+         \"vcall_resolutions\":{vcall_resolutions},\"unknown_future_key\":{{\"skip\":true}},\
+         \"call_edges\":{call_edges},\"functions\":{functions},\"indirect_calls\":{indirect_calls},\
+         \"symbols\":{symbols},\"unwind\":null,\"reloc\":{{\"a\":2,\"z\":1}},\
+         \"rtti_summary\":{rtti_summary},\"graph_summary\":{graph_summary},\"pe_summary\":{pe_summary},\
+         \"image_base\":{image_base},\"binary_name\":\"reorder.dll\",\"schema\":\"callmap.v1\"}}"
+    );
+
+    let canon_path = dir.join("canonical.json");
+    let reord_path = dir.join("reordered.json");
+    let canon_db = dir.join("canonical.sqlite3");
+    let reord_db = dir.join("reordered.sqlite3");
+    fs::write(&canon_path, &canonical_json).unwrap();
+    fs::write(&reord_path, &reordered_json).unwrap();
+
+    let s_canon = ingest_bundle_json(&canon_path, &canon_db, false, None).expect("canonical ingest");
+    let s_reord = ingest_bundle_json(&reord_path, &reord_db, false, None).expect("reordered ingest");
+    assert_eq!(s_reord.counts, s_canon.counts);
+    assert_eq!(s_reord.image_base, image_base);
+    assert_dbs_equal_row_for_row(&canon_db, &reord_db, "reordered_vs_canonical");
+
+    // Verify exact hook_audit target_va values for all 3 cases.
+    let rows = dump_query(
+        &reord_db,
+        "SELECT target_rva, target_va, overall_verdict FROM hook_audits ORDER BY target_rva",
+    );
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["target_va"].as_i64(), Some((image_base + 4096) as i64));
+    assert_eq!(rows[1]["target_va"].as_i64(), Some((image_base + 4352) as i64));
+    assert_eq!(rows[2]["target_va"].as_i64(), Some(999_999));
+    assert_eq!(rows[2]["overall_verdict"].as_str(), Some("Safe"));
+
+    // Verify function provenance and name fallbacks.
+    let fn_rows = dump_query(
+        &reord_db,
+        "SELECT primary_rva, name, display_name, provenance FROM functions ORDER BY primary_rva",
+    );
+    assert_eq!(fn_rows[0]["provenance"].as_str(), Some("pdata"));
+    assert_eq!(fn_rows[1]["name"].as_str(), Some(""));
+    assert_eq!(fn_rows[1]["display_name"].as_str(), Some(""));
+    assert_eq!(fn_rows[1]["provenance"].as_str(), Some("referenced_leaf"));
+    assert_eq!(fn_rows[2]["name"], Value::Null);
+    assert_eq!(fn_rows[2]["display_name"].as_str(), Some("sub_1200"));
+    assert_eq!(fn_rows[2]["provenance"].as_str(), Some("custom_src"));
+
+    // Verify reloc meta JSON keys are canonically sorted.
+    let reloc_meta = dump_query(&reord_db, "SELECT value FROM meta WHERE key = 'reloc_json'");
+    assert_eq!(reloc_meta[0]["value"].as_str(), Some(r#"{"a":2,"z":1}"#));
+
+    // Verify vtable slot defaults (byte_offset = index * 8, resolved_target_rva = func_rva)
+    // and top-level vtables wins over embedded class stub {"vtable_rva": 16384}.
+    let slot_rows = dump_query(
+        &reord_db,
+        "SELECT slot_index, byte_offset, resolved_target_rva FROM vtable_slots",
+    );
+    assert_eq!(slot_rows.len(), 1);
+    assert_eq!(slot_rows[0]["byte_offset"].as_i64(), Some(16));
+    assert_eq!(slot_rows[0]["resolved_target_rva"].as_i64(), Some(4096));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streaming_classes_vtables_fallback_in_both_key_orders_and_defaults() {
+    let dir = temp_dir("vtables_fallback");
+    let classes = r#"[
+        {"demangled_name":"FallbackCls","mangled_name":".?AVFallbackCls@@","type_descriptor_rva":4096,"hierarchy_rva":4128,"attributes":0,"vtables":[
+            {"vtable_rva":20480,"class_name":"FallbackCls","mangled_class_name":".?AVFallbackCls@@","col_rva":20496,"subobject_offset":8,"cd_offset":0,"slots":[
+                {"index":1,"func_rva":8192}
+            ]}
+        ]}
+    ]"#;
+    let common = r#""schema":"callmap.v1","binary_name":"fb.dll","image_base":5368709120,"pe_summary":{},"graph_summary":{"function_count":0,"call_edge_count":0,"indirect_call_count":0},"rtti_summary":{"class_count":1,"vtable_count":0,"vcall_count":0},"functions":[],"call_edges":[],"indirect_calls":[],"vcall_resolutions":[]"#;
+
+    let classes_first = format!("{{{common},\"classes\":{classes},\"vtables\":[]}}");
+    let vtables_first = format!("{{{common},\"vtables\":[],\"classes\":{classes}}}");
+
+    let cf_path = dir.join("classes_first.json");
+    let vf_path = dir.join("vtables_first.json");
+    let cf_db = dir.join("classes_first.sqlite3");
+    let vf_db = dir.join("vtables_first.sqlite3");
+    fs::write(&cf_path, classes_first).unwrap();
+    fs::write(&vf_path, vtables_first).unwrap();
+
+    let s_cf = ingest_bundle_json(&cf_path, &cf_db, false, None).expect("classes-first fallback");
+    let s_vf = ingest_bundle_json(&vf_path, &vf_db, false, None).expect("vtables-first fallback");
+    assert_eq!(s_cf.counts.vtables, 1);
+    assert_eq!(s_cf.counts.vtable_slots, 1);
+    assert_eq!(s_cf.counts, s_vf.counts);
+    assert_dbs_equal_row_for_row(&cf_db, &vf_db, "fallback_classes_vs_vtables_first");
+
+    let vt_rows = dump_query(&cf_db, "SELECT vtable_rva, subobject_offset, is_primary, slot_count FROM vtables");
+    assert_eq!(vt_rows[0]["vtable_rva"].as_i64(), Some(20480));
+    assert_eq!(vt_rows[0]["is_primary"].as_i64(), Some(0)); // subobject_offset == 8 != 0
+    assert_eq!(vt_rows[0]["slot_count"].as_i64(), Some(1));
+
+    let sl_rows = dump_query(&cf_db, "SELECT byte_offset, func_rva, resolved_target_rva FROM vtable_slots");
+    assert_eq!(sl_rows[0]["byte_offset"].as_i64(), Some(8));
+    assert_eq!(sl_rows[0]["resolved_target_rva"].as_i64(), Some(8192));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn streaming_ingest_failures_preserve_existing_db_and_memory_limit_error() {
+    let dir = temp_dir("streaming_failures");
+    let (pe, graph, rtti, symbols, bundle, audits) = load_fixture_analysis("fixture_v1.dll");
+    let db_path = dir.join("existing.sqlite3");
+    write_cache_db_direct(&db_path, "fixture_v1.dll", &pe, &graph, &rtti, &symbols, &audits, false, None)
+        .expect("initial write");
+    let original_bytes = fs::read(&db_path).unwrap();
+
+    let base_val = serde_json::to_value(&bundle).unwrap();
+    let assert_fails_atomically = |name: &str, json_text: &str| {
+        let p = dir.join(name);
+        fs::write(&p, json_text).unwrap();
+        let res = ingest_bundle_json(&p, &db_path, false, None);
+        assert!(res.is_err(), "expected error for {name}");
+        assert_eq!(
+            fs::read(&db_path).unwrap(),
+            original_bytes,
+            "existing db modified on failure for {name}"
+        );
+        assert_no_temp_files(&dir);
+    };
+
+    // 1. Truncated JSON
+    let valid_text = serde_json::to_string(&base_val).unwrap();
+    assert_fails_atomically("truncated.json", &valid_text[..valid_text.len() / 2]);
+
+    // 2. All 6 summary count mismatches
+    for (summary_key, count_key) in [
+        ("graph_summary", "function_count"),
+        ("graph_summary", "call_edge_count"),
+        ("graph_summary", "indirect_call_count"),
+        ("rtti_summary", "class_count"),
+        ("rtti_summary", "vtable_count"),
+        ("rtti_summary", "vcall_count"),
+    ] {
+        let mut bad = base_val.clone();
+        bad[summary_key][count_key] = json!(999_999);
+        assert_fails_atomically(&format!("mismatch_{count_key}.json"), &bad.to_string());
+    }
+
+    // 3. Duplicate top-level key
+    let dup_key = r#"{"schema":"callmap.v1","schema":"callmap.v1","binary_name":"x","image_base":4096,"pe_summary":{},"graph_summary":{"function_count":0,"call_edge_count":0,"indirect_call_count":0},"rtti_summary":{"class_count":0,"vtable_count":0,"vcall_count":0},"functions":[],"call_edges":[],"indirect_calls":[],"classes":[],"vtables":[],"vcall_resolutions":[]}"#;
+    assert_fails_atomically("dup_key.json", dup_key);
+
+    // 4. Trailing garbage tokens after root `}`
+    assert_fails_atomically("trailing.json", &format!("{valid_text} {{}}"));
+
+    // 5. Invalid field types
+    let mut bad_fn_type = base_val.clone();
+    bad_fn_type["functions"] = json!({});
+    assert_fails_atomically("bad_functions_type.json", &bad_fn_type.to_string());
+
+    let mut bad_base_type = base_val.clone();
+    bad_base_type["image_base"] = json!("0x140000000");
+    assert_fails_atomically("bad_image_base_type.json", &bad_base_type.to_string());
+
+    let mut bad_edge_type = base_val.clone();
+    bad_edge_type["call_edges"] = json!([{"callee_rva": "not_an_int"}]);
+    bad_edge_type["graph_summary"]["call_edge_count"] = json!(1);
+    assert_fails_atomically("bad_edge_type.json", &bad_edge_type.to_string());
+
+    // 6. MemoryGuard RAM limit returns DbError::MemoryLimit (NOT DbError::Json).
+    let valid_path = dir.join("valid_for_guard.json");
+    fs::write(&valid_path, &valid_text).unwrap();
+    let ram_guard = MemoryGuard::from_options(
+        MemoryLimitSpec::Bytes(1),
+        StorageLimitSpec::Unlimited,
+        None,
+        true,
+    );
+    let ram_err = ingest_bundle_json(&valid_path, &db_path, true, Some(&ram_guard))
+        .expect_err("expected MemoryLimit error for 1B RAM cap");
+    assert!(
+        matches!(ram_err, DbError::MemoryLimit(_)),
+        "expected DbError::MemoryLimit, got {ram_err:?}"
+    );
+    assert_eq!(fs::read(&db_path).unwrap(), original_bytes);
+    assert_no_temp_files(&dir);
+
+    // 7. Mid-stream StorageLimit inside the Serde visitor also returns DbError::MemoryLimit (NOT DbError::Json).
+    let big_path = dir.join("midstream_storage_guard.json");
+    let edge_count = 25_000usize;
+    {
+        let mut w = BufWriter::new(fs::File::create(&big_path).unwrap());
+        write!(
+            w,
+            "{{\"schema\":\"callmap.v1\",\"binary_name\":\"g.dll\",\"image_base\":5368709120,\
+             \"pe_summary\":{{}},\"graph_summary\":{{\"function_count\":0,\"call_edge_count\":{edge_count},\"indirect_call_count\":0}},\
+             \"rtti_summary\":{{\"class_count\":0,\"vtable_count\":0,\"vcall_count\":0}},\
+             \"functions\":[],\"call_edges\":["
+        )
+        .unwrap();
+        for i in 0..edge_count {
+            if i > 0 {
+                w.write_all(b",").unwrap();
+            }
+            write!(
+                w,
+                "{{\"caller_rva\":4096,\"site_rva\":{i},\"raw_target_rva\":8192,\"callee_rva\":8192,\"kind\":\"DirectCall\",\"via_thunk\":false}}"
+            )
+            .unwrap();
+        }
+        w.write_all(b"],\"indirect_calls\":[],\"classes\":[],\"vtables\":[],\"vcall_resolutions\":[]}")
+            .unwrap();
+        w.flush().unwrap();
+    }
+    let storage_guard = MemoryGuard::from_options(
+        MemoryLimitSpec::Unlimited,
+        StorageLimitSpec::Bytes(64 * 1024),
+        None,
+        true,
+    );
+    let storage_err = ingest_bundle_json(&big_path, &db_path, true, Some(&storage_guard))
+        .expect_err("expected mid-stream MemoryLimit error for 64 KiB storage cap");
+    assert!(
+        matches!(storage_err, DbError::MemoryLimit(_)),
+        "expected DbError::MemoryLimit from mid-stream guard, got {storage_err:?}"
+    );
+    assert_eq!(fs::read(&db_path).unwrap(), original_bytes);
+    assert_no_temp_files(&dir);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

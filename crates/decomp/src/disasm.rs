@@ -109,15 +109,15 @@ pub fn check_target_unpacked(pe: &Pe64, rva: u32, force_packed: bool) -> Result<
     if force_packed {
         return Ok(());
     }
-    let Some(sec) = pe.section_of_rva(rva) else {
+    let Some(idx) = pe.section_index_of_rva(rva) else {
         return Err(DumpError::Message(format!(
             "RVA 0x{rva:x} is not mapped to any PE section"
         )));
     };
-    if let Some(reason) = pe.is_section_likely_packed(sec) {
+    if let Some(reason) = pe.is_section_packed_at(idx) {
         return Err(DumpError::PackedOrEncrypted {
-            section: sec.name.clone(),
-            reason,
+            section: pe.sections[idx].name.clone(),
+            reason: reason.to_string(),
         });
     }
     Ok(())
@@ -557,4 +557,105 @@ pub fn render_disasm_text(func: &DisassembledFunction) -> String {
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pe64::{
+        IMAGE_FILE_MACHINE_AMD64, IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
+        PE32PLUS_MAGIC,
+    };
+
+    fn build_synthetic_pe(sections: &[(&str, u32, u32, Vec<u8>)]) -> Vec<u8> {
+        let e_lfanew = 0x80usize;
+        let opt_size = 0xF0usize;
+        let sec_table_off = e_lfanew + 24 + opt_size;
+        let headers_raw_end = (sec_table_off + sections.len() * 40 + 0x1FF) & !0x1FF;
+
+        let mut buf = vec![0u8; headers_raw_end];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+        buf[e_lfanew..e_lfanew + 4].copy_from_slice(b"PE\0\0");
+        let coff = e_lfanew + 4;
+        buf[coff..coff + 2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+        buf[coff + 2..coff + 4].copy_from_slice(&(sections.len() as u16).to_le_bytes());
+        buf[coff + 16..coff + 18].copy_from_slice(&(opt_size as u16).to_le_bytes());
+        buf[coff + 18..coff + 20].copy_from_slice(&0x0022u16.to_le_bytes());
+
+        let opt = coff + 20;
+        buf[opt..opt + 2].copy_from_slice(&PE32PLUS_MAGIC.to_le_bytes());
+        buf[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes());
+        buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes());
+        buf[opt + 60..opt + 64].copy_from_slice(&(headers_raw_end as u32).to_le_bytes());
+        buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+
+        let mut max_end = headers_raw_end as u32;
+        for (i, (name, rva, chars, data)) in sections.iter().enumerate() {
+            let raw_ptr = buf.len() as u32;
+            let aligned_len = (data.len() + 0x1FF) & !0x1FF;
+            buf.extend_from_slice(data);
+            buf.resize(raw_ptr as usize + aligned_len, 0);
+
+            let s = sec_table_off + i * 40;
+            let name_bytes = name.as_bytes();
+            let copy_len = name_bytes.len().min(8);
+            buf[s..s + copy_len].copy_from_slice(&name_bytes[..copy_len]);
+            buf[s + 8..s + 12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            buf[s + 12..s + 16].copy_from_slice(&rva.to_le_bytes());
+            buf[s + 16..s + 20].copy_from_slice(&(aligned_len as u32).to_le_bytes());
+            buf[s + 20..s + 24].copy_from_slice(&raw_ptr.to_le_bytes());
+            buf[s + 36..s + 40].copy_from_slice(&chars.to_le_bytes());
+            let end = (rva + data.len() as u32 + 0xFFF) & !0xFFF;
+            if end > max_end {
+                max_end = end;
+            }
+        }
+        buf[opt + 56..opt + 60].copy_from_slice(&max_end.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn check_target_unpacked_repeated_and_fail_closed() {
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let high_ent: Vec<u8> = (0..0x2000)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 56) as u8
+            })
+            .collect();
+        let exec = IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE;
+        let raw = build_synthetic_pe(&[
+            (".text", 0x1000, exec, vec![0x90u8; 0x2000]),
+            (".enc", 0x3000, exec, high_ent),
+            (".bind", 0x5000, exec, vec![0xC3u8; 0x200]),
+        ]);
+        let pe = Pe64::from_bytes(raw).expect("parse synthetic PE");
+
+        for _ in 0..1_000 {
+            check_target_unpacked(&pe, 0x1000, false).expect(".text should be unpacked");
+            let enc_err = check_target_unpacked(&pe, 0x3000, false)
+                .expect_err("high-entropy .enc must be refused");
+            assert!(
+                matches!(enc_err, DumpError::PackedOrEncrypted { ref section, ref reason }
+                    if section == ".enc" && reason.contains("high entropy")),
+                "unexpected error: {enc_err:?}"
+            );
+            let bind_err = check_target_unpacked(&pe, 0x5000, false)
+                .expect_err(".bind must be refused");
+            assert!(
+                matches!(bind_err, DumpError::PackedOrEncrypted { ref section, ref reason }
+                    if section == ".bind" && reason.contains("SteamStub")),
+                "unexpected error: {bind_err:?}"
+            );
+        }
+
+        check_target_unpacked(&pe, 0x3000, true).expect("force_packed overrides .enc");
+        check_target_unpacked(&pe, 0x5000, true).expect("force_packed overrides .bind");
+        assert!(matches!(
+            check_target_unpacked(&pe, 0x9000, false),
+            Err(DumpError::Message(_))
+        ));
+    }
 }

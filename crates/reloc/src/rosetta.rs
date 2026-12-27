@@ -700,6 +700,16 @@ pub fn rosetta_match_prepared(
             }
         }
 
+        let mut all_scores: Vec<(f64, u32)> = cand_map
+            .iter()
+            .map(|(&ti, &(sc, _))| {
+                let rounded = (sc * 10_000.0).round() / 10_000.0;
+                (rounded, target.funcs[ti].primary_rva)
+            })
+            .collect();
+        all_scores.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let second_unfiltered_score = all_scores.get(1).map_or(0.0, |p| p.0);
+
         let mut ranked: Vec<RosettaCandidate> = cand_map
             .into_iter()
             .filter(|(_, (sc, _))| *sc >= opts.min_score)
@@ -718,11 +728,12 @@ pub fn rosetta_match_prepared(
         });
         ranked.truncate(opts.top_k.max(1));
 
-        let top_score = ranked.first().map_or(0.0, |c| c.score);
-        let margin = match ranked.as_slice() {
-            [c0, c1, ..] => ((c0.score - c1.score) * 10_000.0).round() / 10_000.0,
-            [c0] => c0.score,
-            [] => 0.0,
+        let (top_score, margin) = match ranked.first() {
+            Some(c0) => (
+                c0.score,
+                ((c0.score - second_unfiltered_score).max(0.0) * 10_000.0).round() / 10_000.0,
+            ),
+            None => (0.0, 0.0),
         };
 
         if ranked.is_empty() {
@@ -768,3 +779,92 @@ pub fn rosetta_match_prepared(
         matches,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_func(rva: u32, size_bytes: u32, name: Option<&str>, slots: &[(&str, u32, usize)]) -> PreparedRosettaFunc {
+        PreparedRosettaFunc {
+            primary_rva: rva,
+            size_bytes,
+            insn_count: 1,
+            name: name.map(ToOwned::to_owned),
+            vtable_slots: slots
+                .iter()
+                .map(|&(c, off, idx)| (c.to_owned(), off, idx))
+                .collect(),
+            rtti_refs: Vec::new(),
+            strings: Vec::new(),
+            imports: Vec::new(),
+            callees: Vec::new(),
+            callers: Vec::new(),
+        }
+    }
+
+    fn mk_binary(funcs: Vec<PreparedRosettaFunc>) -> PreparedRosettaBinary {
+        let rva_to_idx = funcs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.primary_rva, i))
+            .collect();
+        PreparedRosettaBinary {
+            funcs,
+            rva_to_idx,
+            rtti_class_names: BTreeSet::new(),
+        }
+    }
+
+    /// Source scores exactly 0.70 against target 0x2000 (unique Alpha slot, no size bonus),
+    /// 0.65 against target 0x2100 (shared Beta slot 0.60 + size proximity 0.05), and 0.60
+    /// against target 0x2200 (shared Beta slot, no size bonus).
+    fn margin_fixture() -> (PreparedRosettaBinary, PreparedRosettaBinary) {
+        let source = mk_binary(vec![mk_func(
+            0x1000,
+            100,
+            Some("Widget::work"),
+            &[("Alpha", 0, 0), ("Beta", 0, 0)],
+        )]);
+        let target = mk_binary(vec![
+            mk_func(0x2000, 0, Some("tgt_top"), &[("Alpha", 0, 0)]),
+            mk_func(0x2100, 100, Some("tgt_second"), &[("Beta", 0, 0)]),
+            mk_func(0x2200, 0, Some("tgt_third"), &[("Beta", 0, 0)]),
+        ]);
+        (source, target)
+    }
+
+    #[test]
+    fn margin_includes_runner_up_filtered_by_min_score() {
+        let (source, target) = margin_fixture();
+        let opts = RosettaOptions {
+            min_score: 0.68,
+            top_k: 3,
+            ..RosettaOptions::default()
+        };
+        let report = rosetta_match_prepared(&source, &target, &opts);
+        assert_eq!(report.matches.len(), 1);
+        let m = &report.matches[0];
+        assert_eq!(m.candidates.len(), 1);
+        assert_eq!(m.top_score, 0.70);
+        assert_eq!(m.margin, 0.05, "runner-up at 0.65 below min_score 0.68 must set margin=0.05");
+        assert_eq!(report.summary.matched_high_confidence, 0);
+    }
+
+    #[test]
+    fn margin_includes_runner_up_truncated_by_top_k() {
+        let (source, target) = margin_fixture();
+        let opts = RosettaOptions {
+            min_score: 0.45,
+            top_k: 1,
+            ..RosettaOptions::default()
+        };
+        let report = rosetta_match_prepared(&source, &target, &opts);
+        assert_eq!(report.matches.len(), 1);
+        let m = &report.matches[0];
+        assert_eq!(m.candidates.len(), 1);
+        assert_eq!(m.top_score, 0.70);
+        assert_eq!(m.margin, 0.05, "runner-up at 0.65 past top_k=1 must set margin=0.05");
+        assert_eq!(report.summary.matched_high_confidence, 0);
+    }
+}
+

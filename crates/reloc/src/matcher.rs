@@ -1907,27 +1907,30 @@ fn match_by_call_order(
             .collect();
 
         // Keep pairs on which every caller agrees, in both directions.
-        let mut by_old: FastU32Map<Option<u32>> = new_u32_map(votes.len());
+        let mut by_old: FastU32Map<Option<(u32, u32)>> = new_u32_map(votes.len());
         let mut by_new: FastU32Map<Option<u32>> = new_u32_map(votes.len());
         for &(o, n) in &votes {
-            let e = by_old.entry(o).or_insert(Some(n));
-            if *e != Some(n) {
-                *e = None;
+            match by_old.get_mut(&o) {
+                Some(Some((prev_n, count))) if *prev_n == n => *count += 1,
+                Some(slot) => *slot = None,
+                None => {
+                    by_old.insert(o, Some((n, 1)));
+                }
             }
             let e = by_new.entry(n).or_insert(Some(o));
             if *e != Some(o) {
                 *e = None;
             }
         }
-        let mut agreed: Vec<(u32, u32)> = by_old
+        let mut agreed: Vec<(u32, u32, u32)> = by_old
             .iter()
-            .filter_map(|(&o, n)| n.map(|n| (o, n)))
-            .filter(|(o, n)| by_new.get(n) == Some(&Some(*o)))
+            .filter_map(|(&o, v)| v.map(|(n, count)| (o, n, count)))
+            .filter(|(o, n, _)| by_new.get(n) == Some(&Some(*o)))
             .collect();
         agreed.sort_unstable();
 
         let mut committed = 0;
-        for (o, n) in agreed {
+        for (o, n, distinct_callers) in agreed {
             let (Some(of), Some(nf)) = (old.features.get(o), new.features.get(n)) else {
                 continue;
             };
@@ -1936,7 +1939,15 @@ fn match_by_call_order(
             {
                 continue;
             }
-            let confidence = if exact_masked_equal(of, nf) { 0.95 } else { 0.9 };
+            let has_matched_callee = old
+                .relational
+                .callees
+                .get(&o)
+                .is_some_and(|cs| cs.iter().any(|&(c, _)| state.mapped_new(c).is_some()));
+            let mut confidence: f64 = if exact_masked_equal(of, nf) { 0.95 } else { 0.9 };
+            if distinct_callers <= 1 && !has_matched_callee {
+                confidence = confidence.min(0.80);
+            }
             let evidence = "same position in the call sequence of matched callers".to_string();
             let wave = MatchWave::CallgraphPropagation;
             committed += usize::from(state.try_commit(o, n, wave, None, confidence, evidence));
@@ -1989,6 +2000,8 @@ fn call_order_votes(
         (i0, j0) = (i1 + 1, j1 + 1);
         align_functions(&ga, &gb, |o, n| pair_score(o, n, old, new, idf, state), &mut votes);
     }
+    votes.sort_unstable();
+    votes.dedup();
     votes
 }
 
@@ -2053,9 +2066,35 @@ fn match_by_address_order(
         if !exact_masked_equal(of, nf) || !share_a_link(o, n, old, new, state) {
             continue;
         }
+        let has_matched_callee = old
+            .relational
+            .callees
+            .get(&o)
+            .is_some_and(|cs| cs.iter().any(|&(c, _)| state.mapped_new(c).is_some()));
+        let shared_matched_callers = match (
+            old.relational.callers.get(&o),
+            new.relational.callers.get(&n),
+        ) {
+            (Some(oc), Some(nc)) => {
+                let mut callers: Vec<u32> = oc
+                    .iter()
+                    .filter_map(|&(c, _)| state.mapped_new(c))
+                    .filter(|mapped| nc.binary_search_by_key(mapped, |&(c, _)| c).is_ok())
+                    .collect();
+                callers.sort_unstable();
+                callers.dedup();
+                callers.len()
+            }
+            _ => 0,
+        };
+        let confidence = if !has_matched_callee && shared_matched_callers <= 1 {
+            0.80
+        } else {
+            0.90
+        };
         let evidence = "same position between matched neighbours".to_string();
         let wave = MatchWave::CallgraphPropagation;
-        committed += usize::from(state.try_commit(o, n, wave, None, 0.9, evidence));
+        committed += usize::from(state.try_commit(o, n, wave, None, confidence, evidence));
     }
     committed
 }
@@ -2117,10 +2156,13 @@ fn pair_score(
             if state.is_new_matched(nc) {
                 return 0;
             }
+            if has_rtti_class_conflict(oc, nc, old.rtti, new.rtti) {
+                return 0;
+            }
             if let (Some(of), Some(nf)) = (old.features.get(oc), new.features.get(nc)) {
-                if of.shape_hash != nf.shape_hash
-                    && (has_hard_semantic_conflict(of, nf)
-                        || structural_similarity(of, nf, idf) < 0.75)
+                if has_hard_semantic_conflict(of, nf)
+                    || (of.shape_hash != nf.shape_hash
+                        && structural_similarity(of, nf, idf) < 0.75)
                 {
                     return 0;
                 }
@@ -2240,7 +2282,11 @@ fn share_a_link(
         return false;
     };
     match (old.features.get(*oc), new.features.get(*nc)) {
-        (Some(a), Some(b)) => a.shape_hash == b.shape_hash,
+        (Some(a), Some(b)) => {
+            a.shape_hash == b.shape_hash
+                && !has_hard_semantic_conflict(a, b)
+                && !has_rtti_class_conflict(*oc, *nc, old.rtti, new.rtti)
+        }
         _ => false,
     }
 }
@@ -4021,5 +4067,309 @@ mod large_index_tests {
         let aligned = align_data_ptr_tables(&old_tables, &by_ref, &by_entry, &state);
         assert_eq!(aligned.get(&0), Some(&vec![0]));
         assert_eq!(aligned.get(&1), None);
+    }
+
+    fn empty_relational() -> RelationalIndex {
+        RelationalIndex {
+            callees: new_u32_map(0),
+            callers: new_u32_map(0),
+            call_seq: new_u32_map(0),
+            addr_taken_by: new_u32_map(0),
+            addr_takes: new_u32_map(0),
+            tables: Vec::new(),
+            func_table_slots: new_u32_map(0),
+            ctor_dtor_classes: new_u32_map(0),
+        }
+    }
+
+    fn empty_rtti() -> RttiIndex {
+        RttiIndex::from_json(r#"{"classes":[],"vtables":[],"vcall_resolutions":[]}"#)
+            .expect("empty RttiIndex")
+    }
+
+    fn rtti_with_func_class(func_rva: u32, class_name: &str) -> RttiIndex {
+        use rtti::{ClassInfo, VtableInfo, VtableSlot};
+        let slot = VtableSlot {
+            index: 0,
+            byte_offset: 0,
+            func_rva,
+            is_pure_stub: false,
+            adjustor_delta: None,
+            resolved_target_rva: func_rva,
+        };
+        let vt = VtableInfo {
+            class_name: class_name.into(),
+            mangled_class_name: format!(".?AV{class_name}@@"),
+            vtable_rva: 0x5000,
+            col_rva: 0x5100,
+            subobject_offset: 0,
+            cd_offset: 0,
+            is_primary: true,
+            base_subobject: None,
+            slots: vec![slot],
+        };
+        let cls = ClassInfo {
+            mangled_name: format!(".?AV{class_name}@@"),
+            demangled_name: class_name.into(),
+            type_descriptor_rva: 0x5200,
+            hierarchy_rva: 0x5300,
+            attributes: 1,
+            bases: Vec::new(),
+            direct_bases: Vec::new(),
+            derived_classes: Vec::new(),
+            vtables: vec![vt.clone()],
+            ctors: Vec::new(),
+            dtors: Vec::new(),
+        };
+        let raw = serde_json::json!({
+            "classes": [cls],
+            "vtables": [vt],
+            "vcall_resolutions": []
+        });
+        RttiIndex::from_json(&raw.to_string()).expect("synthetic RttiIndex")
+    }
+
+    fn make_view<'a>(
+        features: &'a BinaryFeatures,
+        relational: &'a RelationalIndex,
+        rtti: &'a RttiIndex,
+        thunks: &'a FastU32Map<ThunkTarget>,
+    ) -> PreparedRelocView<'a> {
+        PreparedRelocView {
+            image_base: 0x1_4000_0000,
+            entry_point_rva: 0,
+            pe_content_digest: (0, [0; 4]),
+            exports: &[],
+            thunks,
+            features,
+            relational,
+            rtti,
+        }
+    }
+
+    fn make_binary_features(list: Vec<FunctionFeatures>) -> BinaryFeatures {
+        let mut by_rva = new_u32_map(list.len());
+        let mut ordered_rvas = Vec::with_capacity(list.len());
+        for f in list {
+            ordered_rvas.push(f.primary_rva);
+            by_rva.insert(f.primary_rva, f);
+        }
+        ordered_rvas.sort_unstable();
+        BinaryFeatures {
+            by_rva,
+            ordered_rvas,
+        }
+    }
+
+    #[test]
+    fn wrapped_single_callee_conflicts_reject_pair_score_and_share_a_link_even_with_same_shape() {
+        let thunks = new_u32_map(0);
+        let state = MatchState::new(4);
+
+        let mut old_rel = empty_relational();
+        old_rel.callees.insert(0x1000, vec![(0x1100, CallKind::DirectCall)]);
+        let mut new_rel = empty_relational();
+        new_rel.callees.insert(0x2000, vec![(0x2100, CallKind::DirectCall)]);
+
+        // Case 1: conflicting strings on single unmatched callees sharing shape_hash.
+        let mut ow = dummy_feature(0x1000, 3, 12, 0xAAAA);
+        ow.shape_hash = 42;
+        let mut nw = dummy_feature(0x2000, 3, 12, 0xAAAA);
+        nw.shape_hash = 42;
+        let mut oc = dummy_feature(0x1100, 4, 16, 0xBBBB);
+        oc.shape_hash = 99;
+        oc.strings = Box::new([(false, "alpha_unique".into())]);
+        let mut nc = dummy_feature(0x2100, 4, 16, 0xCCCC);
+        nc.shape_hash = 99;
+        nc.strings = Box::new([(false, "beta_unique".into())]);
+
+        let old_feats = make_binary_features(vec![ow.clone(), oc]);
+        let new_feats = make_binary_features(vec![nw.clone(), nc]);
+        let idf = IdfTable::build(&old_feats, &new_feats);
+        let empty_r = empty_rtti();
+        let old_v = make_view(&old_feats, &old_rel, &empty_r, &thunks);
+        let new_v = make_view(&new_feats, &new_rel, &empty_r, &thunks);
+        assert_eq!(pair_score(0x1000, 0x2000, &old_v, &new_v, &idf, &state), 0);
+        assert!(!share_a_link(0x1000, 0x2000, &old_v, &new_v, &state));
+
+        // Case 2: conflicting imports on single unmatched callees sharing shape_hash.
+        let mut oc_imp = dummy_feature(0x1100, 4, 16, 0xBBBB);
+        oc_imp.shape_hash = 99;
+        oc_imp.imports = Box::new([("kernel32.dll!CreateFileW".into(), 1)]);
+        let mut nc_imp = dummy_feature(0x2100, 4, 16, 0xCCCC);
+        nc_imp.shape_hash = 99;
+        nc_imp.imports = Box::new([("user32.dll!MessageBoxW".into(), 1)]);
+        let old_feats_imp = make_binary_features(vec![ow.clone(), oc_imp]);
+        let new_feats_imp = make_binary_features(vec![nw.clone(), nc_imp]);
+        let idf_imp = IdfTable::build(&old_feats_imp, &new_feats_imp);
+        let old_v_imp = make_view(&old_feats_imp, &old_rel, &empty_r, &thunks);
+        let new_v_imp = make_view(&new_feats_imp, &new_rel, &empty_r, &thunks);
+        assert_eq!(pair_score(0x1000, 0x2000, &old_v_imp, &new_v_imp, &idf_imp, &state), 0);
+        assert!(!share_a_link(0x1000, 0x2000, &old_v_imp, &new_v_imp, &state));
+
+        // Case 3: conflicting RTTI classes on single unmatched callees sharing shape_hash.
+        let mut oc_rtti = dummy_feature(0x1100, 4, 16, 0xBBBB);
+        oc_rtti.shape_hash = 99;
+        let mut nc_rtti = dummy_feature(0x2100, 4, 16, 0xCCCC);
+        nc_rtti.shape_hash = 99;
+        let old_feats_rtti = make_binary_features(vec![ow, oc_rtti]);
+        let new_feats_rtti = make_binary_features(vec![nw, nc_rtti]);
+        let idf_rtti = IdfTable::build(&old_feats_rtti, &new_feats_rtti);
+        let old_r = rtti_with_func_class(0x1100, "AlphaClass");
+        let new_r = rtti_with_func_class(0x2100, "BetaClass");
+        let old_v_rtti = make_view(&old_feats_rtti, &old_rel, &old_r, &thunks);
+        let new_v_rtti = make_view(&new_feats_rtti, &new_rel, &new_r, &thunks);
+        assert_eq!(pair_score(0x1000, 0x2000, &old_v_rtti, &new_v_rtti, &idf_rtti, &state), 0);
+        assert!(!share_a_link(0x1000, 0x2000, &old_v_rtti, &new_v_rtti, &state));
+    }
+
+    #[test]
+    fn call_order_caps_confidence_for_single_caller_even_with_duplicate_gap_votes() {
+        let thunks = new_u32_map(0);
+        let rtti = empty_rtti();
+        let make_feats = |base: u32| {
+            let mut list = vec![
+                dummy_feature(base, 4, 16, 0x1001),        // caller 1
+                dummy_feature(base + 0x01, 4, 16, 0x1002), // anchor 1
+                dummy_feature(base + 0x02, 4, 16, 0x1003), // anchor 2
+                dummy_feature(base + 0x10, 4, 16, 0x2000), // target
+                dummy_feature(base + 0x20, 4, 16, 0x3001), // caller 2
+                dummy_feature(base + 0x30, 4, 16, 0x4001), // callee of target
+            ];
+            for f in &mut list {
+                f.shape_hash = f.masked_hash;
+            }
+            make_binary_features(list)
+        };
+        let old_f = make_feats(0x1000);
+        let new_f = make_feats(0x2000);
+        let idf = IdfTable::build(&old_f, &new_f);
+
+        let build_state = |with_caller2: bool, with_callee: bool| {
+            let mut s = MatchState::new(8);
+            s.try_commit(0x1000, 0x2000, MatchWave::ExactAnchor, None, 1.0, "c1".into());
+            s.try_commit(0x1001, 0x2001, MatchWave::ExactAnchor, None, 1.0, "a1".into());
+            s.try_commit(0x1002, 0x2002, MatchWave::ExactAnchor, None, 1.0, "a2".into());
+            if with_caller2 {
+                s.try_commit(0x1020, 0x2020, MatchWave::ExactAnchor, None, 1.0, "c2".into());
+            }
+            if with_callee {
+                s.try_commit(0x1030, 0x2030, MatchWave::ExactAnchor, None, 1.0, "k".into());
+            }
+            s
+        };
+
+        let build_rel = |base: u32, with_caller2: bool, with_callee: bool| {
+            let mut r = empty_relational();
+            // Caller 1 calls target in two separate gaps split by anchor 1.
+            let seq = vec![base + 0x10, base + 0x01, base + 0x10, base + 0x02].into_boxed_slice();
+            r.call_seq.insert(base, seq);
+            r.callees.insert(base, vec![(base + 0x01, CallKind::DirectCall), (base + 0x02, CallKind::DirectCall), (base + 0x10, CallKind::DirectCall)]);
+            r.callers.entry(base + 0x10).or_default().push((base, CallKind::DirectCall));
+            if with_caller2 {
+                r.call_seq.insert(base + 0x20, vec![base + 0x10, base + 0x01].into_boxed_slice());
+                r.callees.insert(base + 0x20, vec![(base + 0x01, CallKind::DirectCall), (base + 0x10, CallKind::DirectCall)]);
+                r.callers.entry(base + 0x10).or_default().push((base + 0x20, CallKind::DirectCall));
+            }
+            if with_callee {
+                r.callees.insert(base + 0x10, vec![(base + 0x30, CallKind::DirectCall)]);
+                r.callers.insert(base + 0x30, vec![(base + 0x10, CallKind::DirectCall)]);
+            }
+            for v in r.callers.values_mut() {
+                v.sort_unstable();
+                v.dedup();
+            }
+            for v in r.callees.values_mut() {
+                v.sort_unstable();
+                v.dedup();
+            }
+            r
+        };
+
+        // 1 caller emitting duplicate (0x1010, 0x2010) votes across 2 gaps, no matched callee -> 0.80
+        let (or1, nr1) = (build_rel(0x1000, false, false), build_rel(0x2000, false, false));
+        let (ov1, nv1) = (make_view(&old_f, &or1, &rtti, &thunks), make_view(&new_f, &nr1, &rtti, &thunks));
+        let mut s1 = build_state(false, false);
+        assert_eq!(call_order_votes(&or1.call_seq[&0x1000], &nr1.call_seq[&0x2000], &ov1, &nv1, &idf, &s1), vec![(0x1010, 0x2010)]);
+        assert_eq!(match_by_call_order(&ov1, &nv1, &idf, &mut s1), 1);
+        assert_eq!(s1.old_to_new[&0x1010].confidence, 0.80);
+
+        // 2 distinct agreeing callers, no matched callee -> >= 0.90
+        let (or2, nr2) = (build_rel(0x1000, true, false), build_rel(0x2000, true, false));
+        let (ov2, nv2) = (make_view(&old_f, &or2, &rtti, &thunks), make_view(&new_f, &nr2, &rtti, &thunks));
+        let mut s2 = build_state(true, false);
+        assert_eq!(match_by_call_order(&ov2, &nv2, &idf, &mut s2), 1);
+        assert!(s2.old_to_new[&0x1010].confidence >= 0.90);
+
+        // 1 caller with a matched callee -> >= 0.90
+        let (or3, nr3) = (build_rel(0x1000, false, true), build_rel(0x2000, false, true));
+        let (ov3, nv3) = (make_view(&old_f, &or3, &rtti, &thunks), make_view(&new_f, &nr3, &rtti, &thunks));
+        let mut s3 = build_state(false, true);
+        assert_eq!(match_by_call_order(&ov3, &nv3, &idf, &mut s3), 1);
+        assert!(s3.old_to_new[&0x1010].confidence >= 0.90);
+    }
+
+    #[test]
+    fn address_order_caps_confidence_for_single_caller_and_unmatched_callee() {
+        let thunks = new_u32_map(0);
+        let rtti = empty_rtti();
+        let make_feats = |base: u32| {
+            let mut list = vec![
+                dummy_feature(base, 4, 16, 0x1001),        // anchor / caller 1
+                dummy_feature(base + 0x10, 4, 16, 0x2000), // target in gap
+                dummy_feature(base + 0x20, 4, 16, 0x1002), // anchor / caller 2
+                dummy_feature(base + 0x30, 4, 16, 0x3000), // callee of target
+            ];
+            for f in &mut list {
+                f.shape_hash = f.masked_hash;
+            }
+            make_binary_features(list)
+        };
+        let old_f = make_feats(0x1000);
+        let new_f = make_feats(0x2000);
+        let idf = IdfTable::build(&old_f, &new_f);
+
+        let run_case = |callers_per_side: &[(u32, CallKind)], with_callee_matched: bool| {
+            let build_rel = |base: u32| {
+                let mut r = empty_relational();
+                r.callers.insert(
+                    base + 0x10,
+                    callers_per_side.iter().map(|&(off, k)| (base + off, k)).collect(),
+                );
+                for &(off, k) in callers_per_side {
+                    r.callees.entry(base + off).or_default().push((base + 0x10, k));
+                }
+                r.callees.insert(base + 0x10, vec![(base + 0x30, CallKind::DirectCall)]);
+                r.callers.insert(base + 0x30, vec![(base + 0x10, CallKind::DirectCall)]);
+                for v in r.callers.values_mut() {
+                    v.sort_unstable();
+                    v.dedup();
+                }
+                for v in r.callees.values_mut() {
+                    v.sort_unstable();
+                    v.dedup();
+                }
+                r
+            };
+            let (or, nr) = (build_rel(0x1000), build_rel(0x2000));
+            let (ov, nv) = (make_view(&old_f, &or, &rtti, &thunks), make_view(&new_f, &nr, &rtti, &thunks));
+            let mut s = MatchState::new(6);
+            s.try_commit(0x1000, 0x2000, MatchWave::ExactAnchor, None, 1.0, "a1".into());
+            s.try_commit(0x1020, 0x2020, MatchWave::ExactAnchor, None, 1.0, "a2".into());
+            if with_callee_matched {
+                s.try_commit(0x1030, 0x2030, MatchWave::ExactAnchor, None, 1.0, "k".into());
+            }
+            assert_eq!(match_by_address_order(&ov, &nv, &idf, &mut s), 1);
+            s.old_to_new[&0x1010].confidence
+        };
+
+        // Single caller (even with DirectCall + TailCall) and unmatched callee -> 0.80.
+        assert_eq!(run_case(&[(0x00, CallKind::DirectCall), (0x00, CallKind::TailCall)], false), 0.80);
+        // Zero matched callers, single unmatched same-shape callee -> 0.80.
+        assert_eq!(run_case(&[], false), 0.80);
+        // Two distinct agreeing callers -> 0.90.
+        assert_eq!(run_case(&[(0x00, CallKind::DirectCall), (0x20, CallKind::DirectCall)], false), 0.90);
+        // Zero callers, matched callee -> 0.90.
+        assert_eq!(run_case(&[], true), 0.90);
     }
 }

@@ -3307,8 +3307,74 @@ fn milestone_2b_rosetta_and_seed_map() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn step1b_db_ingest_40mib_bundle_under_96m_ram_cap() {
+    use std::io::{BufWriter, Write};
 
+    let dir = temp_dir("step1b_ingest_96m");
+    let bundle_path = dir.join("synthetic_40mb.callmap.json");
+    let db_path = dir.join("synthetic_40mb.sqlite3");
+    let edge_count: usize = 330_000;
 
+    {
+        let file = fs::File::create(&bundle_path).expect("create synthetic bundle");
+        let mut w = BufWriter::with_capacity(64 * 1024, file);
+        write!(
+            w,
+            "{{\"schema\":\"callmap.v1\",\"binary_name\":\"synthetic_40mb.dll\",\"image_base\":5368709120,\
+             \"pe_summary\":{{\"image_base\":5368709120,\"function_count\":1}},\
+             \"graph_summary\":{{\"function_count\":1,\"call_edge_count\":{edge_count},\"indirect_call_count\":0}},\
+             \"rtti_summary\":{{\"class_count\":0,\"vtable_count\":0,\"vcall_count\":0}},\
+             \"symbols\":{{\"0x1000\":\"main_entry\"}},\
+             \"functions\":[{{\"primary_rva\":4096,\"name\":\"main_entry\",\"chunks\":[{{\"start\":4096,\"end\":4224}}],\"size_bytes\":128,\"insn_count\":32,\"is_leaf_inferred\":false,\"is_thunk\":false,\"has_cold_chunks\":false,\"icf_group_id\":null,\"prolog_size\":8,\"stack_alloc_bytes\":32,\"has_ehandler\":false,\"eh_kind\":\"None\",\"callers_count\":0,\"callees_count\":{edge_count},\"strings\":[]}}],\
+             \"call_edges\":["
+        )
+        .expect("write bundle header");
 
+        for i in 0..edge_count {
+            if i > 0 {
+                w.write_all(b",").expect("write comma");
+            }
+            let site = 4100u32 + (i as u32 % 120);
+            let callee = 8192u32 + (i as u32 % 64) * 16;
+            write!(
+                w,
+                "{{\"caller_rva\":4096,\"site_rva\":{site},\"raw_target_rva\":{callee},\"callee_rva\":{callee},\"kind\":\"DirectCall\",\"via_thunk\":false,\"import\":null}}"
+            )
+            .expect("write call_edge");
+        }
 
+        w.write_all(
+            b"],\"indirect_calls\":[],\"classes\":[],\"vtables\":[],\"vcall_resolutions\":[],\"hook_audits\":[]}",
+        )
+        .expect("write bundle footer");
+        w.flush().expect("flush synthetic bundle");
+    }
 
+    let size_bytes = fs::metadata(&bundle_path).expect("bundle metadata").len();
+    assert!(
+        size_bytes >= 38 * 1024 * 1024,
+        "expected ~40 MiB synthetic bundle, got {size_bytes} bytes"
+    );
+
+    let out = run_cli([
+        "--low-ram",
+        "--max-ram",
+        "96M",
+        "db",
+        "ingest",
+        bundle_path.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+        "--json",
+    ]);
+    let ingested = assert_json_ok(&out, "db ingest 40 MiB under --low-ram --max-ram 96M");
+    assert_eq!(ingested["schema"].as_str(), Some(CALLMAP_SCHEMA_V1));
+    assert_eq!(
+        ingested["counts"]["call_edges"].as_u64(),
+        Some(edge_count as u64)
+    );
+    assert_eq!(ingested["counts"]["functions"].as_u64(), Some(1));
+
+    let _ = fs::remove_dir_all(&dir);
+}

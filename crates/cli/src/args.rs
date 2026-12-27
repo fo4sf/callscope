@@ -377,6 +377,8 @@ pub struct DumpArgs {
     pub max_insns: Option<usize>,
     pub force_packed: bool,
     pub timeout_ms: u64,
+    pub max_timeout_ms: u64,
+    pub fixed_timeout: bool,
     pub workers: Option<usize>,
     pub recycle_after: usize,
     pub worker: Option<PathBuf>,
@@ -2123,6 +2125,8 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
     let mut max_insns: Option<usize> = None;
     let mut force_packed = false;
     let mut timeout_ms = 15_000u64;
+    let mut max_timeout_ms = 120_000u64;
+    let mut fixed_timeout = false;
     let mut workers: Option<usize> = None;
     let mut recycle_after = 500usize;
     let mut worker: Option<PathBuf> = None;
@@ -2170,6 +2174,21 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
                         return Err("`--timeout-ms` must be greater than 0".to_string());
                     }
                 }
+                "--max-timeout-ms" => {
+                    let v = cur.take_value("--max-timeout-ms", inline)?;
+                    max_timeout_ms = v
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid integer `{v}` for `--max-timeout-ms`"))?;
+                    if max_timeout_ms == 0 {
+                        return Err("`--max-timeout-ms` must be greater than 0".to_string());
+                    }
+                }
+                "--fixed-timeout" => {
+                    if inline.is_some() {
+                        return Err("`--fixed-timeout` does not accept a value".to_string());
+                    }
+                    fixed_timeout = true;
+                }
                 "--workers" => {
                     let v = cur.take_value("--workers", inline)?;
                     let n = parse_usize_auto(&v, "--workers")?;
@@ -2216,7 +2235,7 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
 
     if pos.is_empty() || (pos.len() == 1 && !all && filter.is_none()) {
         return Err(
-            "usage: callscope dump <pe> (<target...> | --all | --filter <pat>) [--mode asm|c|both] [--raw-bytes] [--max-insns N] [--force-packed] [--timeout-ms MS] [--workers N] [--recycle-after N] [--worker <path>] [--sleigh-dir <dir>] [--discover] [--limit N]"
+            "usage: callscope dump <pe> (<target...> | --all | --filter <pat>) [--mode asm|c|both] [--raw-bytes] [--max-insns N] [--force-packed] [--timeout-ms MS] [--max-timeout-ms MS] [--fixed-timeout] [--workers N] [--recycle-after N] [--worker <path>] [--sleigh-dir <dir>] [--discover] [--limit N]"
                 .to_string(),
         );
     }
@@ -2229,6 +2248,8 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
         max_insns,
         force_packed,
         timeout_ms,
+        max_timeout_ms,
+        fixed_timeout,
         workers,
         recycle_after,
         worker,
@@ -2584,7 +2605,9 @@ Options:
   --raw-bytes              Include hex instruction bytes in asm output
   --max-insns <N>          Cap emitted asm instructions per function
   --force-packed           Override fail-closed packed/high-entropy section refusal
-  --timeout-ms <ms>        Per-function decompiler timeout (default: 15000)
+  --timeout-ms <ms>        Base per-function decompiler timeout (default: 15000)
+  --max-timeout-ms <ms>    Ceiling for size-scaled decompiler timeout (default: 120000)
+  --fixed-timeout          Disable size-scaled timeout; always use --timeout-ms
   --workers <N>            Worker process count (default: auto from RAM & cores)
   --recycle-after <N>      Recycle each worker after N functions (default: 500; 0 disables)
   --worker <path>          Explicit path to callscope-decomp executable
@@ -2777,5 +2800,52 @@ mod tests {
         assert!(parse_args(["sig", "a.dll", "foo", "--scan", "48 83"]).is_err());
         assert!(parse_args(["addrlib-check", "a.dll", "v.bin", "--cpp-out", "g.hpp"]).is_err());
         assert!(parse_args(["export", "a.dll"]).is_err());
+    }
+
+    #[test]
+    fn parses_dump_adaptive_timeout_flags() {
+        match parse_args(["dump", "a.dll", "--all"]).unwrap() {
+            CliAction::Run { command, .. } => match *command {
+                Command::Dump(d) => {
+                    assert_eq!(d.timeout_ms, 15_000);
+                    assert_eq!(d.max_timeout_ms, 120_000);
+                    assert!(!d.fixed_timeout);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_args([
+            "dump",
+            "a.dll",
+            "--all",
+            "--max-timeout-ms",
+            "90000",
+            "--fixed-timeout",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::Dump(d) => {
+                    assert_eq!(d.max_timeout_ms, 90_000);
+                    assert!(d.fixed_timeout);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_args(["dump", "a.dll", "--all", "--max-timeout-ms=45000"]).unwrap() {
+            CliAction::Run { command, .. } => match *command {
+                Command::Dump(d) => assert_eq!(d.max_timeout_ms, 45_000),
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        assert!(parse_args(["dump", "a.dll", "--all", "--max-timeout-ms", "0"]).is_err());
+        assert!(parse_args(["dump", "a.dll", "--all", "--max-timeout-ms", "abc"]).is_err());
+        assert!(parse_args(["dump", "a.dll", "--all", "--fixed-timeout=1"]).is_err());
     }
 }

@@ -8287,6 +8287,8 @@ fn cmd_dump(
     let mut pool_cfg = DecompPoolConfig::new(worker_bin);
     pool_cfg.workers = args.workers;
     pool_cfg.timeout_ms = args.timeout_ms;
+    pool_cfg.max_timeout_ms = args.max_timeout_ms;
+    pool_cfg.adaptive_timeout = !args.fixed_timeout;
     pool_cfg.recycle_after = args.recycle_after;
     pool_cfg.force_packed = args.force_packed;
 

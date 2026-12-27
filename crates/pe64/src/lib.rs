@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -305,6 +306,10 @@ pub struct Pe64 {
     rf_prefix_max_end: Vec<u32>,
     chunk_index: Vec<(AddrRange, usize)>,
     chunk_prefix_max_end: Vec<u32>,
+    section_entropies: Vec<OnceLock<f64>>,
+    section_packed: Vec<OnceLock<Option<String>>>,
+    #[cfg(test)]
+    entropy_computes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Pe64 {
@@ -438,6 +443,10 @@ impl Pe64 {
             });
         }
 
+        let section_count = sections.len();
+        let section_entropies = (0..section_count).map(|_| OnceLock::new()).collect();
+        let section_packed = (0..section_count).map(|_| OnceLock::new()).collect();
+
         let mut pe = Self {
             bytes,
             image_base,
@@ -466,6 +475,10 @@ impl Pe64 {
             rf_prefix_max_end: Vec::new(),
             chunk_index: Vec::new(),
             chunk_prefix_max_end: Vec::new(),
+            section_entropies,
+            section_packed,
+            #[cfg(test)]
+            entropy_computes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         // Parse directories in dependency order:
@@ -669,10 +682,23 @@ impl Pe64 {
         sha256_hex(&self.bytes)
     }
 
-    /// Return `Some(reason)` if `sec` matches a known wrapper/packer section name OR is an
-    /// executable section with high entropy (`>= HIGH_ENTROPY_THRESHOLD` over at least
-    /// `MIN_ENTROPY_WARN_BYTES` bytes).
-    pub fn is_section_likely_packed(&self, sec: &SectionInfo) -> Option<String> {
+    fn section_index(&self, sec: &SectionInfo) -> Option<usize> {
+        let idx = self
+            .sections
+            .iter()
+            .position(|s| std::ptr::eq(s, sec))
+            .or_else(|| self.sections.iter().position(|s| s == sec))?;
+        (idx < self.section_entropies.len() && idx < self.section_packed.len()).then_some(idx)
+    }
+
+    fn compute_section_entropy(&self, raw: &[u8]) -> f64 {
+        #[cfg(test)]
+        self.entropy_computes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        shannon_entropy(raw)
+    }
+
+    fn compute_section_packed(&self, sec: &SectionInfo) -> Option<String> {
         if let Some(hint) = known_packer_section_hint(&sec.name) {
             return Some(format!(
                 "section `{}` matches a common wrapper/packer signature ({hint})",
@@ -681,7 +707,7 @@ impl Pe64 {
         }
         let raw = self.section_bytes(sec);
         if sec.is_exec() && raw.len() >= MIN_ENTROPY_WARN_BYTES {
-            let ent = shannon_entropy(raw);
+            let ent = self.section_entropy(sec);
             if ent >= HIGH_ENTROPY_THRESHOLD {
                 return Some(format!(
                     "executable section `{}` has high entropy ({ent:.2} bits/byte >= {HIGH_ENTROPY_THRESHOLD:.2})",
@@ -692,9 +718,38 @@ impl Pe64 {
         None
     }
 
+    /// Return `Some(reason)` if `self.sections[idx]` matches a known wrapper/packer section name
+    /// OR is an executable section with high entropy (`>= HIGH_ENTROPY_THRESHOLD` over at least
+    /// `MIN_ENTROPY_WARN_BYTES` bytes). Results are lazily cached per section so repeated
+    /// unpacked-section checks allocate nothing.
+    ///
+    /// Returns `None` if `idx` is out of bounds for `self.sections` or the internal cache (e.g. if
+    /// `pub sections` was mutated after parsing).
+    pub fn is_section_packed_at(&self, idx: usize) -> Option<&str> {
+        let sec = self.sections.get(idx)?;
+        let cell = self.section_packed.get(idx)?;
+        cell.get_or_init(|| self.compute_section_packed(sec))
+            .as_deref()
+    }
+
+    /// Return `Some(reason)` if `sec` matches a known wrapper/packer section name OR is an
+    /// executable section with high entropy (`>= HIGH_ENTROPY_THRESHOLD` over at least
+    /// `MIN_ENTROPY_WARN_BYTES` bytes).
+    pub fn is_section_likely_packed(&self, sec: &SectionInfo) -> Option<String> {
+        if let Some(idx) = self.section_index(sec) {
+            return self.is_section_packed_at(idx).map(str::to_owned);
+        }
+        self.compute_section_packed(sec)
+    }
+
     /// Return the base-2 Shannon entropy (bits/byte, `0.0..=8.0`) of `sec`'s file-backed bytes.
     pub fn section_entropy(&self, sec: &SectionInfo) -> f64 {
-        shannon_entropy(self.section_bytes(sec))
+        if let Some(idx) = self.section_index(sec) {
+            let cached_sec = &self.sections[idx];
+            return *self.section_entropies[idx]
+                .get_or_init(|| self.compute_section_entropy(self.section_bytes(cached_sec)));
+        }
+        self.compute_section_entropy(self.section_bytes(sec))
     }
 
     /// Return the highest Shannon entropy across all non-empty executable sections (or `0.0`).
@@ -719,7 +774,7 @@ impl Pe64 {
         for sec in &self.sections {
             let raw = self.section_bytes(sec);
             if sec.is_exec() && raw.len() >= MIN_ENTROPY_WARN_BYTES {
-                let ent = shannon_entropy(raw);
+                let ent = self.section_entropy(sec);
                 if ent >= HIGH_ENTROPY_THRESHOLD && raw.len() < exec_bytes / 20 {
                     // E.g. the SteamStub `.bind` loader next to a large, readable `.text`.
                     warnings.push(format!(
@@ -797,9 +852,15 @@ impl Pe64 {
         self.image_base.wrapping_add(rva as u64)
     }
 
+    /// Find the index in `self.sections` whose virtual range contains `rva`.
+    pub fn section_index_of_rva(&self, rva: u32) -> Option<usize> {
+        self.sections.iter().position(|s| s.contains_rva(rva))
+    }
+
     /// Find the section whose virtual range contains `rva`.
     pub fn section_of_rva(&self, rva: u32) -> Option<&SectionInfo> {
-        self.sections.iter().find(|s| s.contains_rva(rva))
+        self.section_index_of_rva(rva)
+            .map(|idx| &self.sections[idx])
     }
 
     /// Find the first section matching `name` exactly (e.g. `".text"`, `".rdata"`).
@@ -2500,5 +2561,148 @@ mod tests {
         assert!(pe.is_section_likely_packed(pe.section_of_rva(0x1000).unwrap()).is_none());
         assert!(pe.is_section_likely_packed(pe.section_of_rva(0x3000).unwrap()).is_some());
         assert!(pe.is_section_likely_packed(pe.section_of_rva(0x5000).unwrap()).is_some());
+    }
+
+    #[test]
+    fn entropy_cached_once_per_section_and_traits_preserved() {
+        use std::sync::atomic::Ordering;
+
+        fn assert_traits<T: fmt::Debug + Clone + Send + Sync>() {}
+        assert_traits::<Pe64>();
+
+        let mut b = SyntheticPeBuilder::new();
+        b.add_section(
+            ".text",
+            0x1000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            vec![0x90u8; 0x2000],
+        );
+        let mut seed = 0xDEAD_BEEF_CAFE_BABEu64;
+        let high_ent: Vec<u8> = (0..0x2000)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 56) as u8
+            })
+            .collect();
+        b.add_section(
+            ".enc",
+            0x3000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            high_ent,
+        );
+        b.add_section(
+            ".bind",
+            0x5000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            vec![0xC3u8; 0x200],
+        );
+
+        let pe = Pe64::from_bytes(b.build()).expect("synthetic PE");
+        let text = &pe.sections[0];
+        let enc = &pe.sections[1];
+        let bind = &pe.sections[2];
+        let text_clone = text.clone();
+        let enc_clone = enc.clone();
+        let bind_clone = bind.clone();
+
+        for _ in 0..1_000 {
+            assert!(pe.is_section_likely_packed(text).is_none());
+            assert!(pe.is_section_likely_packed(&text_clone).is_none());
+            assert_eq!(pe.section_entropy(text), pe.section_entropy(&text_clone));
+            assert_eq!(pe.section_entropy(enc), pe.section_entropy(&enc_clone));
+            assert_eq!(pe.section_entropy(bind), pe.section_entropy(&bind_clone));
+            let enc_reason = pe.is_section_likely_packed(enc);
+            assert!(enc_reason.is_some());
+            assert_eq!(enc_reason, pe.is_section_likely_packed(&enc_clone));
+            let bind_reason = pe.is_section_likely_packed(bind);
+            assert!(bind_reason.is_some());
+            assert_eq!(bind_reason, pe.is_section_likely_packed(&bind_clone));
+            assert_eq!(pe.detect_packing_warnings().len(), 2);
+        }
+
+        // Cloned Pe64 preserves initialized caches without recomputing entropy.
+        let pe_clone = pe.clone();
+        assert_eq!(pe_clone.section_entropy(text), pe.section_entropy(text));
+        assert_eq!(
+            pe_clone.is_section_likely_packed(enc),
+            pe.is_section_likely_packed(enc)
+        );
+        assert_eq!(pe_clone.detect_packing_warnings().len(), 2);
+
+        let computes = pe.entropy_computes.load(Ordering::Relaxed);
+        assert_eq!(
+            computes,
+            pe.sections.len(),
+            "expected shannon_entropy to run exactly once per section ({}), ran {computes} times",
+            pe.sections.len()
+        );
+    }
+
+    #[test]
+    fn section_cache_index_and_mutated_sections_safe() {
+        use std::sync::atomic::Ordering;
+
+        let mut b = SyntheticPeBuilder::new();
+        b.add_section(
+            ".text",
+            0x1000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            vec![0x90u8; 0x2000],
+        );
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let high_ent: Vec<u8> = (0..0x2000)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 56) as u8
+            })
+            .collect();
+        b.add_section(
+            ".enc",
+            0x3000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            high_ent,
+        );
+        b.add_section(
+            ".bind",
+            0x5000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            vec![0xC3u8; 0x2000],
+        );
+
+        let mut pe = Pe64::from_bytes(b.build()).expect("synthetic PE");
+        assert_eq!(pe.section_index_of_rva(0x1000), Some(0));
+        assert_eq!(pe.section_index_of_rva(0x3010), Some(1));
+        assert_eq!(pe.section_index_of_rva(0x5000), Some(2));
+        assert_eq!(pe.section_index_of_rva(0x9000), None);
+
+        // Known packer section name short-circuits without computing entropy.
+        assert!(pe
+            .is_section_packed_at(2)
+            .is_some_and(|r| r.contains("SteamStub")));
+        assert_eq!(pe.entropy_computes.load(Ordering::Relaxed), 0);
+
+        assert!(pe.is_section_packed_at(0).is_none());
+        assert!(pe
+            .is_section_packed_at(1)
+            .is_some_and(|r| r.contains("high entropy")));
+        assert!(pe.is_section_packed_at(99).is_none());
+        assert_eq!(pe.entropy_computes.load(Ordering::Relaxed), 2);
+
+        // Mutating pub sections beyond cache length must not panic and keeps is_section_likely_packed fail-closed.
+        let extra = SectionInfo {
+            name: ".bind".to_string(),
+            virtual_address: 0x7000,
+            virtual_size: 0x200,
+            raw_ptr: pe.sections[0].raw_ptr,
+            raw_size: 0x200,
+            characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+        };
+        let extra_idx = pe.sections.len();
+        pe.sections.push(extra);
+        assert!(pe.is_section_packed_at(extra_idx).is_none());
+        let _ = pe.section_entropy(&pe.sections[extra_idx]);
+        assert!(pe
+            .is_section_likely_packed(&pe.sections[extra_idx])
+            .is_some_and(|r| r.contains("SteamStub")));
     }
 }

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read as _};
+use std::io::{self, BufReader, Read as _, Seek as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,7 +18,8 @@ use rtti::{
 };
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{params, Connection, OpenFlags, Transaction};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -788,15 +789,23 @@ fn format_import_display(imp: Option<&ResolvedImport>) -> Option<String> {
     imp.map(ResolvedImport::display_name)
 }
 
-fn format_import_display_json(imp: Option<&Map<String, Value>>) -> Option<String> {
+#[derive(Deserialize)]
+struct RawImport {
+    iat_rva: Option<i64>,
+    dll: Option<String>,
+    name: Option<String>,
+    ordinal: Option<i64>,
+}
+
+fn format_import_display_raw(imp: Option<&RawImport>) -> Option<String> {
     let imp = imp?;
-    let dll = imp.get("dll").and_then(Value::as_str).unwrap_or("");
-    if let Some(name) = imp.get("name").and_then(Value::as_str) {
+    let dll = imp.dll.as_deref().unwrap_or("");
+    if let Some(name) = imp.name.as_deref() {
         if !name.is_empty() {
             return Some(format!("{dll}!{name}"));
         }
     }
-    if let Some(ord) = imp.get("ordinal").and_then(Value::as_i64) {
+    if let Some(ord) = imp.ordinal {
         return Some(format!("{dll}!#{ord}"));
     }
     Some(format!("{dll}!?"))
@@ -834,11 +843,14 @@ fn sort_json_value(val: &Value) -> Value {
     }
 }
 
+/// Inserts a `hook_audits` row and returns `(target_rva, needs_va_fixup)`.
+/// When `image_base` is `None` and `target_va` is absent/null, `target_rva` is written as a
+/// placeholder and `needs_va_fixup` is `true` so the caller updates it once `image_base` is read.
 fn insert_hook_audit_row(
     stmt: &mut rusqlite::CachedStatement<'_>,
-    image_base: u64,
+    image_base: Option<u64>,
     ha: &Value,
-) -> Result<(), DbError> {
+) -> Result<(u64, bool), DbError> {
     let obj = ha
         .as_object()
         .ok_or_else(|| DbError::Message("hook_audit entry must be an object".to_string()))?;
@@ -846,10 +858,12 @@ fn insert_hook_audit_row(
         .get("target_rva")
         .and_then(Value::as_u64)
         .ok_or_else(|| DbError::Message("hook_audit missing integer `target_rva`".to_string()))?;
-    let target_va = obj
-        .get("target_va")
-        .and_then(Value::as_u64)
-        .unwrap_or_else(|| image_base.saturating_add(target_rva));
+    let explicit_target_va = obj.get("target_va").and_then(Value::as_u64);
+    let (target_va, needs_va_fixup) = match (explicit_target_va, image_base) {
+        (Some(va), _) => (va, false),
+        (None, Some(base)) => (base.saturating_add(target_rva), false),
+        (None, None) => (target_rva, true),
+    };
     let func_primary_rva = obj.get("func_primary_rva").and_then(Value::as_i64);
     let is_mid_function = obj
         .get("is_mid_function")
@@ -941,7 +955,7 @@ fn insert_hook_audit_row(
         non_std_abi as i64,
         report_json,
     ])?;
-    Ok(())
+    Ok((target_rva, needs_va_fixup))
 }
 
 /// Write a `callmap.sqlite.v1` SQLite cache directly from live analysis structures,
@@ -1337,7 +1351,7 @@ pub fn write_cache_db_direct(
             )?;
             for ha in hook_audits {
                 let val = serde_json::to_value(ha)?;
-                insert_hook_audit_row(&mut stmt, image_base, &val)?;
+                let _ = insert_hook_audit_row(&mut stmt, Some(image_base), &val)?;
                 counts.hook_audits += 1;
             }
         }
@@ -1360,96 +1374,1235 @@ pub fn write_cache_db_direct(
     })
 }
 
-fn require_obj_field<'a>(obj: &'a Map<String, Value>, field: &str) -> Result<&'a Value, DbError> {
-    obj.get(field).ok_or_else(|| {
-        DbError::Message(format!(
-            "incomplete callmap.v1 bundle: missing required field `{field}`"
-        ))
-    })
+#[derive(Deserialize)]
+struct RawFunction {
+    primary_rva: Option<u64>,
+    name: Option<String>,
+    chunks: Option<Vec<Value>>,
+    size_bytes: Option<i64>,
+    insn_count: Option<i64>,
+    is_leaf_inferred: Option<bool>,
+    is_thunk: Option<bool>,
+    has_cold_chunks: Option<bool>,
+    icf_group_id: Option<i64>,
+    prolog_size: Option<i64>,
+    stack_alloc_bytes: Option<i64>,
+    has_ehandler: Option<bool>,
+    eh_kind: Option<String>,
+    callers_count: Option<i64>,
+    callees_count: Option<i64>,
+    provenance: Option<String>,
+    strings: Option<Vec<Option<String>>>,
 }
 
-fn validate_bundle_header(obj: &Map<String, Value>) -> Result<(String, String, u64), DbError> {
-    let schema = obj
-        .get("schema")
-        .and_then(Value::as_str)
-        .ok_or_else(|| DbError::Message("unsupported bundle schema (expected `callmap.v1`)".to_string()))?;
-    if schema != CALLMAP_SCHEMA_V1 {
-        return Err(DbError::Message(format!(
-            "unsupported bundle schema `{schema}` (expected `{CALLMAP_SCHEMA_V1}`)"
-        )));
-    }
-    let binary_name = require_obj_field(obj, "binary_name")?
-        .as_str()
-        .ok_or_else(|| DbError::Message("invalid callmap.v1 bundle: field `binary_name` must be a string".to_string()))?
-        .to_string();
-    if !require_obj_field(obj, "pe_summary")?.is_object() {
-        return Err(DbError::Message("invalid callmap.v1 bundle: field `pe_summary` must be an object".to_string()));
-    }
-    let image_base = require_obj_field(obj, "image_base")?
-        .as_u64()
-        .ok_or_else(|| DbError::Message("invalid callmap.v1 bundle: field `image_base` must be an integer".to_string()))?;
-    if !require_obj_field(obj, "graph_summary")?.is_object() {
-        return Err(DbError::Message("invalid callmap.v1 bundle: field `graph_summary` must be an object".to_string()));
-    }
-    if !require_obj_field(obj, "rtti_summary")?.is_object() {
-        return Err(DbError::Message("invalid callmap.v1 bundle: field `rtti_summary` must be an object".to_string()));
-    }
-    for list_field in [
-        "functions",
-        "call_edges",
-        "indirect_calls",
-        "classes",
-        "vtables",
-        "vcall_resolutions",
-    ] {
-        if !require_obj_field(obj, list_field)?.is_array() {
-            return Err(DbError::Message(format!(
-                "invalid callmap.v1 bundle: field `{list_field}` must be an array"
-            )));
-        }
-    }
-    if let Some(sym) = obj.get("symbols") {
-        if !sym.is_null() && !sym.is_object() {
-            return Err(DbError::Message("invalid callmap.v1 bundle: field `symbols` must be an object".to_string()));
-        }
-    }
-    if let Some(ha) = obj.get("hook_audits") {
-        if !ha.is_null() && !ha.is_array() {
-            return Err(DbError::Message("invalid callmap.v1 bundle: field `hook_audits` must be an array".to_string()));
+#[derive(Deserialize)]
+struct RawCallEdge {
+    caller_rva: Option<i64>,
+    site_rva: Option<i64>,
+    raw_target_rva: Option<i64>,
+    callee_rva: Option<i64>,
+    kind: Option<String>,
+    via_thunk: Option<bool>,
+    import: Option<RawImport>,
+}
+
+#[derive(Deserialize)]
+struct RawIndirectCall {
+    caller_rva: Option<i64>,
+    site_rva: Option<i64>,
+    kind: Option<String>,
+    base_reg: Option<String>,
+    slot_offset: Option<i64>,
+    rip_target: Option<i64>,
+    is_tail: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RawVtableSlot {
+    index: Option<i64>,
+    byte_offset: Option<i64>,
+    func_rva: Option<i64>,
+    is_pure_stub: Option<bool>,
+    adjustor_delta: Option<i64>,
+    resolved_target_rva: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct RawVtable {
+    vtable_rva: Option<i64>,
+    class_name: Option<String>,
+    mangled_class_name: Option<String>,
+    col_rva: Option<i64>,
+    subobject_offset: Option<i64>,
+    cd_offset: Option<i64>,
+    is_primary: Option<bool>,
+    base_subobject: Option<String>,
+    slots: Option<Vec<RawVtableSlot>>,
+}
+
+#[derive(Deserialize)]
+struct RawNarrowedRoot {
+    class_name: Option<String>,
+    subobject_offset: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RawVcallResolution {
+    site_rva: Option<i64>,
+    caller_rva: Option<i64>,
+    slot_offset: Option<i64>,
+    slot_index: Option<i64>,
+    base_reg: Option<String>,
+    is_tail: Option<bool>,
+    confidence: Option<String>,
+    narrowed_class: Option<String>,
+    narrowed_classes: Option<Vec<Option<String>>>,
+    narrowed_roots: Option<Vec<Option<RawNarrowedRoot>>>,
+    total_candidate_count: Option<u64>,
+    candidates_truncated: Option<bool>,
+    candidates: Option<Vec<Value>>,
+}
+
+struct IngestState<'tx, 'conn, 'g> {
+    tx: &'tx Transaction<'conn>,
+    guard: Option<&'g MemoryGuard>,
+    tmp_path: &'g Path,
+    db_path: &'g Path,
+    abort_err: Option<DbError>,
+    seen_keys: HashSet<String>,
+    schema: Option<String>,
+    binary_name: Option<String>,
+    image_base: Option<u64>,
+    declared_functions: Option<u64>,
+    declared_call_edges: Option<u64>,
+    declared_indirect_calls: Option<u64>,
+    declared_classes: Option<u64>,
+    declared_vtables: Option<u64>,
+    declared_vcalls: Option<u64>,
+    top_vtables_seen: bool,
+    top_vtable_count: u64,
+    classes_had_embedded_vtables: bool,
+    pending_hook_va: HashSet<u64>,
+    counts: CacheTableCounts,
+    rows_since_check: usize,
+}
+
+impl<'tx, 'conn, 'g> IngestState<'tx, 'conn, 'g> {
+    fn new(
+        tx: &'tx Transaction<'conn>,
+        guard: Option<&'g MemoryGuard>,
+        tmp_path: &'g Path,
+        db_path: &'g Path,
+    ) -> Self {
+        Self {
+            tx,
+            guard,
+            tmp_path,
+            db_path,
+            abort_err: None,
+            seen_keys: HashSet::new(),
+            schema: None,
+            binary_name: None,
+            image_base: None,
+            declared_functions: None,
+            declared_call_edges: None,
+            declared_indirect_calls: None,
+            declared_classes: None,
+            declared_vtables: None,
+            declared_vcalls: None,
+            top_vtables_seen: false,
+            top_vtable_count: 0,
+            classes_had_embedded_vtables: false,
+            pending_hook_va: HashSet::new(),
+            counts: CacheTableCounts::default(),
+            rows_since_check: 0,
         }
     }
 
-    let checks = [
-        ("graph_summary", "function_count", "functions"),
-        ("graph_summary", "call_edge_count", "call_edges"),
-        ("graph_summary", "indirect_call_count", "indirect_calls"),
-        ("rtti_summary", "class_count", "classes"),
-        ("rtti_summary", "vtable_count", "vtables"),
-        ("rtti_summary", "vcall_count", "vcall_resolutions"),
-    ];
-    for (summary_name, count_key, list_key) in checks {
-        let summary_obj = obj[summary_name].as_object().expect("validated object");
-        let declared = summary_obj
-            .get(count_key)
-            .and_then(Value::as_u64)
-            .ok_or_else(|| {
-                DbError::Message(format!(
-                    "invalid callmap.v1 bundle: missing or invalid `{summary_name}.{count_key}`"
-                ))
-            })?;
-        let actual = obj[list_key].as_array().expect("validated array").len() as u64;
-        if actual != declared {
-            return Err(DbError::Message(format!(
-                "inconsistent callmap.v1 bundle: {summary_name}.{count_key}={declared} but list contains {actual} item(s)"
-            )));
+    fn fail<E: de::Error>(&mut self, err: DbError) -> E {
+        let msg = err.to_string();
+        if self.abort_err.is_none() {
+            self.abort_err = Some(err);
+        }
+        E::custom(msg)
+    }
+
+    fn maybe_check_guard(&mut self, stage: &str) -> Result<(), DbError> {
+        self.rows_since_check += 1;
+        if self.rows_since_check >= GUARD_ROW_INTERVAL {
+            self.rows_since_check = 0;
+            check_bulk_guard(self.guard, self.tmp_path, self.db_path, stage)?;
+        }
+        Ok(())
+    }
+
+    fn insert_meta(&mut self, key: &str, value: &str) -> Result<(), DbError> {
+        let mut stmt = self
+            .tx
+            .prepare_cached("INSERT INTO meta(key, value) VALUES (?, ?)")?;
+        stmt.execute(params![key, value])?;
+        Ok(())
+    }
+
+    fn insert_vtable(&mut self, vt: RawVtable, count_top_level: bool) -> Result<(), DbError> {
+        let vtable_rva = vt.vtable_rva.unwrap_or(0);
+        let class_name = vt.class_name.as_deref().unwrap_or("");
+        let mangled_class_name = vt.mangled_class_name.as_deref().unwrap_or("");
+        let col_rva = vt.col_rva.unwrap_or(0);
+        let suboff = vt.subobject_offset.unwrap_or(0);
+        let cd_offset = vt.cd_offset.unwrap_or(0);
+        let is_primary = vt.is_primary.unwrap_or(suboff == 0);
+        let base_subobject = vt.base_subobject.as_deref();
+        let slots = vt.slots.as_deref();
+        let slot_count = slots.map_or(0usize, <[RawVtableSlot]>::len);
+
+        {
+            let mut vt_stmt = self.tx.prepare_cached(
+                "INSERT OR REPLACE INTO vtables(
+                    vtable_rva, class_name, mangled_class_name, col_rva,
+                    subobject_offset, cd_offset, is_primary, base_subobject, slot_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            vt_stmt.execute(params![
+                vtable_rva,
+                class_name,
+                mangled_class_name,
+                col_rva,
+                suboff,
+                cd_offset,
+                is_primary as i64,
+                base_subobject,
+                slot_count as i64,
+            ])?;
+        }
+        self.counts.vtables += 1;
+        if count_top_level {
+            self.top_vtable_count += 1;
+        }
+        self.maybe_check_guard("while ingesting vtables")?;
+
+        if let Some(list) = slots {
+            let mut sl_stmt = self.tx.prepare_cached(
+                "INSERT OR REPLACE INTO vtable_slots(
+                    vtable_rva, slot_index, byte_offset, func_rva, is_pure_stub,
+                    adjustor_delta, resolved_target_rva, class_name,
+                    subobject_offset, is_primary, base_subobject
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )?;
+            for sl in list {
+                let slot_idx = sl.index.unwrap_or(0);
+                let func_rva = sl.func_rva.unwrap_or(0);
+                sl_stmt.execute(params![
+                    vtable_rva,
+                    slot_idx,
+                    sl.byte_offset.unwrap_or(slot_idx * 8),
+                    func_rva,
+                    sl.is_pure_stub.unwrap_or(false) as i64,
+                    sl.adjustor_delta,
+                    sl.resolved_target_rva.unwrap_or(func_rva),
+                    class_name,
+                    suboff,
+                    is_primary as i64,
+                    base_subobject,
+                ])?;
+                self.counts.vtable_slots += 1;
+                self.maybe_check_guard("while ingesting vtables")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct LenientOptString;
+
+impl<'de> DeserializeSeed<'de> for LenientOptString {
+    type Value = Option<String>;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for LenientOptString {
+    type Value = Option<String>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(Some(v.to_string()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        Ok(Some(v))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct CountingSeqSeed;
+
+impl<'de> DeserializeSeed<'de> for CountingSeqSeed {
+    type Value = usize;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CountingSeqSeed {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array or null")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<usize, E> {
+        Ok(0)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<usize, E> {
+        Ok(0)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+        let mut count = 0usize;
+        while seq.next_element::<IgnoredAny>()?.is_some() {
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+struct SymbolsSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for SymbolsSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SymbolsSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an object or null for `symbols`")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut stmt = self
+            .state
+            .tx
+            .prepare_cached("INSERT OR REPLACE INTO symbols(rva, name) VALUES (?, ?)")
+            .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+        while let Some(k) = map.next_key::<String>()? {
+            if let Some(name) = map.next_value_seed(LenientOptString)? {
+                let rva = parse_int_key(&k).map_err(|e| self.state.fail(e))?;
+                stmt.execute(params![rva as i64, name])
+                    .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+                self.state.counts.symbols += 1;
+                self.state
+                    .maybe_check_guard("while ingesting symbols")
+                    .map_err(|e| self.state.fail(e))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct FunctionsSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for FunctionsSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FunctionsSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array for `functions`")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut fn_stmt = self
+            .state
+            .tx
+            .prepare_cached(
+                "INSERT INTO functions(
+                    primary_rva, name, display_name, primary_end, chunk_count, chunks_json,
+                    size_bytes, insn_count, is_leaf_inferred, is_thunk, has_cold_chunks,
+                    icf_group_id, prolog_size, stack_alloc_bytes, has_ehandler, eh_kind,
+                    callers_count, callees_count, provenance
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+        let mut str_stmt = self
+            .state
+            .tx
+            .prepare_cached("INSERT INTO strings(func_rva, value, value_lower) VALUES (?, ?, ?)")
+            .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+
+        while let Some(f) = seq.next_element::<RawFunction>()? {
+            let primary_rva = f
+                .primary_rva
+                .ok_or_else(|| self.state.fail(DbError::Message("function missing `primary_rva`".to_string())))?
+                as u32;
+            let name = f.name.as_deref();
+            let display_name = name
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("sub_{primary_rva:x}"));
+            let chunks = f.chunks.as_deref();
+            let chunk_count = chunks.map_or(0usize, <[Value]>::len);
+            let primary_end = chunks
+                .and_then(|c| c.first())
+                .and_then(Value::as_object)
+                .and_then(|c| c.get("end"))
+                .and_then(Value::as_u64)
+                .unwrap_or(primary_rva as u64);
+            let chunks_json = chunks
+                .map(|c| serde_json::to_string(c).unwrap_or_else(|_| "[]".to_string()))
+                .unwrap_or_else(|| "[]".to_string());
+            let is_leaf_inferred = f.is_leaf_inferred.unwrap_or(false);
+            let provenance = f.provenance.as_deref().unwrap_or(if is_leaf_inferred {
+                "referenced_leaf"
+            } else {
+                "pdata"
+            });
+
+            fn_stmt
+                .execute(params![
+                    primary_rva as i64,
+                    name,
+                    display_name,
+                    primary_end as i64,
+                    chunk_count as i64,
+                    chunks_json,
+                    f.size_bytes.unwrap_or(0),
+                    f.insn_count.unwrap_or(0),
+                    is_leaf_inferred as i64,
+                    f.is_thunk.unwrap_or(false) as i64,
+                    f.has_cold_chunks.unwrap_or(false) as i64,
+                    f.icf_group_id,
+                    f.prolog_size.unwrap_or(0),
+                    f.stack_alloc_bytes.unwrap_or(0),
+                    f.has_ehandler.unwrap_or(false) as i64,
+                    f.eh_kind.as_deref().unwrap_or("None"),
+                    f.callers_count.unwrap_or(0),
+                    f.callees_count.unwrap_or(0),
+                    provenance,
+                ])
+                .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+            self.state.counts.functions += 1;
+            self.state
+                .maybe_check_guard("while ingesting functions")
+                .map_err(|e| self.state.fail(e))?;
+
+            if let Some(strs) = f.strings {
+                for s in strs.into_iter().flatten() {
+                    let lower = s.to_lowercase();
+                    str_stmt
+                        .execute(params![primary_rva as i64, s, lower])
+                        .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+                    self.state.counts.strings += 1;
+                    self.state
+                        .maybe_check_guard("while ingesting functions")
+                        .map_err(|e| self.state.fail(e))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct CallEdgesSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for CallEdgesSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CallEdgesSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array for `call_edges`")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut stmt = self
+            .state
+            .tx
+            .prepare_cached(
+                "INSERT INTO call_edges(
+                    caller_rva, site_rva, raw_target_rva, callee_rva, kind, via_thunk,
+                    import_iat_rva, import_dll, import_name, import_ordinal, import_display
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+
+        while let Some(e) = seq.next_element::<RawCallEdge>()? {
+            let callee_rva = e
+                .callee_rva
+                .ok_or_else(|| self.state.fail(DbError::Message("call_edge missing `callee_rva`".to_string())))?;
+            let imp = e.import.as_ref();
+            stmt.execute(params![
+                e.caller_rva.unwrap_or(0),
+                e.site_rva.unwrap_or(0),
+                e.raw_target_rva.unwrap_or(callee_rva),
+                callee_rva,
+                e.kind.as_deref().unwrap_or("DirectCall"),
+                e.via_thunk.unwrap_or(false) as i64,
+                imp.and_then(|i| i.iat_rva),
+                imp.and_then(|i| i.dll.as_deref()),
+                imp.and_then(|i| i.name.as_deref()),
+                imp.and_then(|i| i.ordinal),
+                format_import_display_raw(imp),
+            ])
+            .map_err(|err| self.state.fail(DbError::Sqlite(err)))?;
+            self.state.counts.call_edges += 1;
+            self.state
+                .maybe_check_guard("while ingesting call_edges")
+                .map_err(|err| self.state.fail(err))?;
+        }
+        Ok(())
+    }
+}
+
+struct IndirectCallsSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for IndirectCallsSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for IndirectCallsSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array for `indirect_calls`")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut stmt = self
+            .state
+            .tx
+            .prepare_cached(
+                "INSERT INTO indirect_calls(
+                    caller_rva, site_rva, kind, base_reg, slot_offset, rip_target, is_tail
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            )
+            .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+
+        while let Some(ic) = seq.next_element::<RawIndirectCall>()? {
+            stmt.execute(params![
+                ic.caller_rva.unwrap_or(0),
+                ic.site_rva.unwrap_or(0),
+                ic.kind.as_deref().unwrap_or("OtherMem"),
+                ic.base_reg.as_deref(),
+                ic.slot_offset,
+                ic.rip_target,
+                ic.is_tail.unwrap_or(false) as i64,
+            ])
+            .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+            self.state.counts.indirect_calls += 1;
+            self.state
+                .maybe_check_guard("while ingesting indirect_calls")
+                .map_err(|e| self.state.fail(e))?;
+        }
+        Ok(())
+    }
+}
+
+struct VtableListSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+    count_top_level: bool,
+    allow_null: bool,
+}
+
+impl<'de> DeserializeSeed<'de> for VtableListSeed<'_, '_, '_, '_> {
+    type Value = usize;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<usize, D::Error> {
+        if self.allow_null {
+            deserializer.deserialize_any(self)
+        } else {
+            deserializer.deserialize_seq(self)
+        }
+    }
+}
+
+impl<'de> Visitor<'de> for VtableListSeed<'_, '_, '_, '_> {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.allow_null {
+            f.write_str("an array or null for `vtables`")
+        } else {
+            f.write_str("an array for `vtables`")
         }
     }
 
-    Ok((schema.to_string(), binary_name, image_base))
+    fn visit_unit<E: de::Error>(self) -> Result<usize, E> {
+        Ok(0)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<usize, E> {
+        Ok(0)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+        let mut count = 0usize;
+        while let Some(vt) = seq.next_element::<RawVtable>()? {
+            self.state
+                .insert_vtable(vt, self.count_top_level)
+                .map_err(|e| self.state.fail(e))?;
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+struct ClassEntrySeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for ClassEntrySeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ClassEntrySeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a class entry object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut demangled_name: Option<String> = None;
+        let mut mangled_name: Option<String> = None;
+        let mut type_descriptor_rva: Option<i64> = None;
+        let mut hierarchy_rva: Option<i64> = None;
+        let mut attributes: Option<u64> = None;
+        let mut direct_bases: Option<Vec<Value>> = None;
+        let mut derived_classes: Option<Vec<Value>> = None;
+        let mut bases: Option<Vec<Value>> = None;
+        let mut ctors: Option<Vec<Value>> = None;
+        let mut dtors: Option<Vec<Value>> = None;
+        let mut vt_count = 0usize;
+
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "demangled_name" => demangled_name = map.next_value()?,
+                "mangled_name" => mangled_name = map.next_value()?,
+                "type_descriptor_rva" => type_descriptor_rva = map.next_value()?,
+                "hierarchy_rva" => hierarchy_rva = map.next_value()?,
+                "attributes" => attributes = map.next_value()?,
+                "direct_bases" => direct_bases = map.next_value()?,
+                "derived_classes" => derived_classes = map.next_value()?,
+                "bases" => bases = map.next_value()?,
+                "ctors" => ctors = map.next_value()?,
+                "dtors" => dtors = map.next_value()?,
+                "vtables" => {
+                    if self.state.top_vtables_seen && self.state.top_vtable_count == 0 {
+                        vt_count = map.next_value_seed(VtableListSeed {
+                            state: self.state,
+                            count_top_level: false,
+                            allow_null: true,
+                        })?;
+                    } else {
+                        vt_count = map.next_value_seed(CountingSeqSeed)?;
+                        if !self.state.top_vtables_seen && vt_count > 0 {
+                            self.state.classes_had_embedded_vtables = true;
+                        }
+                    }
+                }
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+
+        let attrs = attributes.unwrap_or(0) as u32;
+        let direct_bases_json = direct_bases
+            .as_deref()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
+            .unwrap_or_else(|| "[]".to_string());
+        let derived_classes_json = derived_classes
+            .as_deref()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
+            .unwrap_or_else(|| "[]".to_string());
+        let bases_json = bases
+            .as_deref()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
+            .unwrap_or_else(|| "[]".to_string());
+        let ctors_json = ctors
+            .as_deref()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
+            .unwrap_or_else(|| "[]".to_string());
+        let dtors_json = dtors
+            .as_deref()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
+            .unwrap_or_else(|| "[]".to_string());
+
+        let mut stmt = self
+            .state
+            .tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO classes(
+                    demangled_name, mangled_name, type_descriptor_rva, hierarchy_rva,
+                    attributes, has_multiple_inheritance, has_virtual_inheritance,
+                    direct_bases_json, derived_classes_json, bases_json,
+                    ctors_json, dtors_json, vtable_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+        stmt.execute(params![
+            demangled_name.as_deref().unwrap_or(""),
+            mangled_name.as_deref().unwrap_or(""),
+            type_descriptor_rva.unwrap_or(0),
+            hierarchy_rva.unwrap_or(0),
+            attrs as i64,
+            ((attrs & CHD_MULTINH) != 0) as i64,
+            ((attrs & CHD_VIRTINH) != 0) as i64,
+            direct_bases_json,
+            derived_classes_json,
+            bases_json,
+            ctors_json,
+            dtors_json,
+            vt_count as i64,
+        ])
+        .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+        self.state.counts.classes += 1;
+        self.state
+            .maybe_check_guard("while ingesting classes")
+            .map_err(|e| self.state.fail(e))?;
+        Ok(())
+    }
+}
+
+struct ClassesSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for ClassesSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for ClassesSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array for `classes`")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(ClassEntrySeed { state: self.state })?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
+struct VcallResolutionsSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for VcallResolutionsSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for VcallResolutionsSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array for `vcall_resolutions`")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut stmt = self
+            .state
+            .tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO vcall_resolutions(
+                    site_rva, caller_rva, slot_offset, slot_index, base_reg,
+                    is_tail, confidence, narrowed_class, narrowed_classes_json,
+                    narrowed_roots_json, candidate_count, candidates_truncated, candidates_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+
+        while let Some(vc) = seq.next_element::<RawVcallResolution>()? {
+            let cands = vc.candidates.as_deref();
+            let cand_len = cands.map_or(0u64, |c| c.len() as u64);
+            let total_cands = vc.total_candidate_count.unwrap_or(0).max(cand_len);
+            let narrowed_class = vc.narrowed_class.as_deref();
+            let raw_roots: Vec<String> = match vc.narrowed_classes {
+                Some(arr) if !arr.is_empty() => arr.into_iter().flatten().collect(),
+                _ => narrowed_class.map(str::to_string).into_iter().collect(),
+            };
+            let raw_scopes: Vec<NarrowedRootScope> = match vc.narrowed_roots {
+                Some(arr) if !arr.is_empty() => arr
+                    .into_iter()
+                    .flatten()
+                    .map(|s| NarrowedRootScope {
+                        class_name: s.class_name.unwrap_or_default(),
+                        subobject_offset: s.subobject_offset.map(|v| v as u32),
+                    })
+                    .collect(),
+                _ => raw_roots
+                    .iter()
+                    .map(|name| NarrowedRootScope {
+                        class_name: name.clone(),
+                        subobject_offset: None,
+                    })
+                    .collect(),
+            };
+            let cands_json = cands
+                .map(|c| serde_json::to_string(c).unwrap_or_else(|_| "[]".to_string()))
+                .unwrap_or_else(|| "[]".to_string());
+            let roots_json =
+                serde_json::to_string(&raw_roots).map_err(|e| self.state.fail(DbError::Json(e)))?;
+            let scopes_json =
+                serde_json::to_string(&raw_scopes).map_err(|e| self.state.fail(DbError::Json(e)))?;
+
+            stmt.execute(params![
+                vc.site_rva.unwrap_or(0),
+                vc.caller_rva.unwrap_or(0),
+                vc.slot_offset.unwrap_or(0),
+                vc.slot_index.unwrap_or(0),
+                vc.base_reg.as_deref(),
+                vc.is_tail.unwrap_or(false) as i64,
+                vc.confidence.as_deref().unwrap_or("SlotWide"),
+                narrowed_class,
+                roots_json,
+                scopes_json,
+                total_cands as i64,
+                vc.candidates_truncated.unwrap_or(false) as i64,
+                cands_json,
+            ])
+            .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+            self.state.counts.vcall_resolutions += 1;
+            self.state
+                .maybe_check_guard("while ingesting vcall_resolutions")
+                .map_err(|e| self.state.fail(e))?;
+        }
+        Ok(())
+    }
+}
+
+struct HookAuditsSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for HookAuditsSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for HookAuditsSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array or null for `hook_audits`")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        let mut stmt = self
+            .state
+            .tx
+            .prepare_cached(
+                "INSERT OR REPLACE INTO hook_audits(
+                    target_rva, target_va, func_primary_rva, is_mid_function,
+                    overall_verdict, recommended_strategy, export_names_json,
+                    signature_pattern, signature_is_unique, signature_match_count,
+                    detour_5b_verdict, detour_14b_verdict,
+                    reloc_5b_count, reloc_14b_count,
+                    branch_hazard_5b_count, branch_hazard_14b_count,
+                    splits_prolog, has_non_standard_abi, report_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .map_err(|e| self.state.fail(DbError::Sqlite(e)))?;
+
+        while let Some(ha) = seq.next_element::<Value>()? {
+            let (target_rva, needs_va_fixup) =
+                insert_hook_audit_row(&mut stmt, self.state.image_base, &ha)
+                    .map_err(|e| self.state.fail(e))?;
+            if needs_va_fixup {
+                self.state.pending_hook_va.insert(target_rva);
+            } else {
+                self.state.pending_hook_va.remove(&target_rva);
+            }
+            self.state.counts.hook_audits += 1;
+            self.state
+                .maybe_check_guard("while ingesting hook_audits")
+                .map_err(|e| self.state.fail(e))?;
+        }
+        Ok(())
+    }
+}
+
+struct BundleStreamSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for BundleStreamSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for BundleStreamSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a callmap.v1 JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if !self.state.seen_keys.insert(key.clone()) {
+                return Err(self.state.fail(DbError::Message(format!(
+                    "invalid callmap.v1 bundle: duplicate top-level key `{key}`"
+                ))));
+            }
+            match key.as_str() {
+                "schema" => {
+                    let val: Value = map.next_value()?;
+                    let schema = val.as_str().ok_or_else(|| {
+                        self.state.fail(DbError::Message(
+                            "unsupported bundle schema (expected `callmap.v1`)".to_string(),
+                        ))
+                    })?;
+                    if schema != CALLMAP_SCHEMA_V1 {
+                        return Err(self.state.fail(DbError::Message(format!(
+                            "unsupported bundle schema `{schema}` (expected `{CALLMAP_SCHEMA_V1}`)"
+                        ))));
+                    }
+                    self.state.schema = Some(schema.to_string());
+                }
+                "binary_name" => {
+                    let val: Value = map.next_value()?;
+                    let name = val.as_str().ok_or_else(|| {
+                        self.state.fail(DbError::Message(
+                            "invalid callmap.v1 bundle: field `binary_name` must be a string"
+                                .to_string(),
+                        ))
+                    })?;
+                    self.state.binary_name = Some(name.to_string());
+                }
+                "image_base" => {
+                    let val: Value = map.next_value()?;
+                    let base = val.as_u64().ok_or_else(|| {
+                        self.state.fail(DbError::Message(
+                            "invalid callmap.v1 bundle: field `image_base` must be an integer"
+                                .to_string(),
+                        ))
+                    })?;
+                    self.state.image_base = Some(base);
+                }
+                "pe_summary" => {
+                    let val: Value = map.next_value()?;
+                    if !val.is_object() {
+                        return Err(self.state.fail(DbError::Message(
+                            "invalid callmap.v1 bundle: field `pe_summary` must be an object"
+                                .to_string(),
+                        )));
+                    }
+                    // serde_json::Map is backed by BTreeMap (keys are already sorted).
+                    let json = serde_json::to_string(&val)
+                        .map_err(|e| self.state.fail(DbError::Json(e)))?;
+                    self.state
+                        .insert_meta("pe_summary_json", &json)
+                        .map_err(|e| self.state.fail(e))?;
+                }
+                "graph_summary" => {
+                    let val: Value = map.next_value()?;
+                    let obj = val.as_object().ok_or_else(|| {
+                        self.state.fail(DbError::Message(
+                            "invalid callmap.v1 bundle: field `graph_summary` must be an object"
+                                .to_string(),
+                        ))
+                    })?;
+                    let extract = |field: &str| {
+                        obj.get(field).and_then(Value::as_u64).ok_or_else(|| {
+                            DbError::Message(format!(
+                                "invalid callmap.v1 bundle: missing or invalid `graph_summary.{field}`"
+                            ))
+                        })
+                    };
+                    self.state.declared_functions =
+                        Some(extract("function_count").map_err(|e| self.state.fail(e))?);
+                    self.state.declared_call_edges =
+                        Some(extract("call_edge_count").map_err(|e| self.state.fail(e))?);
+                    self.state.declared_indirect_calls =
+                        Some(extract("indirect_call_count").map_err(|e| self.state.fail(e))?);
+                    let json = serde_json::to_string(&val)
+                        .map_err(|e| self.state.fail(DbError::Json(e)))?;
+                    self.state
+                        .insert_meta("graph_summary_json", &json)
+                        .map_err(|e| self.state.fail(e))?;
+                }
+                "rtti_summary" => {
+                    let val: Value = map.next_value()?;
+                    let obj = val.as_object().ok_or_else(|| {
+                        self.state.fail(DbError::Message(
+                            "invalid callmap.v1 bundle: field `rtti_summary` must be an object"
+                                .to_string(),
+                        ))
+                    })?;
+                    let extract = |field: &str| {
+                        obj.get(field).and_then(Value::as_u64).ok_or_else(|| {
+                            DbError::Message(format!(
+                                "invalid callmap.v1 bundle: missing or invalid `rtti_summary.{field}`"
+                            ))
+                        })
+                    };
+                    self.state.declared_classes =
+                        Some(extract("class_count").map_err(|e| self.state.fail(e))?);
+                    self.state.declared_vtables =
+                        Some(extract("vtable_count").map_err(|e| self.state.fail(e))?);
+                    self.state.declared_vcalls =
+                        Some(extract("vcall_count").map_err(|e| self.state.fail(e))?);
+                    let json = serde_json::to_string(&val)
+                        .map_err(|e| self.state.fail(DbError::Json(e)))?;
+                    self.state
+                        .insert_meta("rtti_summary_json", &json)
+                        .map_err(|e| self.state.fail(e))?;
+                }
+                "reloc" | "hook_portfolio" | "unwind" | "merged_trace" | "addrlib_validation"
+                | "contract_report" => {
+                    let val: Value = map.next_value()?;
+                    if !val.is_null() {
+                        let meta_key = format!("{key}_json");
+                        let json = serde_json::to_string(&val)
+                            .map_err(|e| self.state.fail(DbError::Json(e)))?;
+                        self.state
+                            .insert_meta(&meta_key, &json)
+                            .map_err(|e| self.state.fail(e))?;
+                    }
+                }
+                "symbols" => {
+                    map.next_value_seed(SymbolsSeed { state: self.state })?;
+                }
+                "functions" => {
+                    map.next_value_seed(FunctionsSeed { state: self.state })?;
+                }
+                "call_edges" => {
+                    map.next_value_seed(CallEdgesSeed { state: self.state })?;
+                }
+                "indirect_calls" => {
+                    map.next_value_seed(IndirectCallsSeed { state: self.state })?;
+                }
+                "classes" => {
+                    map.next_value_seed(ClassesSeed { state: self.state })?;
+                }
+                "vtables" => {
+                    self.state.top_vtables_seen = true;
+                    map.next_value_seed(VtableListSeed {
+                        state: self.state,
+                        count_top_level: true,
+                        allow_null: false,
+                    })?;
+                }
+                "vcall_resolutions" => {
+                    map.next_value_seed(VcallResolutionsSeed { state: self.state })?;
+                }
+                "hook_audits" => {
+                    map.next_value_seed(HookAuditsSeed { state: self.state })?;
+                }
+                _ => {
+                    let _: IgnoredAny = map.next_value()?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct FallbackClassSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for FallbackClassSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FallbackClassSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a class entry object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "vtables" {
+                map.next_value_seed(VtableListSeed {
+                    state: self.state,
+                    count_top_level: false,
+                    allow_null: true,
+                })?;
+            } else {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct FallbackClassesSeqSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for FallbackClassesSeqSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FallbackClassesSeqSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("an array for `classes`")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq
+            .next_element_seed(FallbackClassSeed { state: self.state })?
+            .is_some()
+        {}
+        Ok(())
+    }
+}
+
+struct FallbackVtablesSeed<'a, 'tx, 'conn, 'g> {
+    state: &'a mut IngestState<'tx, 'conn, 'g>,
+}
+
+impl<'de> DeserializeSeed<'de> for FallbackVtablesSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for FallbackVtablesSeed<'_, '_, '_, '_> {
+    type Value = ();
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a callmap.v1 JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "classes" {
+                map.next_value_seed(FallbackClassesSeqSeed { state: self.state })?;
+            } else {
+                let _: IgnoredAny = map.next_value()?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Ingest a `callmap.v1` JSON bundle into a freshly indexed `callmap.sqlite.v1` SQLite database,
-/// validating schema and all 6 declared summary counts before replacing `db_path` atomically.
+/// streaming top-level arrays directly into SQLite and validating schema and all 6 declared summary
+/// counts before replacing `db_path` atomically.
 pub fn ingest_bundle_json(
     bundle_path: &Path,
     db_path: &Path,
@@ -1462,24 +2615,17 @@ pub fn ingest_bundle_json(
     if let Some(g) = guard {
         g.check("before reading callmap.v1 JSON")?;
     }
-    let file = File::open(bundle_path).map_err(|source| DbError::Io {
+    let mut file = File::open(bundle_path).map_err(|source| DbError::Io {
         path: bundle_path.to_path_buf(),
         source,
     })?;
-    let root: Value = serde_json::from_reader(BufReader::new(file))?;
-    let mut obj = match root {
-        Value::Object(m) => m,
-        _ => return Err(DbError::Message("bundle JSON root must be an object".to_string())),
-    };
-
-    let (schema, binary_name, image_base) = validate_bundle_header(&obj)?;
-    let image_base_hex = format!("0x{image_base:x}");
     let source_bundle = bundle_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("")
         .to_string();
 
+    // Declare tmp_guard before conn so errors drop tx -> conn -> tmp_guard in that order.
     let tmp_guard = TempDbGuard::new(db_path)?;
     check_bulk_guard(guard, tmp_guard.path(), db_path, "before opening SQLite cache")?;
 
@@ -1487,478 +2633,172 @@ pub fn ingest_bundle_json(
     configure_bulk_writer(&conn, low_ram)?;
     conn.execute_batch(SCHEMA_DDL)?;
 
-    let mut counts = CacheTableCounts::default();
-    let mut rows_since_check = 0usize;
-
-    {
+    let (schema, binary_name, image_base, image_base_hex, counts) = {
         let tx = conn.transaction()?;
+        let mut state = IngestState::new(&tx, guard, tmp_guard.path(), db_path);
 
-        // 1. meta
-        {
-            let mut stmt = tx.prepare_cached("INSERT INTO meta(key, value) VALUES (?, ?)")?;
-            let pe_json = canonical_json_string(obj.get("pe_summary").unwrap_or(&Value::Object(Map::new())));
-            let graph_json = canonical_json_string(obj.get("graph_summary").unwrap_or(&Value::Object(Map::new())));
-            let rtti_json = canonical_json_string(obj.get("rtti_summary").unwrap_or(&Value::Object(Map::new())));
-            let meta_rows = [
-                ("cache_schema", SQLITE_CACHE_SCHEMA_V1),
-                ("schema", schema.as_str()),
-                ("binary_name", binary_name.as_str()),
-                ("image_base", &image_base.to_string()),
-                ("image_base_hex", &image_base_hex),
-                ("source_bundle", &source_bundle),
-                ("pe_summary_json", &pe_json),
-                ("graph_summary_json", &graph_json),
-                ("rtti_summary_json", &rtti_json),
-            ];
-            for (k, v) in meta_rows {
-                stmt.execute(params![k, v])?;
-            }
-            for opt_key in [
-                "reloc",
-                "hook_portfolio",
-                "unwind",
-                "merged_trace",
-                "addrlib_validation",
-                "contract_report",
-            ] {
-                if let Some(opt_val) = obj.remove(opt_key) {
-                    if !opt_val.is_null() {
-                        let key = format!("{opt_key}_json");
-                        let val_str = canonical_json_string(&opt_val);
-                        stmt.execute(params![key, val_str])?;
-                    }
-                }
-            }
-        }
-
-        // 2. symbols
-        if let Some(Value::Object(syms)) = obj.remove("symbols") {
-            let mut stmt =
-                tx.prepare_cached("INSERT OR REPLACE INTO symbols(rva, name) VALUES (?, ?)")?;
-            for (k, v) in syms {
-                if let Some(name) = v.as_str() {
-                    stmt.execute(params![parse_int_key(&k)? as i64, name])?;
-                    counts.symbols += 1;
-                    rows_since_check += 1;
-                    if rows_since_check >= GUARD_ROW_INTERVAL {
-                        rows_since_check = 0;
-                        check_bulk_guard(guard, tmp_guard.path(), db_path, "while ingesting symbols")?;
-                    }
-                }
-            }
-        }
-
-        // 3. functions + strings
-        if let Some(Value::Array(functions)) = obj.remove("functions") {
-            let mut fn_stmt = tx.prepare_cached(
-                "INSERT INTO functions(
-                    primary_rva, name, display_name, primary_end, chunk_count, chunks_json,
-                    size_bytes, insn_count, is_leaf_inferred, is_thunk, has_cold_chunks,
-                    icf_group_id, prolog_size, stack_alloc_bytes, has_ehandler, eh_kind,
-                    callers_count, callees_count, provenance
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            let mut str_stmt = tx.prepare_cached(
-                "INSERT INTO strings(func_rva, value, value_lower) VALUES (?, ?, ?)",
-            )?;
-            for fn_val in functions {
-                let f = fn_val
-                    .as_object()
-                    .ok_or_else(|| DbError::Message("function entry must be an object".to_string()))?;
-                let primary_rva = f
-                    .get("primary_rva")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| DbError::Message("function missing `primary_rva`".to_string()))?
-                    as u32;
-                let name = f.get("name").and_then(Value::as_str);
-                let display_name = name
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("sub_{primary_rva:x}"));
-                let chunks = f.get("chunks").and_then(Value::as_array);
-                let chunk_count = chunks.map_or(0usize, Vec::len);
-                let primary_end = chunks
-                    .and_then(|c| c.first())
-                    .and_then(Value::as_object)
-                    .and_then(|c| c.get("end"))
-                    .and_then(Value::as_u64)
-                    .unwrap_or(primary_rva as u64);
-                let chunks_json = f
-                    .get("chunks")
-                    .map(|c| serde_json::to_string(c).unwrap_or_else(|_| "[]".to_string()))
-                    .unwrap_or_else(|| "[]".to_string());
-                let is_leaf_inferred = f
-                    .get("is_leaf_inferred")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let provenance = f
-                    .get("provenance")
-                    .and_then(Value::as_str)
-                    .unwrap_or(if is_leaf_inferred {
-                        "referenced_leaf"
-                    } else {
-                        "pdata"
-                    });
-                fn_stmt.execute(params![
-                    primary_rva as i64,
-                    name,
-                    display_name,
-                    primary_end as i64,
-                    chunk_count as i64,
-                    chunks_json,
-                    f.get("size_bytes").and_then(Value::as_i64).unwrap_or(0),
-                    f.get("insn_count").and_then(Value::as_i64).unwrap_or(0),
-                    is_leaf_inferred as i64,
-                    f.get("is_thunk").and_then(Value::as_bool).unwrap_or(false) as i64,
-                    f.get("has_cold_chunks").and_then(Value::as_bool).unwrap_or(false) as i64,
-                    f.get("icf_group_id").and_then(Value::as_i64),
-                    f.get("prolog_size").and_then(Value::as_i64).unwrap_or(0),
-                    f.get("stack_alloc_bytes").and_then(Value::as_i64).unwrap_or(0),
-                    f.get("has_ehandler").and_then(Value::as_bool).unwrap_or(false) as i64,
-                    f.get("eh_kind").and_then(Value::as_str).unwrap_or("None"),
-                    f.get("callers_count").and_then(Value::as_i64).unwrap_or(0),
-                    f.get("callees_count").and_then(Value::as_i64).unwrap_or(0),
-                    provenance,
-                ])?;
-                counts.functions += 1;
-                rows_since_check += 1;
-
-                if let Some(strs) = f.get("strings").and_then(Value::as_array) {
-                    for s_val in strs {
-                        if let Some(s) = s_val.as_str() {
-                            str_stmt.execute(params![primary_rva as i64, s, s.to_lowercase()])?;
-                            counts.strings += 1;
-                            rows_since_check += 1;
-                        }
-                    }
-                }
-                if rows_since_check >= GUARD_ROW_INTERVAL {
-                    rows_since_check = 0;
-                    check_bulk_guard(guard, tmp_guard.path(), db_path, "while ingesting functions")?;
-                }
-            }
-        }
-
-        // 4. call_edges
-        if let Some(Value::Array(edges)) = obj.remove("call_edges") {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO call_edges(
-                    caller_rva, site_rva, raw_target_rva, callee_rva, kind, via_thunk,
-                    import_iat_rva, import_dll, import_name, import_ordinal, import_display
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            for edge_val in edges {
-                let e = edge_val
-                    .as_object()
-                    .ok_or_else(|| DbError::Message("call_edge entry must be an object".to_string()))?;
-                let callee_rva = e
-                    .get("callee_rva")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(|| DbError::Message("call_edge missing `callee_rva`".to_string()))?;
-                let imp = e.get("import").and_then(Value::as_object);
-                stmt.execute(params![
-                    e.get("caller_rva").and_then(Value::as_i64).unwrap_or(0),
-                    e.get("site_rva").and_then(Value::as_i64).unwrap_or(0),
-                    e.get("raw_target_rva").and_then(Value::as_i64).unwrap_or(callee_rva),
-                    callee_rva,
-                    e.get("kind").and_then(Value::as_str).unwrap_or("DirectCall"),
-                    e.get("via_thunk").and_then(Value::as_bool).unwrap_or(false) as i64,
-                    imp.and_then(|i| i.get("iat_rva")).and_then(Value::as_i64),
-                    imp.and_then(|i| i.get("dll")).and_then(Value::as_str),
-                    imp.and_then(|i| i.get("name")).and_then(Value::as_str),
-                    imp.and_then(|i| i.get("ordinal")).and_then(Value::as_i64),
-                    format_import_display_json(imp),
-                ])?;
-                counts.call_edges += 1;
-                rows_since_check += 1;
-                if rows_since_check >= GUARD_ROW_INTERVAL {
-                    rows_since_check = 0;
-                    check_bulk_guard(guard, tmp_guard.path(), db_path, "while ingesting call_edges")?;
-                }
-            }
-        }
-
-        // 5. indirect_calls
-        if let Some(Value::Array(inds)) = obj.remove("indirect_calls") {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO indirect_calls(
-                    caller_rva, site_rva, kind, base_reg, slot_offset, rip_target, is_tail
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            for ic_val in inds {
-                let ic = ic_val
-                    .as_object()
-                    .ok_or_else(|| DbError::Message("indirect_call entry must be an object".to_string()))?;
-                stmt.execute(params![
-                    ic.get("caller_rva").and_then(Value::as_i64).unwrap_or(0),
-                    ic.get("site_rva").and_then(Value::as_i64).unwrap_or(0),
-                    ic.get("kind").and_then(Value::as_str).unwrap_or("OtherMem"),
-                    ic.get("base_reg").and_then(Value::as_str),
-                    ic.get("slot_offset").and_then(Value::as_i64),
-                    ic.get("rip_target").and_then(Value::as_i64),
-                    ic.get("is_tail").and_then(Value::as_bool).unwrap_or(false) as i64,
-                ])?;
-                counts.indirect_calls += 1;
-                rows_since_check += 1;
-                if rows_since_check >= GUARD_ROW_INTERVAL {
-                    rows_since_check = 0;
-                    check_bulk_guard(
-                        guard,
-                        tmp_guard.path(),
-                        db_path,
-                        "while ingesting indirect_calls",
-                    )?;
-                }
-            }
-        }
-
-        // 6. classes (keep fallback vtables only if top-level vtables is empty)
-        let mut fallback_vtables: Vec<Value> = Vec::new();
-        let top_vtables_empty = obj
-            .get("vtables")
-            .and_then(Value::as_array)
-            .is_none_or(Vec::is_empty);
-
-        if let Some(Value::Array(classes)) = obj.remove("classes") {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO classes(
-                    demangled_name, mangled_name, type_descriptor_rva, hierarchy_rva,
-                    attributes, has_multiple_inheritance, has_virtual_inheritance,
-                    direct_bases_json, derived_classes_json, bases_json,
-                    ctors_json, dtors_json, vtable_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            for cls_val in classes {
-                let c = cls_val
-                    .as_object()
-                    .ok_or_else(|| DbError::Message("class entry must be an object".to_string()))?;
-                let attrs = c.get("attributes").and_then(Value::as_u64).unwrap_or(0) as u32;
-                let vts = c.get("vtables").and_then(Value::as_array);
-                let vt_count = vts.map_or(0usize, Vec::len);
-                if top_vtables_empty {
-                    if let Some(list) = vts {
-                        fallback_vtables.extend(list.iter().cloned());
-                    }
-                }
-                stmt.execute(params![
-                    c.get("demangled_name").and_then(Value::as_str).unwrap_or(""),
-                    c.get("mangled_name").and_then(Value::as_str).unwrap_or(""),
-                    c.get("type_descriptor_rva").and_then(Value::as_i64).unwrap_or(0),
-                    c.get("hierarchy_rva").and_then(Value::as_i64).unwrap_or(0),
-                    attrs as i64,
-                    ((attrs & CHD_MULTINH) != 0) as i64,
-                    ((attrs & CHD_VIRTINH) != 0) as i64,
-                    c.get("direct_bases")
-                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
-                        .unwrap_or_else(|| "[]".to_string()),
-                    c.get("derived_classes")
-                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
-                        .unwrap_or_else(|| "[]".to_string()),
-                    c.get("bases")
-                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
-                        .unwrap_or_else(|| "[]".to_string()),
-                    c.get("ctors")
-                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
-                        .unwrap_or_else(|| "[]".to_string()),
-                    c.get("dtors")
-                        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
-                        .unwrap_or_else(|| "[]".to_string()),
-                    vt_count as i64,
-                ])?;
-                counts.classes += 1;
-                rows_since_check += 1;
-                if rows_since_check >= GUARD_ROW_INTERVAL {
-                    rows_since_check = 0;
-                    check_bulk_guard(guard, tmp_guard.path(), db_path, "while ingesting classes")?;
-                }
-            }
-        }
-
-        // 7. vtables & vtable_slots
-        let vt_list = match obj.remove("vtables") {
-            Some(Value::Array(arr)) if !arr.is_empty() => arr,
-            _ => fallback_vtables,
+        let de_res = {
+            let mut de = serde_json::Deserializer::from_reader(BufReader::with_capacity(
+                64 * 1024,
+                &mut file,
+            ));
+            BundleStreamSeed { state: &mut state }
+                .deserialize(&mut de)
+                .and_then(|()| de.end())
         };
-        if !vt_list.is_empty() {
-            let mut vt_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO vtables(
-                    vtable_rva, class_name, mangled_class_name, col_rva,
-                    subobject_offset, cd_offset, is_primary, base_subobject, slot_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            let mut sl_stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO vtable_slots(
-                    vtable_rva, slot_index, byte_offset, func_rva, is_pure_stub,
-                    adjustor_delta, resolved_target_rva, class_name,
-                    subobject_offset, is_primary, base_subobject
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            for vt_val in vt_list {
-                let vt = vt_val
-                    .as_object()
-                    .ok_or_else(|| DbError::Message("vtable entry must be an object".to_string()))?;
-                let vtable_rva = vt.get("vtable_rva").and_then(Value::as_i64).unwrap_or(0);
-                let class_name = vt.get("class_name").and_then(Value::as_str).unwrap_or("");
-                let suboff = vt.get("subobject_offset").and_then(Value::as_i64).unwrap_or(0);
-                let is_primary = vt
-                    .get("is_primary")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(suboff == 0);
-                let base_subobject = vt.get("base_subobject").and_then(Value::as_str);
-                let slots = vt.get("slots").and_then(Value::as_array);
-                let slot_count = slots.map_or(0usize, Vec::len);
-                vt_stmt.execute(params![
-                    vtable_rva,
-                    class_name,
-                    vt.get("mangled_class_name").and_then(Value::as_str).unwrap_or(""),
-                    vt.get("col_rva").and_then(Value::as_i64).unwrap_or(0),
-                    suboff,
-                    vt.get("cd_offset").and_then(Value::as_i64).unwrap_or(0),
-                    is_primary as i64,
-                    base_subobject,
-                    slot_count as i64,
-                ])?;
-                counts.vtables += 1;
-                rows_since_check += 1;
-                if let Some(list) = slots {
-                    for sl_val in list {
-                        let sl = sl_val.as_object().ok_or_else(|| {
-                            DbError::Message("vtable slot entry must be an object".to_string())
-                        })?;
-                        let slot_idx = sl.get("index").and_then(Value::as_i64).unwrap_or(0);
-                        let func_rva = sl.get("func_rva").and_then(Value::as_i64).unwrap_or(0);
-                        sl_stmt.execute(params![
-                            vtable_rva,
-                            slot_idx,
-                            sl.get("byte_offset").and_then(Value::as_i64).unwrap_or(slot_idx * 8),
-                            func_rva,
-                            sl.get("is_pure_stub").and_then(Value::as_bool).unwrap_or(false) as i64,
-                            sl.get("adjustor_delta").and_then(Value::as_i64),
-                            sl.get("resolved_target_rva")
-                                .and_then(Value::as_i64)
-                                .unwrap_or(func_rva),
-                            class_name,
-                            suboff,
-                            is_primary as i64,
-                            base_subobject,
-                        ])?;
-                        counts.vtable_slots += 1;
-                        rows_since_check += 1;
-                    }
-                }
-                if rows_since_check >= GUARD_ROW_INTERVAL {
-                    rows_since_check = 0;
-                    check_bulk_guard(guard, tmp_guard.path(), db_path, "while ingesting vtables")?;
-                }
+        if let Some(err) = state.abort_err.take() {
+            return Err(err);
+        }
+        de_res?;
+
+        let schema = state.schema.clone().ok_or_else(|| {
+            DbError::Message("unsupported bundle schema (expected `callmap.v1`)".to_string())
+        })?;
+        if schema != CALLMAP_SCHEMA_V1 {
+            return Err(DbError::Message(format!(
+                "unsupported bundle schema `{schema}` (expected `{CALLMAP_SCHEMA_V1}`)"
+            )));
+        }
+        let binary_name = state.binary_name.clone().ok_or_else(|| {
+            DbError::Message(
+                "incomplete callmap.v1 bundle: missing required field `binary_name`".to_string(),
+            )
+        })?;
+        if !state.seen_keys.contains("pe_summary") {
+            return Err(DbError::Message(
+                "incomplete callmap.v1 bundle: missing required field `pe_summary`".to_string(),
+            ));
+        }
+        let image_base = state.image_base.ok_or_else(|| {
+            DbError::Message(
+                "incomplete callmap.v1 bundle: missing required field `image_base`".to_string(),
+            )
+        })?;
+        if !state.seen_keys.contains("graph_summary") {
+            return Err(DbError::Message(
+                "incomplete callmap.v1 bundle: missing required field `graph_summary`".to_string(),
+            ));
+        }
+        if !state.seen_keys.contains("rtti_summary") {
+            return Err(DbError::Message(
+                "incomplete callmap.v1 bundle: missing required field `rtti_summary`".to_string(),
+            ));
+        }
+        for list_field in [
+            "functions",
+            "call_edges",
+            "indirect_calls",
+            "classes",
+            "vtables",
+            "vcall_resolutions",
+        ] {
+            if !state.seen_keys.contains(list_field) {
+                return Err(DbError::Message(format!(
+                    "incomplete callmap.v1 bundle: missing required field `{list_field}`"
+                )));
             }
         }
 
-        // 8. vcall_resolutions
-        if let Some(Value::Array(vcalls)) = obj.remove("vcall_resolutions") {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO vcall_resolutions(
-                    site_rva, caller_rva, slot_offset, slot_index, base_reg,
-                    is_tail, confidence, narrowed_class, narrowed_classes_json,
-                    narrowed_roots_json, candidate_count, candidates_truncated, candidates_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            for vc_val in vcalls {
-                let vc = vc_val
-                    .as_object()
-                    .ok_or_else(|| DbError::Message("vcall entry must be an object".to_string()))?;
-                let cands = vc.get("candidates").and_then(Value::as_array);
-                let cand_len = cands.map_or(0u64, |c| c.len() as u64);
-                let total_cands = vc
-                    .get("total_candidate_count")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-                    .max(cand_len);
-                let narrowed_class = vc.get("narrowed_class").and_then(Value::as_str);
-                let raw_roots: Vec<String> = match vc.get("narrowed_classes").and_then(Value::as_array) {
-                    Some(arr) if !arr.is_empty() => arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect(),
-                    _ => narrowed_class.map(str::to_string).into_iter().collect(),
-                };
-                let raw_scopes: Vec<NarrowedRootScope> = match vc.get("narrowed_roots").and_then(Value::as_array) {
-                    Some(arr) if !arr.is_empty() => arr
-                        .iter()
-                        .filter_map(Value::as_object)
-                        .map(|s| NarrowedRootScope {
-                            class_name: s
-                                .get("class_name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_string(),
-                            subobject_offset: s
-                                .get("subobject_offset")
-                                .and_then(Value::as_u64)
-                                .map(|v| v as u32),
-                        })
-                        .collect(),
-                    _ => raw_roots
-                        .iter()
-                        .map(|name| NarrowedRootScope {
-                            class_name: name.clone(),
-                            subobject_offset: None,
-                        })
-                        .collect(),
-                };
-                let cands_json = vc
-                    .get("candidates")
-                    .map(|c| serde_json::to_string(c).unwrap_or_else(|_| "[]".to_string()))
-                    .unwrap_or_else(|| "[]".to_string());
-                stmt.execute(params![
-                    vc.get("site_rva").and_then(Value::as_i64).unwrap_or(0),
-                    vc.get("caller_rva").and_then(Value::as_i64).unwrap_or(0),
-                    vc.get("slot_offset").and_then(Value::as_i64).unwrap_or(0),
-                    vc.get("slot_index").and_then(Value::as_i64).unwrap_or(0),
-                    vc.get("base_reg").and_then(Value::as_str),
-                    vc.get("is_tail").and_then(Value::as_bool).unwrap_or(false) as i64,
-                    vc.get("confidence").and_then(Value::as_str).unwrap_or("SlotWide"),
-                    narrowed_class,
-                    serde_json::to_string(&raw_roots)?,
-                    serde_json::to_string(&raw_scopes)?,
-                    total_cands as i64,
-                    vc.get("candidates_truncated").and_then(Value::as_bool).unwrap_or(false) as i64,
-                    cands_json,
-                ])?;
-                counts.vcall_resolutions += 1;
-                rows_since_check += 1;
-                if rows_since_check >= GUARD_ROW_INTERVAL {
-                    rows_since_check = 0;
-                    check_bulk_guard(
-                        guard,
-                        tmp_guard.path(),
-                        db_path,
-                        "while ingesting vcall_resolutions",
-                    )?;
-                }
+        let checks = [
+            (
+                "graph_summary",
+                "function_count",
+                state.declared_functions,
+                state.counts.functions as u64,
+            ),
+            (
+                "graph_summary",
+                "call_edge_count",
+                state.declared_call_edges,
+                state.counts.call_edges as u64,
+            ),
+            (
+                "graph_summary",
+                "indirect_call_count",
+                state.declared_indirect_calls,
+                state.counts.indirect_calls as u64,
+            ),
+            (
+                "rtti_summary",
+                "class_count",
+                state.declared_classes,
+                state.counts.classes as u64,
+            ),
+            (
+                "rtti_summary",
+                "vtable_count",
+                state.declared_vtables,
+                state.top_vtable_count,
+            ),
+            (
+                "rtti_summary",
+                "vcall_count",
+                state.declared_vcalls,
+                state.counts.vcall_resolutions as u64,
+            ),
+        ];
+        for (summary_name, count_key, declared_opt, actual) in checks {
+            let declared = declared_opt.ok_or_else(|| {
+                DbError::Message(format!(
+                    "invalid callmap.v1 bundle: missing or invalid `{summary_name}.{count_key}`"
+                ))
+            })?;
+            if actual != declared {
+                return Err(DbError::Message(format!(
+                    "inconsistent callmap.v1 bundle: {summary_name}.{count_key}={declared} but list contains {actual} item(s)"
+                )));
             }
         }
 
-        // 9. hook_audits
-        if let Some(Value::Array(audits)) = obj.remove("hook_audits") {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO hook_audits(
-                    target_rva, target_va, func_primary_rva, is_mid_function,
-                    overall_verdict, recommended_strategy, export_names_json,
-                    signature_pattern, signature_is_unique, signature_match_count,
-                    detour_5b_verdict, detour_14b_verdict,
-                    reloc_5b_count, reloc_14b_count,
-                    branch_hazard_5b_count, branch_hazard_14b_count,
-                    splits_prolog, has_non_standard_abi, report_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )?;
-            for ha in audits {
-                insert_hook_audit_row(&mut stmt, image_base, &ha)?;
-                counts.hook_audits += 1;
+        let image_base_hex = format!("0x{image_base:x}");
+        let image_base_str = image_base.to_string();
+        for (k, v) in [
+            ("cache_schema", SQLITE_CACHE_SCHEMA_V1),
+            ("schema", schema.as_str()),
+            ("binary_name", binary_name.as_str()),
+            ("image_base", image_base_str.as_str()),
+            ("image_base_hex", image_base_hex.as_str()),
+            ("source_bundle", source_bundle.as_str()),
+        ] {
+            state.insert_meta(k, v)?;
+        }
+
+        if !state.pending_hook_va.is_empty() {
+            let mut upd = state
+                .tx
+                .prepare_cached("UPDATE hook_audits SET target_va = ?1 WHERE target_rva = ?2")?;
+            for rva in &state.pending_hook_va {
+                let va = image_base.saturating_add(*rva);
+                upd.execute(params![va as i64, *rva as i64])?;
             }
         }
 
+        // Only replay classes[*].vtables when `classes` arrived before an empty top-level `vtables`.
+        if state.top_vtable_count == 0 && state.classes_had_embedded_vtables {
+            file.rewind().map_err(|source| DbError::Io {
+                path: bundle_path.to_path_buf(),
+                source,
+            })?;
+            let fb_res = {
+                let mut de = serde_json::Deserializer::from_reader(BufReader::with_capacity(
+                    64 * 1024,
+                    &mut file,
+                ));
+                FallbackVtablesSeed { state: &mut state }
+                    .deserialize(&mut de)
+                    .and_then(|()| de.end())
+            };
+            if let Some(err) = state.abort_err.take() {
+                return Err(err);
+            }
+            fb_res?;
+        }
+
+        let counts = std::mem::take(&mut state.counts);
+        drop(state);
         tx.commit()?;
-    }
+        (schema, binary_name, image_base, image_base_hex, counts)
+    };
 
     check_bulk_guard(guard, tmp_guard.path(), db_path, "before building SQLite indexes")?;
     conn.execute_batch(INDEX_DDL)?;
