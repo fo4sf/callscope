@@ -1339,3 +1339,44 @@ fn e2e_export_all_artifacts_and_enrichments() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_out_json_auto_mode_reloc_progress_and_info_entropy_fields() {
+    let v1 = fixture("fixture_v1.dll");
+    let v2 = fixture("fixture_v2.dll");
+    let dir = temp_dir("v013_ergonomics");
+
+    // 1. `reloc --out report.json` WITHOUT explicit `--json` must write valid JSON (not a text table)
+    //    AND emit progress lines to stderr while leaving stdout empty.
+    let out_json = dir.join("auto_reloc.json");
+    let output = run_cli([
+        "reloc",
+        v1.to_str().unwrap(),
+        v2.to_str().unwrap(),
+        "--out",
+        out_json.to_str().unwrap(),
+    ]);
+    let stdout = assert_ok(&output, "reloc --out *.json");
+    assert!(
+        stdout.trim().is_empty(),
+        "stdout should be empty when --out is set"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("[reloc]"),
+        "reloc should emit progress lines to stderr, got: {stderr}"
+    );
+    let parsed: Value = serde_json::from_str(&fs::read_to_string(&out_json).unwrap())
+        .expect("--out *.json must produce valid JSON even without explicit --json");
+    assert!(parsed["reloc"]["summary"]["matched_count"].as_u64().unwrap_or(0) > 0);
+
+    // 2. `info --json` exposes `max_exec_entropy` and `warnings` (empty on clean fixture).
+    let info_json = assert_json_ok(
+        &run_cli(["info", v1.to_str().unwrap(), "--json"]),
+        "info entropy json",
+    );
+    assert!(info_json["max_exec_entropy"].is_f64());
+    assert!(info_json["warnings"].as_array().is_some_and(Vec::is_empty));
+
+    let _ = fs::remove_dir_all(&dir);
+}

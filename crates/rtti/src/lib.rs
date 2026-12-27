@@ -323,6 +323,34 @@ pub struct VcallCandidate {
     pub adjustor_delta: Option<i64>,
 }
 
+/// Default upper bound on inline `VcallCandidate` entries retained per [`VcallResolution`].
+///
+/// Small binaries and narrow hierarchies retain every candidate inline (`candidates_truncated == false`).
+/// On large RTTI-heavy binaries (thousands of classes), wide `SlotWide` sites omit inline clones
+/// (`candidates` empty, `total_candidate_count` populated, `candidates_truncated == true`) and wide
+/// `HierarchyNarrowed` sites cap inline entries at this limit, preventing multi-gigabyte RAM blowups
+/// while keeping full candidates available on demand via [`RttiIndex::vcall_candidates`].
+pub const DEFAULT_MAX_INLINE_VCALL_CANDIDATES: usize = 32;
+
+/// Configuration for [`RttiIndex::scan_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RttiScanOptions {
+    /// If `true`, run intra-function virtual call resolution for all `VtableSlot` sites.
+    /// Set to `false` for commands that only inspect classes, vtables, ctors/dtors, or relocations.
+    pub resolve_vcalls: bool,
+    /// Maximum inline candidates retained per [`VcallResolution`] before truncating.
+    pub max_inline_candidates: usize,
+}
+
+impl Default for RttiScanOptions {
+    fn default() -> Self {
+        Self {
+            resolve_vcalls: true,
+            max_inline_candidates: DEFAULT_MAX_INLINE_VCALL_CANDIDATES,
+        }
+    }
+}
+
 /// Static resolution result for a single [`graph::IndirectKind::VtableSlot`] call/jump site.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VcallResolution {
@@ -343,11 +371,23 @@ pub struct VcallResolution {
     /// Narrowed concrete or root class name when `confidence != SlotWide` and a single class applies.
     pub narrowed_class: Option<String>,
     /// Distinct candidate target implementations grouped by `(class_name, subobject_offset, resolved_target_rva)`.
+    /// May be truncated or empty on large binaries when `candidates_truncated == true`.
     pub candidates: Vec<VcallCandidate>,
+    /// Total distinct candidates matching this site before any inline truncation cap.
+    #[serde(default)]
+    pub total_candidate_count: usize,
+    /// True if `candidates` was truncated or omitted to bound memory usage.
+    #[serde(default)]
+    pub candidates_truncated: bool,
 }
 
 impl VcallResolution {
-    /// Return the sorted, deduplicated list of distinct `resolved_target_rva`s among `candidates`.
+    /// Total number of matching candidates (accounting for truncation).
+    pub fn candidate_count(&self) -> usize {
+        self.total_candidate_count.max(self.candidates.len())
+    }
+
+    /// Return the sorted, deduplicated list of distinct `resolved_target_rva`s among inline `candidates`.
     pub fn distinct_target_rvas(&self) -> Vec<u32> {
         let mut rvas: Vec<u32> = self
             .candidates
@@ -359,7 +399,7 @@ impl VcallResolution {
         rvas
     }
 
-    /// Return the deduplicated class names present in `candidates` in candidate order.
+    /// Return the deduplicated class names present in inline `candidates` in candidate order.
     pub fn class_names(&self) -> Vec<&str> {
         let mut out = Vec::new();
         for c in &self.candidates {
@@ -419,8 +459,9 @@ pub struct RttiIndex {
     vtable_by_rva: U32Map<usize>,
     #[serde(skip)]
     vtable_by_col: U32Map<usize>,
+    /// Compact `(vt_idx, slot_idx)` references per function RVA (avoids cloning class-name strings).
     #[serde(skip)]
-    slots_by_func: U32Map<Vec<VtableSlotRef>>,
+    slots_by_func: U32Map<Vec<(u32, u32)>>,
     #[serde(skip)]
     vcalls_by_func: U32Map<Vec<usize>>,
     #[serde(skip)]
@@ -467,8 +508,30 @@ impl RttiIndex {
     /// classes, inheritance hierarchies, primary/secondary vtables, `this`-adjusting thunks,
     /// shared pure-virtual stubs, constructor/destructor mappings, and virtual call resolutions.
     pub fn scan(pe: &Pe64, graph: &CallGraph) -> Self {
+        Self::scan_with_options(pe, graph, RttiScanOptions::default())
+    }
+
+    /// Scan RTTI classes, vtables, and ctor/dtor mappings without running virtual-call dataflow
+    /// resolution (ideal for commands like `rtti`, `reloc`, `funcs`, `callers`, `sig`).
+    pub fn scan_without_vcalls(pe: &Pe64, graph: &CallGraph) -> Self {
+        Self::scan_with_options(
+            pe,
+            graph,
+            RttiScanOptions {
+                resolve_vcalls: false,
+                ..RttiScanOptions::default()
+            },
+        )
+    }
+
+    /// Scan a Win64 PE32+ image and [`CallGraph`] with explicit [`RttiScanOptions`].
+    pub fn scan_with_options(pe: &Pe64, graph: &CallGraph, opts: RttiScanOptions) -> Self {
         let (classes, vtables) = scanner::scan_rtti(pe, graph);
-        let vcall_resolutions = vcall::resolve_vcalls(pe, graph, &classes);
+        let vcall_resolutions = if opts.resolve_vcalls {
+            vcall::resolve_vcalls_with_limit(pe, graph, &classes, opts.max_inline_candidates)
+        } else {
+            Vec::new()
+        };
 
         let mut index = Self {
             classes,
@@ -519,43 +582,25 @@ impl RttiIndex {
             self.vtable_by_rva.insert(vt.vtable_rva, vt_idx);
             self.vtable_by_col.entry(vt.col_rva).or_insert(vt_idx);
 
-            for slot in &vt.slots {
-                let slot_ref = VtableSlotRef {
-                    class_name: vt.class_name.clone(),
-                    mangled_class_name: vt.mangled_class_name.clone(),
-                    vtable_rva: vt.vtable_rva,
-                    col_rva: vt.col_rva,
-                    subobject_offset: vt.subobject_offset,
-                    slot_index: slot.index,
-                    byte_offset: slot.byte_offset,
-                    func_rva: slot.func_rva,
-                    resolved_target_rva: slot.resolved_target_rva,
-                    adjustor_delta: slot.adjustor_delta,
-                    via_adjustor: slot.adjustor_delta.is_some(),
-                    is_pure_stub: slot.is_pure_stub,
-                };
+            let vt_u32 = vt_idx as u32;
+            for (slot_pos, slot) in vt.slots.iter().enumerate() {
+                let pair = (vt_u32, slot_pos as u32);
                 self.slots_by_func
                     .entry(slot.func_rva)
                     .or_default()
-                    .push(slot_ref.clone());
+                    .push(pair);
                 if slot.resolved_target_rva != slot.func_rva {
                     self.slots_by_func
                         .entry(slot.resolved_target_rva)
                         .or_default()
-                        .push(slot_ref);
+                        .push(pair);
                 }
             }
         }
 
         for list in self.slots_by_func.values_mut() {
-            list.sort_unstable_by(|a, b| {
-                a.class_name
-                    .cmp(&b.class_name)
-                    .then_with(|| a.subobject_offset.cmp(&b.subobject_offset))
-                    .then_with(|| a.vtable_rva.cmp(&b.vtable_rva))
-                    .then_with(|| a.slot_index.cmp(&b.slot_index))
-            });
-            list.dedup_by_key(|r| (r.vtable_rva, r.slot_index));
+            list.sort_unstable();
+            list.dedup();
         }
 
         self.vcalls_by_func = new_u32_map(self.vcall_resolutions.len());
@@ -757,10 +802,39 @@ impl RttiIndex {
     /// entries (`slot.func_rva == func_rva`) and secondary-base MI `this`-adjusting thunk slots
     /// whose resolved target is `func_rva` (`slot.resolved_target_rva == func_rva`).
     pub fn vtables_containing_func(&self, func_rva: u32) -> Vec<VtableSlotRef> {
-        self.slots_by_func
-            .get(&func_rva)
-            .cloned()
-            .unwrap_or_default()
+        let Some(pairs) = self.slots_by_func.get(&func_rva) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(pairs.len());
+        for &(vt_idx, slot_pos) in pairs {
+            if let Some(vt) = self.vtables.get(vt_idx as usize) {
+                if let Some(slot) = vt.slots.get(slot_pos as usize) {
+                    out.push(VtableSlotRef {
+                        class_name: vt.class_name.clone(),
+                        mangled_class_name: vt.mangled_class_name.clone(),
+                        vtable_rva: vt.vtable_rva,
+                        col_rva: vt.col_rva,
+                        subobject_offset: vt.subobject_offset,
+                        slot_index: slot.index,
+                        byte_offset: slot.byte_offset,
+                        func_rva: slot.func_rva,
+                        resolved_target_rva: slot.resolved_target_rva,
+                        adjustor_delta: slot.adjustor_delta,
+                        via_adjustor: slot.adjustor_delta.is_some(),
+                        is_pure_stub: slot.is_pure_stub,
+                    });
+                }
+            }
+        }
+        out.sort_unstable_by(|a, b| {
+            a.class_name
+                .cmp(&b.class_name)
+                .then_with(|| a.subobject_offset.cmp(&b.subobject_offset))
+                .then_with(|| a.vtable_rva.cmp(&b.vtable_rva))
+                .then_with(|| a.slot_index.cmp(&b.slot_index))
+        });
+        out.dedup_by_key(|r| (r.vtable_rva, r.slot_index));
+        out
     }
 
     /// Compute the per-slot inheritance and override matrix for `(class_name, subobject_offset, slot_index)`,
@@ -803,6 +877,92 @@ impl RttiIndex {
         self.vcall_by_site
             .get(&site_rva)
             .and_then(|&idx| self.vcall_resolutions.get(idx))
+    }
+
+    /// Compute the full sorted list of slot-wide candidate implementations across all classes
+    /// possessing a valid slot at `slot_index` on demand.
+    pub fn slot_wide_candidates(&self, slot_index: usize) -> Vec<VcallCandidate> {
+        vcall::slot_wide_candidates_for_classes(&self.classes, slot_index)
+    }
+
+    /// Return the full candidate list for `vc`, expanding truncated `SlotWide` or
+    /// single-root `HierarchyNarrowed` entries on demand.
+    pub fn vcall_candidates(&self, vc: &VcallResolution) -> Vec<VcallCandidate> {
+        if !vc.candidates_truncated {
+            return vc.candidates.clone();
+        }
+        match vc.confidence {
+            VcallConfidence::SlotWide => self.slot_wide_candidates(vc.slot_index),
+            VcallConfidence::HierarchyNarrowed => {
+                if let Some(root_name) = vc.narrowed_class.as_deref() {
+                    if let Some(root_idx) = self.class_index_by_name(root_name) {
+                        return vcall::hierarchy_candidates_for_class(
+                            &self.classes,
+                            root_idx,
+                            None,
+                            vc.slot_index,
+                        );
+                    }
+                }
+                vc.candidates.clone()
+            }
+            VcallConfidence::ExactLocal => vc.candidates.clone(),
+        }
+    }
+
+    /// Fast check whether `target_rva` is a valid candidate target (direct or via adjustor thunk)
+    /// for `vc`, handling truncated `SlotWide` and `HierarchyNarrowed` sites accurately in O(1)/O(H).
+    pub fn vcall_matches_target(&self, vc: &VcallResolution, target_rva: u32) -> bool {
+        if vc
+            .candidates
+            .iter()
+            .any(|c| c.resolved_target_rva == target_rva || c.func_rva == target_rva)
+        {
+            return true;
+        }
+        if !vc.candidates_truncated {
+            return false;
+        }
+        let Some(pairs) = self.slots_by_func.get(&target_rva) else {
+            return false;
+        };
+        match vc.confidence {
+            VcallConfidence::SlotWide => pairs.iter().any(|&(vt_idx, slot_pos)| {
+                self.vtables
+                    .get(vt_idx as usize)
+                    .and_then(|vt| vt.slots.get(slot_pos as usize))
+                    .is_some_and(|s| s.index == vc.slot_index)
+            }),
+            VcallConfidence::HierarchyNarrowed => {
+                let Some(root_name) = vc.narrowed_class.as_deref() else {
+                    return false;
+                };
+                let Some(root) = self.class_by_name(root_name) else {
+                    return false;
+                };
+                pairs.iter().any(|&(vt_idx, slot_pos)| {
+                    let Some(vt) = self.vtables.get(vt_idx as usize) else {
+                        return false;
+                    };
+                    let Some(slot) = vt.slots.get(slot_pos as usize) else {
+                        return false;
+                    };
+                    if slot.index != vc.slot_index {
+                        return false;
+                    }
+                    vt.mangled_class_name == root.mangled_name
+                        || self
+                            .class_by_name(&vt.mangled_class_name)
+                            .is_some_and(|c| {
+                                c.bases
+                                    .iter()
+                                    .skip(1)
+                                    .any(|b| b.mangled_name == root.mangled_name)
+                            })
+                })
+            }
+            VcallConfidence::ExactLocal => false,
+        }
     }
 }
 
@@ -1303,5 +1463,156 @@ mod tests {
         let join_vc = rtti.vcall_at(0x10AA).expect("branch_join vcall");
         assert_eq!(join_vc.confidence, VcallConfidence::HierarchyNarrowed);
         assert_eq!(join_vc.distinct_target_rvas(), vec![0x1040, 0x1050]);
+    }
+
+    #[test]
+    fn bounded_slot_wide_truncation_on_demand_expansion_and_scan_without_vcalls() {
+        // Construct a synthetic PE with 3 classes sharing slot 0 + an opaque SlotWide caller.
+        // Scan with `max_inline_candidates = 2` to exercise truncation, on-demand expansion,
+        // `vcall_matches_target`, and `scan_without_vcalls`.
+        let mut text = vec![0xCCu8; 0x100];
+        // Three distinct slot-0 methods at 0x1000, 0x1010, 0x1020.
+        for (i, off) in [0x00usize, 0x10, 0x20].into_iter().enumerate() {
+            text[off..off + 6].copy_from_slice(&[0xB8, (i as u8) + 1, 0x00, 0x00, 0x00, 0xC3]);
+        }
+        // Opaque SlotWide caller at 0x1040: `mov rax, [rcx]; call [rax]; ret`
+        text[0x40..0x46].copy_from_slice(&[0x48, 0x8B, 0x01, 0xFF, 0x10, 0xC3]);
+
+        let mut rdata = vec![0u8; 0x300];
+        let write_u32 = |buf: &mut [u8], rva: u32, v: u32| {
+            let o = (rva - 0x2000) as usize;
+            buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_i32 = |buf: &mut [u8], rva: u32, v: i32| {
+            let o = (rva - 0x2000) as usize;
+            buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let write_u64 = |buf: &mut [u8], rva: u32, v: u64| {
+            let o = (rva - 0x2000) as usize;
+            buf[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        };
+
+        for (i, (name, fn_rva)) in [
+            (b".?AVAlpha@@\0".as_slice(), 0x1000u32),
+            (b".?AVBeta@@\0".as_slice(), 0x1010u32),
+            (b".?AVGamma@@\0".as_slice(), 0x1020u32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let i_u32 = i as u32;
+            let vt_ptr = 0x2000 + i_u32 * 0x18;
+            let td = 0x2060 + i_u32 * 0x30;
+            let col = 0x2100 + i_u32 * 0x20;
+            let chd = 0x2180 + i_u32 * 0x18;
+            let bca = 0x21E0 + i_u32 * 0x10;
+            let bcd = 0x2220 + i_u32 * 0x20;
+
+            write_u64(&mut rdata, vt_ptr, IMG_BASE + u64::from(col));
+            write_u64(&mut rdata, vt_ptr + 8, IMG_BASE + u64::from(fn_rva));
+            let td_off = (td - 0x2000) as usize;
+            rdata[td_off + 16..td_off + 16 + name.len()].copy_from_slice(name);
+            write_u32(&mut rdata, col, 1);
+            write_u32(&mut rdata, col + 12, td);
+            write_u32(&mut rdata, col + 16, chd);
+            write_u32(&mut rdata, col + 20, col);
+            write_u32(&mut rdata, chd + 8, 1);
+            write_u32(&mut rdata, chd + 12, bca);
+            write_u32(&mut rdata, bca, bcd);
+            write_u32(&mut rdata, bcd, td);
+            write_i32(&mut rdata, bcd + 12, -1);
+            write_u32(&mut rdata, bcd + 20, BCD_HASPCHD);
+            write_u32(&mut rdata, bcd + 24, chd);
+        }
+
+        let xdata = [0x01u8, 0x00, 0x00, 0x00];
+        let pdata = [
+            (0x1000, 0x1006, 0x4000),
+            (0x1010, 0x1016, 0x4000),
+            (0x1020, 0x1026, 0x4000),
+            (0x1040, 0x1046, 0x4000),
+        ];
+
+        let pe = build_synthetic_pe(&text, &rdata, &pdata, &xdata);
+        let cg = CallGraph::build(&pe);
+
+        // 1. `scan_without_vcalls` recovers all 3 classes/vtables while skipping vcall resolution.
+        let rtti_no_vc = RttiIndex::scan_without_vcalls(&pe, &cg);
+        assert_eq!(rtti_no_vc.classes.len(), 3);
+        assert_eq!(rtti_no_vc.vtables.len(), 3);
+        assert!(rtti_no_vc.vcall_resolutions.is_empty());
+
+        // 2. Bounded scan (`max_inline_candidates = 2`) truncates the 3-candidate SlotWide site
+        //    without allocating inline clones, while preserving exact count and O(1) lookup.
+        let rtti_capped = RttiIndex::scan_with_options(
+            &pe,
+            &cg,
+            RttiScanOptions {
+                resolve_vcalls: true,
+                max_inline_candidates: 2,
+            },
+        );
+        let vc = rtti_capped.vcall_at(0x1043).expect("SlotWide vcall");
+        assert_eq!(vc.confidence, VcallConfidence::SlotWide);
+        assert!(vc.candidates_truncated);
+        assert!(vc.candidates.is_empty(), "wide SlotWide should omit inline clones");
+        assert_eq!(vc.total_candidate_count, 3);
+        assert_eq!(vc.candidate_count(), 3);
+        assert!(rtti_capped.vcall_matches_target(vc, 0x1000));
+        assert!(rtti_capped.vcall_matches_target(vc, 0x1010));
+        assert!(rtti_capped.vcall_matches_target(vc, 0x1020));
+        assert!(!rtti_capped.vcall_matches_target(vc, 0x1040));
+
+        // 3. On-demand expansion returns all 3 sorted candidates matching uncapped scan.
+        let expanded = rtti_capped.vcall_candidates(vc);
+        assert_eq!(expanded.len(), 3);
+        assert_eq!(expanded[0].class_name, "Alpha");
+        assert_eq!(expanded[1].class_name, "Beta");
+        assert_eq!(expanded[2].class_name, "Gamma");
+
+        // 4. Stress-check `resolve_vcalls` directly with 2,000 synthetic classes: must stay
+        //    compact (0 inline SlotWide clones) and report exact count 2,000.
+        let synthetic_classes: Vec<ClassInfo> = (0..2000u32)
+            .map(|i| {
+                let name = format!("StressClass{i:04}");
+                let mangled = format!(".?AV{name}@@");
+                let vt_rva = 0x2000 + i * 0x10;
+                ClassInfo {
+                    mangled_name: mangled.clone(),
+                    demangled_name: name.clone(),
+                    type_descriptor_rva: vt_rva,
+                    hierarchy_rva: 0,
+                    attributes: 0,
+                    bases: Vec::new(),
+                    direct_bases: Vec::new(),
+                    derived_classes: Vec::new(),
+                    vtables: vec![VtableInfo {
+                        class_name: name,
+                        mangled_class_name: mangled,
+                        vtable_rva: vt_rva,
+                        col_rva: vt_rva,
+                        subobject_offset: 0,
+                        cd_offset: 0,
+                        is_primary: true,
+                        base_subobject: None,
+                        slots: vec![VtableSlot {
+                            index: 0,
+                            byte_offset: 0,
+                            func_rva: 0x1100 + i * 4,
+                            is_pure_stub: false,
+                            adjustor_delta: None,
+                            resolved_target_rva: 0x1100 + i * 4,
+                        }],
+                    }],
+                    ctors: Vec::new(),
+                    dtors: Vec::new(),
+                }
+            })
+            .collect();
+        let stress_vcalls = resolve_vcalls(&pe, &cg, &synthetic_classes);
+        assert_eq!(stress_vcalls.len(), 1);
+        assert!(stress_vcalls[0].candidates_truncated);
+        assert!(stress_vcalls[0].candidates.is_empty());
+        assert_eq!(stress_vcalls[0].total_candidate_count, 2000);
     }
 }

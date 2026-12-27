@@ -418,11 +418,21 @@ fn scan_vtables(
 /// base class vtable, and a derived class overrides those slots to distinct targets, flag it
 /// as `is_pure_stub`.
 fn refine_shared_purecall_stubs(pe: &Pe64, classes: &mut [ClassInfo], vtables: &mut [VtableInfo]) {
-    let class_by_mangled: HashMap<String, usize> = classes
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (c.mangled_name.clone(), i))
-        .collect();
+    let mut derived_by_mangled: HashMap<&str, Vec<usize>> = HashMap::with_capacity(classes.len());
+    for (idx, other) in classes.iter().enumerate() {
+        for base in other.bases.iter().skip(1) {
+            if base.mangled_name != other.mangled_name {
+                derived_by_mangled
+                    .entry(base.mangled_name.as_str())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+    for list in derived_by_mangled.values_mut() {
+        list.sort_unstable();
+        list.dedup();
+    }
 
     let mut suspected_pure_rvas: HashSet<u32> = HashSet::new();
 
@@ -430,21 +440,9 @@ fn refine_shared_purecall_stubs(pe: &Pe64, classes: &mut [ClassInfo], vtables: &
         if cls.derived_classes.is_empty() {
             continue;
         }
-        // Collect indices of all derived classes for this base class.
-        let derived_indices: Vec<usize> = classes
-            .iter()
-            .enumerate()
-            .filter(|(_, other)| {
-                other.mangled_name != cls.mangled_name
-                    && other
-                        .bases
-                        .iter()
-                        .skip(1)
-                        .any(|b| b.mangled_name == cls.mangled_name)
-            })
-            .map(|(i, _)| i)
-            .collect();
-
+        let Some(derived_indices) = derived_by_mangled.get(cls.mangled_name.as_str()) else {
+            continue;
+        };
         if derived_indices.is_empty() {
             continue;
         }
@@ -505,7 +503,6 @@ fn refine_shared_purecall_stubs(pe: &Pe64, classes: &mut [ClassInfo], vtables: &
         }
     }
 
-    let _ = class_by_mangled;
     if suspected_pure_rvas.is_empty() {
         return;
     }

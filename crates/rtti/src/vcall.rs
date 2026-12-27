@@ -4,11 +4,12 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use graph::{CallGraph, IndirectCallSite, IndirectKind};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
-use indexmap::IndexSet;
 use pe64::Pe64;
+use rayon::prelude::*;
 
 use crate::{
     ClassInfo, SlotOverride, VcallCandidate, VcallConfidence, VcallResolution, VtableInfo,
+    DEFAULT_MAX_INLINE_VCALL_CANDIDATES,
 };
 
 /// Maximum basic-block visits per function during CFG dataflow to bound worst-case latency.
@@ -443,6 +444,15 @@ impl AbstractState {
     }
 }
 
+/// Precomputed slot-wide resolution entry for a single vtable `slot_index`.
+enum SlotWideEntry {
+    /// Small candidate count (`<= max_inline_candidates`): full sorted candidates cached once.
+    Inline(Vec<VcallCandidate>),
+    /// Large candidate count (`> max_inline_candidates`): omit per-site candidate clones and
+    /// record only the exact distinct candidate count (`RttiIndex::slot_wide_candidates` expands on demand).
+    Truncated(usize),
+}
+
 /// Precomputed RTTI metadata used while resolving virtual call sites.
 struct ResolveCtx<'a> {
     pe: &'a Pe64,
@@ -451,15 +461,26 @@ struct ResolveCtx<'a> {
     vtable_by_rva: HashMap<u32, (usize, u32)>,
     ctor_to_classes: HashMap<u32, Vec<usize>>,
     method_owner: HashMap<u32, (usize, u32)>,
+    descendants_by_class: Vec<Vec<usize>>,
+    slot_wide_cache: HashMap<usize, SlotWideEntry>,
+    max_inline_candidates: usize,
 }
 
 impl<'a> ResolveCtx<'a> {
-    fn new(pe: &'a Pe64, graph: &'a CallGraph, classes: &'a [ClassInfo]) -> Self {
+    fn new(
+        pe: &'a Pe64,
+        graph: &'a CallGraph,
+        classes: &'a [ClassInfo],
+        queried_slots: &HashSet<usize>,
+        max_inline_candidates: usize,
+    ) -> Self {
         let mut vtable_by_rva = HashMap::new();
         let mut ctor_to_classes: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut method_holders: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
+        let mut class_by_mangled: HashMap<&str, usize> = HashMap::with_capacity(classes.len());
 
         for (c_idx, cls) in classes.iter().enumerate() {
+            class_by_mangled.insert(cls.mangled_name.as_str(), c_idx);
             for vt in &cls.vtables {
                 vtable_by_rva.insert(vt.vtable_rva, (c_idx, vt.subobject_offset));
                 for slot in &vt.slots {
@@ -480,8 +501,27 @@ impl<'a> ResolveCtx<'a> {
             list.dedup();
         }
 
+        // Precompute `descendants_by_class[root_idx]` once (O(C * avg_bases)) instead of scanning
+        // all classes linearly per virtual call site.
+        let mut descendants_by_class: Vec<Vec<usize>> = vec![Vec::new(); classes.len()];
+        for (c_idx, cls) in classes.iter().enumerate() {
+            for b in cls.bases.iter().skip(1) {
+                if let Some(&base_idx) = class_by_mangled.get(b.mangled_name.as_str()) {
+                    if base_idx != c_idx {
+                        descendants_by_class[base_idx].push(c_idx);
+                    }
+                }
+            }
+        }
+        for list in &mut descendants_by_class {
+            list.sort_unstable();
+            list.dedup();
+        }
+
         // Determine a unique hierarchy root `(class_idx, subobject_offset)` for functions that
         // belong to a single class hierarchy's vtables (so `this` in `rcx` at entry is known).
+        // A true common ancestor must have the fewest `bases` among all holders, avoiding O(H^2)
+        // scans on shared stubs referenced by thousands of unrelated classes.
         let mut method_owner = HashMap::new();
         for (func_rva, mut holders) in method_holders {
             holders.sort_unstable();
@@ -489,23 +529,34 @@ impl<'a> ResolveCtx<'a> {
             if holders.len() == 1 {
                 method_owner.insert(func_rva, holders[0]);
             } else {
-                // Find a holder `root` whose mangled name is a base of every other holder.
-                let root_opt = holders.iter().copied().find(|&(cand_idx, _)| {
-                    let cand_mangled = &classes[cand_idx].mangled_name;
-                    holders.iter().all(|&(other_idx, _)| {
-                        other_idx == cand_idx
-                            || classes[other_idx]
-                                .bases
-                                .iter()
-                                .skip(1)
-                                .any(|b| b.mangled_name == *cand_mangled)
-                    })
-                });
+                let min_bases = holders
+                    .iter()
+                    .map(|&(idx, _)| classes[idx].bases.len())
+                    .min()
+                    .unwrap_or(0);
+                let root_opt = holders
+                    .iter()
+                    .copied()
+                    .filter(|&(idx, _)| classes[idx].bases.len() == min_bases)
+                    .find(|&(cand_idx, _)| {
+                        let cand_mangled = &classes[cand_idx].mangled_name;
+                        holders.iter().all(|&(other_idx, _)| {
+                            other_idx == cand_idx
+                                || classes[other_idx]
+                                    .bases
+                                    .iter()
+                                    .skip(1)
+                                    .any(|b| b.mangled_name == *cand_mangled)
+                        })
+                    });
                 if let Some(root) = root_opt {
                     method_owner.insert(func_rva, root);
                 }
             }
         }
+
+        // Precompute `slot_wide_cache` ONCE across all classes for each distinct queried slot index.
+        let slot_wide_cache = build_slot_wide_cache(classes, queried_slots, max_inline_candidates);
 
         Self {
             pe,
@@ -514,6 +565,9 @@ impl<'a> ResolveCtx<'a> {
             vtable_by_rva,
             ctor_to_classes,
             method_owner,
+            descendants_by_class,
+            slot_wide_cache,
+            max_inline_candidates,
         }
     }
 
@@ -1071,120 +1125,51 @@ impl<'a> ResolveCtx<'a> {
         slot_index: usize,
         allow_pure: bool,
     ) -> Option<VcallCandidate> {
-        let slot = vt.slots.get(slot_index)?;
-        if slot.is_pure_stub && !allow_pure {
-            return None;
-        }
-        let cls = &self.classes[class_idx];
-        Some(VcallCandidate {
-            class_name: cls.demangled_name.clone(),
-            mangled_class_name: cls.mangled_name.clone(),
-            vtable_rva: vt.vtable_rva,
-            subobject_offset: vt.subobject_offset,
-            func_rva: slot.func_rva,
-            resolved_target_rva: slot.resolved_target_rva,
-            adjustor_delta: slot.adjustor_delta,
-        })
+        make_candidate_from_classes(self.classes, class_idx, vt, slot_index, allow_pure)
     }
 
-    /// Collect candidates for `root_idx` (at `root_subobj_offset`, or any vtable if `None`) and
-    /// all of `root_idx`'s derived classes.
-    fn candidates_for_hierarchy(
+    /// Collect bounded candidates for `root_idx` (at `root_subobj_offset`, or any vtable if `None`)
+    /// and all of `root_idx`'s precomputed derived classes, returning
+    /// `(inline_candidates, total_distinct_count, truncated)`.
+    fn candidates_for_hierarchy_bounded(
         &self,
         root_idx: usize,
         root_subobj_offset: Option<u32>,
         slot_index: usize,
-    ) -> Vec<VcallCandidate> {
+    ) -> (Vec<VcallCandidate>, usize, bool) {
         let root = &self.classes[root_idx];
-        let mut out = Vec::new();
-        let mut seen: IndexSet<(String, u32, u32)> = IndexSet::new();
+        let mut refs: Vec<(usize, usize)> = Vec::new();
+        let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
 
-        for (c_idx, cls) in self.classes.iter().enumerate() {
+        for c_idx in std::iter::once(root_idx).chain(self.descendants_by_class[root_idx].iter().copied()) {
+            let cls = &self.classes[c_idx];
             let is_root = c_idx == root_idx;
-            let in_hierarchy = is_root
-                || cls
-                    .bases
-                    .iter()
-                    .skip(1)
-                    .any(|b| b.mangled_name == root.mangled_name);
-            if !in_hierarchy {
-                continue;
-            }
-
             if let Some(off) = root_subobj_offset {
                 if let Some(vt) = find_corresponding_vtable(cls, root, is_root, off) {
-                    if let Some(cand) = self.make_candidate(c_idx, vt, slot_index, false) {
-                        let key = (
-                            cand.class_name.clone(),
-                            cand.subobject_offset,
-                            cand.resolved_target_rva,
-                        );
-                        if seen.insert(key) {
-                            out.push(cand);
+                    if let Some(slot) = vt.slots.get(slot_index) {
+                        if !slot.is_pure_stub {
+                            if let Some(vt_idx) = cls.vtables.iter().position(|v| v.vtable_rva == vt.vtable_rva) {
+                                if seen.insert((cls.demangled_name.as_str(), vt.subobject_offset, slot.resolved_target_rva)) {
+                                    refs.push((c_idx, vt_idx));
+                                }
+                            }
                         }
                     }
                 }
             } else {
-                for vt in &cls.vtables {
-                    if let Some(cand) = self.make_candidate(c_idx, vt, slot_index, false) {
-                        let key = (
-                            cand.class_name.clone(),
-                            cand.subobject_offset,
-                            cand.resolved_target_rva,
-                        );
-                        if seen.insert(key) {
-                            out.push(cand);
+                for (vt_idx, vt) in cls.vtables.iter().enumerate() {
+                    if let Some(slot) = vt.slots.get(slot_index) {
+                        if !slot.is_pure_stub
+                            && seen.insert((cls.demangled_name.as_str(), vt.subobject_offset, slot.resolved_target_rva))
+                        {
+                            refs.push((c_idx, vt_idx));
                         }
                     }
                 }
             }
         }
 
-        sort_candidates(&mut out);
-        out
-    }
-
-    /// Collect all distinct candidate implementations across the entire image at `slot_index`.
-    fn candidates_slot_wide(&self, slot_index: usize) -> Vec<VcallCandidate> {
-        let mut out = Vec::new();
-        let mut seen: IndexSet<(String, u32, u32)> = IndexSet::new();
-
-        for (c_idx, cls) in self.classes.iter().enumerate() {
-            for vt in &cls.vtables {
-                if let Some(cand) = self.make_candidate(c_idx, vt, slot_index, false) {
-                    let key = (
-                        cand.class_name.clone(),
-                        cand.subobject_offset,
-                        cand.resolved_target_rva,
-                    );
-                    if seen.insert(key) {
-                        out.push(cand);
-                    }
-                }
-            }
-        }
-
-        // If every class with this slot only has a pure-virtual stub, still surface them
-        // rather than returning an empty list.
-        if out.is_empty() {
-            for (c_idx, cls) in self.classes.iter().enumerate() {
-                for vt in &cls.vtables {
-                    if let Some(cand) = self.make_candidate(c_idx, vt, slot_index, true) {
-                        let key = (
-                            cand.class_name.clone(),
-                            cand.subobject_offset,
-                            cand.resolved_target_rva,
-                        );
-                        if seen.insert(key) {
-                            out.push(cand);
-                        }
-                    }
-                }
-            }
-        }
-
-        sort_candidates(&mut out);
-        out
+        materialize_bounded_refs(self.classes, refs, slot_index, self.max_inline_candidates)
     }
 
     /// Collect function-level local hints (preceding calls to known constructors or `lea` refs
@@ -1252,6 +1237,8 @@ impl<'a> ResolveCtx<'a> {
                                 confidence: VcallConfidence::ExactLocal,
                                 narrowed_class: Some(cls.demangled_name.clone()),
                                 candidates: vec![cand],
+                                total_candidate_count: 1,
+                                candidates_truncated: false,
                             });
                         }
                     }
@@ -1261,9 +1248,12 @@ impl<'a> ResolveCtx<'a> {
                     subobject_offset,
                     exact: false,
                 } => {
-                    let cands =
-                        self.candidates_for_hierarchy(*class_idx, Some(*subobject_offset), slot_index);
-                    if !cands.is_empty() {
+                    let (cands, total_count, truncated) = self.candidates_for_hierarchy_bounded(
+                        *class_idx,
+                        Some(*subobject_offset),
+                        slot_index,
+                    );
+                    if total_count > 0 {
                         return Some(VcallResolution {
                             caller_rva: site.caller_rva,
                             site_rva: site.site_rva,
@@ -1274,40 +1264,50 @@ impl<'a> ResolveCtx<'a> {
                             confidence: VcallConfidence::HierarchyNarrowed,
                             narrowed_class: Some(self.classes[*class_idx].demangled_name.clone()),
                             candidates: cands,
+                            total_candidate_count: total_count,
+                            candidates_truncated: truncated,
                         });
                     }
                 }
                 AbsVal::MultiVptr(pairs) => {
-                    let mut cands = Vec::new();
-                    let mut seen: IndexSet<(String, u32, u32)> = IndexSet::new();
+                    let mut refs: Vec<(usize, usize)> = Vec::new();
+                    let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
                     for &(c_idx, sub_off) in pairs {
-                        if let Some(vt) = self.classes[c_idx]
+                        let cls = &self.classes[c_idx];
+                        if let Some((vt_idx, vt)) = cls
                             .vtables
                             .iter()
-                            .find(|v| v.subobject_offset == sub_off)
+                            .enumerate()
+                            .find(|(_, v)| v.subobject_offset == sub_off)
                         {
-                            if let Some(cand) = self.make_candidate(c_idx, vt, slot_index, false) {
-                                let key = (
-                                    cand.class_name.clone(),
-                                    cand.subobject_offset,
-                                    cand.resolved_target_rva,
-                                );
-                                if seen.insert(key) {
-                                    cands.push(cand);
+                            if let Some(slot) = vt.slots.get(slot_index) {
+                                if !slot.is_pure_stub
+                                    && seen.insert((
+                                        cls.demangled_name.as_str(),
+                                        vt.subobject_offset,
+                                        slot.resolved_target_rva,
+                                    ))
+                                {
+                                    refs.push((c_idx, vt_idx));
                                 }
                             }
                         }
                     }
-                    if !cands.is_empty() {
-                        sort_candidates(&mut cands);
-                        let unique_class = if cands
+                    if !refs.is_empty() {
+                        let unique_class = if refs
                             .iter()
-                            .all(|c| c.class_name == cands[0].class_name)
+                            .all(|&(ci, _)| self.classes[ci].demangled_name == self.classes[refs[0].0].demangled_name)
                         {
-                            Some(cands[0].class_name.clone())
+                            Some(self.classes[refs[0].0].demangled_name.clone())
                         } else {
                             None
                         };
+                        let (cands, total_count, truncated) = materialize_bounded_refs(
+                            self.classes,
+                            refs,
+                            slot_index,
+                            self.max_inline_candidates,
+                        );
                         return Some(VcallResolution {
                             caller_rva: site.caller_rva,
                             site_rva: site.site_rva,
@@ -1318,6 +1318,8 @@ impl<'a> ResolveCtx<'a> {
                             confidence: VcallConfidence::HierarchyNarrowed,
                             narrowed_class: unique_class,
                             candidates: cands,
+                            total_candidate_count: total_count,
+                            candidates_truncated: truncated,
                         });
                     }
                 }
@@ -1328,24 +1330,61 @@ impl<'a> ResolveCtx<'a> {
         // Tier 2: Function-level local narrowing (preceding ctor calls or vtable `lea` refs).
         let hints = self.function_local_class_hints(site.caller_rva, site.site_rva);
         if !hints.is_empty() {
-            let mut cands = Vec::new();
-            let mut seen: IndexSet<(String, u32, u32)> = IndexSet::new();
+            let mut refs: Vec<(usize, usize)> = Vec::new();
+            let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
             let mut hint_classes: HashSet<usize> = HashSet::new();
-            for (c_idx, off_opt) in hints {
-                hint_classes.insert(c_idx);
-                for cand in self.candidates_for_hierarchy(c_idx, off_opt, slot_index) {
-                    let key = (
-                        cand.class_name.clone(),
-                        cand.subobject_offset,
-                        cand.resolved_target_rva,
-                    );
-                    if seen.insert(key) {
-                        cands.push(cand);
+            for (root_idx, off_opt) in hints {
+                hint_classes.insert(root_idx);
+                let root = &self.classes[root_idx];
+                for c_idx in std::iter::once(root_idx)
+                    .chain(self.descendants_by_class[root_idx].iter().copied())
+                {
+                    let cls = &self.classes[c_idx];
+                    let is_root = c_idx == root_idx;
+                    if let Some(off) = off_opt {
+                        if let Some(vt) = find_corresponding_vtable(cls, root, is_root, off) {
+                            if let Some(slot) = vt.slots.get(slot_index) {
+                                if !slot.is_pure_stub {
+                                    if let Some(vt_idx) = cls
+                                        .vtables
+                                        .iter()
+                                        .position(|v| v.vtable_rva == vt.vtable_rva)
+                                    {
+                                        if seen.insert((
+                                            cls.demangled_name.as_str(),
+                                            vt.subobject_offset,
+                                            slot.resolved_target_rva,
+                                        )) {
+                                            refs.push((c_idx, vt_idx));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (vt_idx, vt) in cls.vtables.iter().enumerate() {
+                            if let Some(slot) = vt.slots.get(slot_index) {
+                                if !slot.is_pure_stub
+                                    && seen.insert((
+                                        cls.demangled_name.as_str(),
+                                        vt.subobject_offset,
+                                        slot.resolved_target_rva,
+                                    ))
+                                {
+                                    refs.push((c_idx, vt_idx));
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if !cands.is_empty() {
-                sort_candidates(&mut cands);
+            if !refs.is_empty() {
+                let (cands, total_count, truncated) = materialize_bounded_refs(
+                    self.classes,
+                    refs,
+                    slot_index,
+                    self.max_inline_candidates,
+                );
                 let narrowed_class = if hint_classes.len() == 1 {
                     let only = *hint_classes.iter().next().unwrap();
                     Some(self.classes[only].demangled_name.clone())
@@ -1362,12 +1401,19 @@ impl<'a> ResolveCtx<'a> {
                     confidence: VcallConfidence::HierarchyNarrowed,
                     narrowed_class,
                     candidates: cands,
+                    total_candidate_count: total_count,
+                    candidates_truncated: truncated,
                 });
             }
         }
 
-        // Tier 3: Slot-wide resolution across all classes having a valid slot at `slot_index`.
-        let cands = self.candidates_slot_wide(slot_index);
+        // Tier 3: O(1) lookup from precomputed bounded slot-wide cache.
+        let (candidates, total_candidate_count, candidates_truncated) =
+            match self.slot_wide_cache.get(&slot_index) {
+                Some(SlotWideEntry::Inline(cands)) => (cands.clone(), cands.len(), false),
+                Some(SlotWideEntry::Truncated(total)) => (Vec::new(), *total, true),
+                None => (Vec::new(), 0, false),
+            };
         Some(VcallResolution {
             caller_rva: site.caller_rva,
             site_rva: site.site_rva,
@@ -1377,27 +1423,275 @@ impl<'a> ResolveCtx<'a> {
             is_tail: site.is_tail,
             confidence: VcallConfidence::SlotWide,
             narrowed_class: None,
-            candidates: cands,
+            candidates,
+            total_candidate_count,
+            candidates_truncated,
         })
     }
 }
 
-fn sort_candidates(candidates: &mut [VcallCandidate]) {
-    candidates.sort_unstable_by(|a, b| {
-        a.class_name
-            .cmp(&b.class_name)
-            .then_with(|| a.subobject_offset.cmp(&b.subobject_offset))
-            .then_with(|| a.resolved_target_rva.cmp(&b.resolved_target_rva))
-            .then_with(|| a.vtable_rva.cmp(&b.vtable_rva))
+fn make_candidate_from_classes(
+    classes: &[ClassInfo],
+    class_idx: usize,
+    vt: &VtableInfo,
+    slot_index: usize,
+    allow_pure: bool,
+) -> Option<VcallCandidate> {
+    let slot = vt.slots.get(slot_index)?;
+    if slot.is_pure_stub && !allow_pure {
+        return None;
+    }
+    let cls = &classes[class_idx];
+    Some(VcallCandidate {
+        class_name: cls.demangled_name.clone(),
+        mangled_class_name: cls.mangled_name.clone(),
+        vtable_rva: vt.vtable_rva,
+        subobject_offset: vt.subobject_offset,
+        func_rva: slot.func_rva,
+        resolved_target_rva: slot.resolved_target_rva,
+        adjustor_delta: slot.adjustor_delta,
+    })
+}
+
+/// Sort compact `(class_idx, vt_idx)` candidate references deterministically, truncate to
+/// `max_inline_candidates` BEFORE allocating `VcallCandidate` strings, and return
+/// `(candidates, total_count, truncated)`.
+fn materialize_bounded_refs(
+    classes: &[ClassInfo],
+    mut refs: Vec<(usize, usize)>,
+    slot_index: usize,
+    max_inline_candidates: usize,
+) -> (Vec<VcallCandidate>, usize, bool) {
+    let total = refs.len();
+    let truncated = total > max_inline_candidates;
+    refs.sort_unstable_by(|&(c1, v1), &(c2, v2)| {
+        let cls1 = &classes[c1];
+        let cls2 = &classes[c2];
+        let vt1 = &cls1.vtables[v1];
+        let vt2 = &cls2.vtables[v2];
+        let t1 = vt1.slots[slot_index].resolved_target_rva;
+        let t2 = vt2.slots[slot_index].resolved_target_rva;
+        cls1.demangled_name
+            .cmp(&cls2.demangled_name)
+            .then_with(|| vt1.subobject_offset.cmp(&vt2.subobject_offset))
+            .then_with(|| t1.cmp(&t2))
+            .then_with(|| vt1.vtable_rva.cmp(&vt2.vtable_rva))
     });
+    if truncated {
+        refs.truncate(max_inline_candidates);
+    }
+    let mut out = Vec::with_capacity(refs.len());
+    for (c_idx, vt_idx) in refs {
+        let vt = &classes[c_idx].vtables[vt_idx];
+        if let Some(cand) = make_candidate_from_classes(classes, c_idx, vt, slot_index, true) {
+            out.push(cand);
+        }
+    }
+    (out, total, truncated)
+}
+
+/// Precompute `SlotWideEntry` once for every `slot_index` referenced by at least one vcall site.
+/// Slots exceeding `max_inline_candidates` record only their exact distinct candidate count and
+/// allocate zero `VcallCandidate` structs.
+fn build_slot_wide_cache(
+    classes: &[ClassInfo],
+    queried_slots: &HashSet<usize>,
+    max_inline_candidates: usize,
+) -> HashMap<usize, SlotWideEntry> {
+    if queried_slots.is_empty() || classes.is_empty() {
+        return HashMap::new();
+    }
+
+    // Track per-slot distinct non-pure and pure refs using zero-copy `(&str, u32, u32)` keys.
+    struct SlotAccum<'a> {
+        non_pure_seen: HashSet<(&'a str, u32, u32)>,
+        non_pure_refs: Vec<(usize, usize)>,
+        pure_seen: HashSet<(&'a str, u32, u32)>,
+        pure_refs: Vec<(usize, usize)>,
+    }
+
+    let mut accums: HashMap<usize, SlotAccum<'_>> = HashMap::with_capacity(queried_slots.len());
+    for &slot_idx in queried_slots {
+        accums.insert(
+            slot_idx,
+            SlotAccum {
+                non_pure_seen: HashSet::new(),
+                non_pure_refs: Vec::new(),
+                pure_seen: HashSet::new(),
+                pure_refs: Vec::new(),
+            },
+        );
+    }
+
+    for (c_idx, cls) in classes.iter().enumerate() {
+        for (vt_idx, vt) in cls.vtables.iter().enumerate() {
+            for (slot_idx, slot) in vt.slots.iter().enumerate() {
+                let Some(acc) = accums.get_mut(&slot_idx) else {
+                    continue;
+                };
+                let key = (
+                    cls.demangled_name.as_str(),
+                    vt.subobject_offset,
+                    slot.resolved_target_rva,
+                );
+                if !slot.is_pure_stub {
+                    if acc.non_pure_seen.insert(key) && acc.non_pure_refs.len() <= max_inline_candidates {
+                        acc.non_pure_refs.push((c_idx, vt_idx));
+                    }
+                } else if acc.non_pure_seen.is_empty()
+                    && acc.pure_seen.insert(key)
+                    && acc.pure_refs.len() <= max_inline_candidates
+                {
+                    acc.pure_refs.push((c_idx, vt_idx));
+                }
+            }
+        }
+    }
+
+    let mut cache = HashMap::with_capacity(accums.len());
+    for (slot_idx, acc) in accums {
+        let (total, refs) = if !acc.non_pure_seen.is_empty() {
+            (acc.non_pure_seen.len(), acc.non_pure_refs)
+        } else {
+            (acc.pure_seen.len(), acc.pure_refs)
+        };
+        if total == 0 {
+            continue;
+        }
+        if total > max_inline_candidates {
+            cache.insert(slot_idx, SlotWideEntry::Truncated(total));
+        } else {
+            let (cands, _, _) = materialize_bounded_refs(classes, refs, slot_idx, usize::MAX);
+            cache.insert(slot_idx, SlotWideEntry::Inline(cands));
+        }
+    }
+    cache
+}
+
+/// On-demand full slot-wide candidate computation across all classes at `slot_index`.
+pub(crate) fn slot_wide_candidates_for_classes(
+    classes: &[ClassInfo],
+    slot_index: usize,
+) -> Vec<VcallCandidate> {
+    let mut non_pure_refs = Vec::new();
+    let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
+
+    for (c_idx, cls) in classes.iter().enumerate() {
+        for (vt_idx, vt) in cls.vtables.iter().enumerate() {
+            if let Some(slot) = vt.slots.get(slot_index) {
+                if !slot.is_pure_stub
+                    && seen.insert((
+                        cls.demangled_name.as_str(),
+                        vt.subobject_offset,
+                        slot.resolved_target_rva,
+                    ))
+                {
+                    non_pure_refs.push((c_idx, vt_idx));
+                }
+            }
+        }
+    }
+
+    if !non_pure_refs.is_empty() {
+        return materialize_bounded_refs(classes, non_pure_refs, slot_index, usize::MAX).0;
+    }
+
+    let mut pure_refs = Vec::new();
+    for (c_idx, cls) in classes.iter().enumerate() {
+        for (vt_idx, vt) in cls.vtables.iter().enumerate() {
+            if let Some(slot) = vt.slots.get(slot_index) {
+                if seen.insert((
+                    cls.demangled_name.as_str(),
+                    vt.subobject_offset,
+                    slot.resolved_target_rva,
+                )) {
+                    pure_refs.push((c_idx, vt_idx));
+                }
+            }
+        }
+    }
+    materialize_bounded_refs(classes, pure_refs, slot_index, usize::MAX).0
+}
+
+/// On-demand full hierarchy candidate computation for `root_idx` and all its derived classes.
+pub(crate) fn hierarchy_candidates_for_class(
+    classes: &[ClassInfo],
+    root_idx: usize,
+    root_subobj_offset: Option<u32>,
+    slot_index: usize,
+) -> Vec<VcallCandidate> {
+    let Some(root) = classes.get(root_idx) else {
+        return Vec::new();
+    };
+    let mut refs = Vec::new();
+    let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
+
+    for (c_idx, cls) in classes.iter().enumerate() {
+        let is_root = c_idx == root_idx;
+        let in_hierarchy = is_root
+            || cls
+                .bases
+                .iter()
+                .skip(1)
+                .any(|b| b.mangled_name == root.mangled_name);
+        if !in_hierarchy {
+            continue;
+        }
+        if let Some(off) = root_subobj_offset {
+            if let Some(vt) = find_corresponding_vtable(cls, root, is_root, off) {
+                if let Some(slot) = vt.slots.get(slot_index) {
+                    if !slot.is_pure_stub {
+                        if let Some(vt_idx) =
+                            cls.vtables.iter().position(|v| v.vtable_rva == vt.vtable_rva)
+                        {
+                            if seen.insert((
+                                cls.demangled_name.as_str(),
+                                vt.subobject_offset,
+                                slot.resolved_target_rva,
+                            )) {
+                                refs.push((c_idx, vt_idx));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (vt_idx, vt) in cls.vtables.iter().enumerate() {
+                if let Some(slot) = vt.slots.get(slot_index) {
+                    if !slot.is_pure_stub
+                        && seen.insert((
+                            cls.demangled_name.as_str(),
+                            vt.subobject_offset,
+                            slot.resolved_target_rva,
+                        ))
+                    {
+                        refs.push((c_idx, vt_idx));
+                    }
+                }
+            }
+        }
+    }
+
+    materialize_bounded_refs(classes, refs, slot_index, usize::MAX).0
 }
 
 /// Resolve every [`IndirectKind::VtableSlot`] indirect call/jump site in `graph` against the
-/// recovered RTTI class/vtable hierarchy.
+/// recovered RTTI class/vtable hierarchy using [`DEFAULT_MAX_INLINE_VCALL_CANDIDATES`].
 pub fn resolve_vcalls(
     pe: &Pe64,
     graph: &CallGraph,
     classes: &[ClassInfo],
+) -> Vec<VcallResolution> {
+    resolve_vcalls_with_limit(pe, graph, classes, DEFAULT_MAX_INLINE_VCALL_CANDIDATES)
+}
+
+/// Resolve every [`IndirectKind::VtableSlot`] indirect call/jump site in `graph` in parallel
+/// with an explicit inline candidate cap `max_inline_candidates`.
+pub(crate) fn resolve_vcalls_with_limit(
+    pe: &Pe64,
+    graph: &CallGraph,
+    classes: &[ClassInfo],
+    max_inline_candidates: usize,
 ) -> Vec<VcallResolution> {
     let vcall_sites: Vec<&IndirectCallSite> = graph
         .all_indirect_calls()
@@ -1409,27 +1703,38 @@ pub fn resolve_vcalls(
         return Vec::new();
     }
 
-    let ctx = ResolveCtx::new(pe, graph, classes);
-
-    // Group sites by `caller_rva` so each function is decoded & analyzed at most once.
+    // Group sites by `caller_rva` (so each function is decoded & analyzed once) and collect
+    // the exact set of distinct `slot_index` values needed for the slot-wide cache.
     let mut sites_by_caller: HashMap<u32, Vec<&IndirectCallSite>> = HashMap::new();
+    let mut queried_slots: HashSet<usize> = HashSet::new();
     for site in vcall_sites {
+        if let Some(raw_off) = site.slot_offset {
+            if raw_off >= 0 && raw_off % 8 == 0 {
+                if let Ok(slot_offset) = u32::try_from(raw_off) {
+                    queried_slots.insert((slot_offset / 8) as usize);
+                }
+            }
+        }
         sites_by_caller
             .entry(site.caller_rva)
             .or_default()
             .push(site);
     }
 
-    let mut resolutions = Vec::new();
-    for (caller_rva, sites) in sites_by_caller {
-        let target_set: HashSet<u32> = sites.iter().map(|s| s.site_rva).collect();
-        let observed = ctx.analyze_function_vcalls(caller_rva, &target_set);
-        for site in sites {
-            if let Some(res) = ctx.resolve_single_site(site, observed.get(&site.site_rva)) {
-                resolutions.push(res);
-            }
-        }
-    }
+    let ctx = ResolveCtx::new(pe, graph, classes, &queried_slots, max_inline_candidates);
+
+    let caller_groups: Vec<(u32, Vec<&IndirectCallSite>)> = sites_by_caller.into_iter().collect();
+    let mut resolutions: Vec<VcallResolution> = caller_groups
+        .par_iter()
+        .flat_map_iter(|(caller_rva, sites)| {
+            let target_set: HashSet<u32> = sites.iter().map(|s| s.site_rva).collect();
+            let observed = ctx.analyze_function_vcalls(*caller_rva, &target_set);
+            sites
+                .iter()
+                .filter_map(|site| ctx.resolve_single_site(site, observed.get(&site.site_rva)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
 
     resolutions.sort_unstable_by_key(|r| (r.caller_rva, r.site_rva));
     resolutions

@@ -14,3 +14,4 @@ serde_json = { workspace = true }
 regex = { workspace = true }
 indexmap = { workspace = true }
 hashbrown = { workspace = true }
+rayon = { workspace = true }

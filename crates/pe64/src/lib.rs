@@ -450,7 +450,93 @@ impl Pe64 {
     pub fn raw_bytes(&self) -> &[u8] {
         &self.bytes
     }
+}
 
+/// Shannon entropy threshold (bits/byte, max 8.0) above which an executable section is flagged
+/// as potentially encrypted, compressed, or packed (e.g. SteamStub/DRM/UPX).
+pub const HIGH_ENTROPY_THRESHOLD: f64 = 7.2;
+
+/// Minimum file-backed byte length before an executable section's entropy triggers a warning.
+pub const MIN_ENTROPY_WARN_BYTES: usize = 4096;
+
+/// Compute the base-2 Shannon entropy of `bytes` in `[0.0, 8.0]` bits per byte.
+pub fn shannon_entropy(bytes: &[u8]) -> f64 {
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut entropy = 0.0f64;
+    for &c in &counts {
+        if c > 0 {
+            let p = (c as f64) / len;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+fn known_packer_section_hint(name: &str) -> Option<&'static str> {
+    let lower = name.trim_matches('\0').to_ascii_lowercase();
+    match lower.as_str() {
+        ".bind" => Some("SteamStub / DRM wrapper"),
+        "upx0" | "upx1" | "upx2" | ".upx0" | ".upx1" => Some("UPX packer"),
+        ".vmp0" | ".vmp1" | ".vmp2" => Some("VMProtect"),
+        ".themida" | ".winlice" => Some("Themida / WinLicense"),
+        ".enigma1" | ".enigma2" => Some("Enigma Protector"),
+        ".aspack" | ".adata" => Some("ASPack"),
+        ".petite" => Some("Petite packer"),
+        ".mpress1" | ".mpress2" => Some("MPRESS packer"),
+        ".packed" | ".stub" => Some("custom packer / wrapper stub"),
+        _ => None,
+    }
+}
+
+impl Pe64 {
+    /// Return the base-2 Shannon entropy (bits/byte, `0.0..=8.0`) of `sec`'s file-backed bytes.
+    pub fn section_entropy(&self, sec: &SectionInfo) -> f64 {
+        shannon_entropy(self.section_bytes(sec))
+    }
+
+    /// Return the highest Shannon entropy across all non-empty executable sections (or `0.0`).
+    pub fn max_exec_entropy(&self) -> f64 {
+        self.sections
+            .iter()
+            .filter(|s| s.is_exec())
+            .map(|s| self.section_entropy(s))
+            .fold(0.0f64, f64::max)
+    }
+
+    /// Inspect executable section entropy and section names for signs of encryption, DRM
+    /// wrapping (e.g. SteamStub `.bind`), or binary packing.
+    pub fn detect_packing_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for sec in &self.sections {
+            let raw = self.section_bytes(sec);
+            if sec.is_exec() && raw.len() >= MIN_ENTROPY_WARN_BYTES {
+                let ent = shannon_entropy(raw);
+                if ent >= HIGH_ENTROPY_THRESHOLD {
+                    warnings.push(format!(
+                        "executable section `{}` has high entropy ({ent:.2} bits/byte >= {HIGH_ENTROPY_THRESHOLD:.2}); code may be encrypted, compressed, or packed and static call analysis may be incomplete",
+                        sec.name
+                    ));
+                }
+            }
+            if let Some(hint) = known_packer_section_hint(&sec.name) {
+                warnings.push(format!(
+                    "section `{}` matches a common wrapper/packer signature ({hint}); static disassembly may not reflect runtime unpacked code",
+                    sec.name
+                ));
+            }
+        }
+        warnings
+    }
+}
+
+impl Pe64 {
     /// Return a serializable summary of this PE image.
     pub fn summary(&self) -> PeSummary {
         let chained_chunk_count = self
@@ -2006,5 +2092,51 @@ mod tests {
         assert_eq!(reg_name(99), "unknown");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_high_entropy_and_packer_sections() {
+        assert_eq!(shannon_entropy(&[]), 0.0);
+        assert_eq!(shannon_entropy(&[0x90u8; 4096]), 0.0);
+
+        let uniform: Vec<u8> = (0..8192).map(|i| (i & 0xFF) as u8).collect();
+        let ent = shannon_entropy(&uniform);
+        assert!(
+            (ent - 8.0).abs() < 1e-9,
+            "uniform byte distribution should have entropy 8.0, got {ent}"
+        );
+
+        // Clean low-entropy executable section produces no warnings.
+        let mut clean_b = SyntheticPeBuilder::new();
+        clean_b.add_section(
+            ".text",
+            0x1000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            vec![0x90u8; 8192],
+        );
+        let clean_pe = Pe64::from_bytes(clean_b.build()).expect("clean PE");
+        assert!(clean_pe.detect_packing_warnings().is_empty());
+        assert_eq!(clean_pe.max_exec_entropy(), 0.0);
+
+        // Encrypted-like high-entropy `.text` + SteamStub `.bind` section triggers both warnings.
+        let mut packed_b = SyntheticPeBuilder::new();
+        packed_b.add_section(
+            ".text",
+            0x1000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            uniform,
+        );
+        packed_b.add_section(
+            ".bind",
+            0x4000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            vec![0xC3u8; 0x200],
+        );
+        let packed_pe = Pe64::from_bytes(packed_b.build()).expect("packed PE");
+        assert!(packed_pe.max_exec_entropy() >= 7.99);
+        let warnings = packed_pe.detect_packing_warnings();
+        assert_eq!(warnings.len(), 2, "expected high-entropy + .bind warnings: {warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("high entropy")));
+        assert!(warnings.iter().any(|w| w.contains("SteamStub")));
     }
 }

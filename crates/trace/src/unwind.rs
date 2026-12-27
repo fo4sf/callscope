@@ -1024,11 +1024,7 @@ fn classify_frame_edge(
 
         // 2. Static virtual call resolution at `site` via RTTI.
         if let Some(vc) = rtti.vcall_at(site) {
-            if vc
-                .candidates
-                .iter()
-                .any(|c| c.resolved_target_rva == callee_fn || c.func_rva == callee_fn)
-            {
+            if rtti.vcall_matches_target(vc, callee_fn) {
                 return FrameEdgeMatch::StaticVcallCandidate;
             }
         }

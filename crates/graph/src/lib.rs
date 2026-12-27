@@ -319,6 +319,85 @@ struct CallGraphSerialized {
     masked_icf_groups: Vec<IcfGroup>,
 }
 
+/// Compact Compressed-Sparse-Row (`u32` key -> flat `Vec<u32>` value slice) index that
+/// eliminates per-key heap `Vec` allocations on large binaries.
+#[derive(Debug, Clone)]
+struct CsrIndex {
+    ranges: U32Map<(u32, u32)>,
+    values: Vec<u32>,
+}
+
+impl Default for CsrIndex {
+    fn default() -> Self {
+        Self {
+            ranges: new_u32_map(0),
+            values: Vec::new(),
+        }
+    }
+}
+
+impl CsrIndex {
+    fn build(estimated_keys: usize, total_entries: usize, mut iter_pairs: impl FnMut(&mut dyn FnMut(u32, u32))) -> Self {
+        if total_entries == 0 {
+            return Self::default();
+        }
+        // Pass 1: count occurrences per key.
+        let mut counts: U32Map<u32> = new_u32_map(estimated_keys);
+        iter_pairs(&mut |k, _| {
+            *counts.entry(k).or_insert(0) += 1;
+        });
+
+        // Pass 2: assign contiguous ranges and track write cursors.
+        let mut ranges: U32Map<(u32, u32)> = new_u32_map(counts.len());
+        let mut cursors: U32Map<u32> = new_u32_map(counts.len());
+        let mut offset = 0u32;
+        for (k, count) in counts {
+            let end = offset.saturating_add(count);
+            ranges.insert(k, (offset, end));
+            cursors.insert(k, offset);
+            offset = end;
+        }
+
+        // Pass 3: scatter values into the flat backing buffer.
+        let mut values = vec![0u32; offset as usize];
+        iter_pairs(&mut |k, v| {
+            if let Some(pos) = cursors.get_mut(&k) {
+                let idx = *pos as usize;
+                if idx < values.len() {
+                    values[idx] = v;
+                }
+                *pos += 1;
+            }
+        });
+
+        Self { ranges, values }
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> &[u32] {
+        match self.ranges.get(&key) {
+            Some(&(start, end)) => &self.values[start as usize..end as usize],
+            None => &[],
+        }
+    }
+}
+
+/// Build a contiguous `(start, end)` slice-range map over a primary slice already sorted by `key_fn`.
+fn build_sorted_range_map<T>(items: &[T], estimated_keys: usize, key_fn: impl Fn(&T) -> u32) -> U32Map<(u32, u32)> {
+    let mut map = new_u32_map(estimated_keys.min(items.len()));
+    let mut i = 0usize;
+    while i < items.len() {
+        let k = key_fn(&items[i]);
+        let start = i as u32;
+        i += 1;
+        while i < items.len() && key_fn(&items[i]) == k {
+            i += 1;
+        }
+        map.insert(k, (start, i as u32));
+    }
+    map
+}
+
 /// Complete static Win64 call graph, indirect-call table, RIP-relative xref database,
 /// global pointer-table index, intra-function branch table, and ICF duplicate clusters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -348,21 +427,21 @@ pub struct CallGraph {
     #[serde(skip)]
     chunk_prefix_max_end: Vec<u32>,
     #[serde(skip)]
-    outgoing_calls: U32Map<Vec<usize>>,
+    outgoing_calls: U32Map<(u32, u32)>,
     #[serde(skip)]
-    incoming_calls: U32Map<Vec<usize>>,
+    incoming_calls: CsrIndex,
     #[serde(skip)]
-    indirect_by_func: U32Map<Vec<usize>>,
+    indirect_by_func: U32Map<(u32, u32)>,
     #[serde(skip)]
     indirect_by_site: U32Map<usize>,
     #[serde(skip)]
-    xrefs_by_target: U32Map<Vec<usize>>,
+    xrefs_by_target: CsrIndex,
     #[serde(skip)]
-    xrefs_by_func: U32Map<Vec<usize>>,
+    xrefs_by_func: U32Map<(u32, u32)>,
     #[serde(skip)]
-    data_ptrs_by_target: U32Map<Vec<usize>>,
+    data_ptrs_by_target: CsrIndex,
     #[serde(skip)]
-    intra_branches_by_func: U32Map<Vec<usize>>,
+    intra_branches_by_func: U32Map<(u32, u32)>,
 }
 
 impl PartialEq for CallGraph {
@@ -395,12 +474,12 @@ impl From<CallGraphSerialized> for CallGraph {
             chunk_index: Vec::new(),
             chunk_prefix_max_end: Vec::new(),
             outgoing_calls: new_u32_map(0),
-            incoming_calls: new_u32_map(0),
+            incoming_calls: CsrIndex::default(),
             indirect_by_func: new_u32_map(0),
             indirect_by_site: new_u32_map(0),
-            xrefs_by_target: new_u32_map(0),
+            xrefs_by_target: CsrIndex::default(),
             xrefs_by_func: new_u32_map(0),
-            data_ptrs_by_target: new_u32_map(0),
+            data_ptrs_by_target: CsrIndex::default(),
             intra_branches_by_func: new_u32_map(0),
         };
         graph.rebuild_indices();
@@ -422,41 +501,57 @@ impl CallGraph {
             .par_iter()
             .map(|spec| decode::decode_function(pe, spec, &all_func_entries))
             .collect();
+        drop(func_specs);
 
         // Phase 4: Resolve transitive transparent JMP and IAT thunks.
-        let resolved_thunks = decode::resolve_thunks(&decoded);
+        let mut resolved_thunks = decode::resolve_thunks(&decoded);
 
-        // Assemble functions, call edges, indirect calls, data xrefs, and intra branches.
-        let mut functions = Vec::with_capacity(decoded.len());
-        let mut call_edges = Vec::new();
-        let mut indirect_calls = Vec::new();
-        let mut data_xrefs = Vec::new();
-        let mut intra_branches = Vec::new();
-
+        // Pre-compute exact capacities and consume `decoded` by value (no cloning) so
+        // intermediate buffers are released immediately before sorting, ICF, and indexing.
+        let mut total_calls = 0usize;
+        let mut total_indirect = 0usize;
+        let mut total_xrefs = 0usize;
+        let mut total_branches = 0usize;
         for d in &decoded {
+            total_calls += d.raw_calls.len();
+            total_indirect += d.indirect_calls.len();
+            total_xrefs += d.data_xrefs.len();
+            total_branches += d.intra_branches.len();
+        }
+
+        let mut functions = Vec::with_capacity(decoded.len());
+        let mut call_edges = Vec::with_capacity(total_calls);
+        let mut indirect_calls = Vec::with_capacity(total_indirect);
+        let mut data_xrefs = Vec::with_capacity(total_xrefs);
+        let mut intra_branches = Vec::with_capacity(total_branches);
+
+        for d in decoded {
+            for raw_call in &d.raw_calls {
+                call_edges.push(decode::finalize_call_edge(pe, raw_call, &resolved_thunks));
+            }
             let thunk_target = resolved_thunks.get(&d.primary_rva).cloned();
             let is_thunk = thunk_target.is_some();
+            let has_cold_chunks = d.chunks.len() > 1;
 
             functions.push(GraphFunction {
                 primary_rva: d.primary_rva,
-                chunks: d.chunks.clone(),
+                chunks: d.chunks,
                 is_leaf_inferred: d.is_leaf_inferred,
                 is_thunk,
                 thunk_target,
                 size_bytes: d.size_bytes,
                 insn_count: d.insn_count,
-                has_cold_chunks: d.chunks.len() > 1,
+                has_cold_chunks,
                 icf_group_id: None,
                 masked_icf_group_id: None,
             });
 
-            for raw_call in &d.raw_calls {
-                call_edges.push(decode::finalize_call_edge(pe, raw_call, &resolved_thunks));
-            }
-            indirect_calls.extend(d.indirect_calls.iter().cloned());
-            data_xrefs.extend(d.data_xrefs.iter().cloned());
-            intra_branches.extend(d.intra_branches.iter().copied());
+            indirect_calls.extend(d.indirect_calls);
+            data_xrefs.extend(d.data_xrefs);
+            intra_branches.extend(d.intra_branches);
         }
+        resolved_thunks.clear();
+        resolved_thunks.shrink_to_fit();
 
         // Phase 5: Scan `pe.relocs_dir64` in readable data sections for pointers to known functions.
         let mut data_ptr_xrefs = Vec::new();
@@ -478,6 +573,7 @@ impl CallGraph {
                 }
             }
         }
+        drop(all_func_entries);
 
         // Phase 6: Deterministic sorting of all primary tables.
         functions.sort_unstable_by_key(|f| f.primary_rva);
@@ -509,12 +605,12 @@ impl CallGraph {
             chunk_index: Vec::new(),
             chunk_prefix_max_end: Vec::new(),
             outgoing_calls: new_u32_map(0),
-            incoming_calls: new_u32_map(0),
+            incoming_calls: CsrIndex::default(),
             indirect_by_func: new_u32_map(0),
             indirect_by_site: new_u32_map(0),
-            xrefs_by_target: new_u32_map(0),
+            xrefs_by_target: CsrIndex::default(),
             xrefs_by_func: new_u32_map(0),
-            data_ptrs_by_target: new_u32_map(0),
+            data_ptrs_by_target: CsrIndex::default(),
             intra_branches_by_func: new_u32_map(0),
         };
         graph.rebuild_indices();
@@ -523,6 +619,24 @@ impl CallGraph {
 
     /// Rebuild all transient O(1) / O(log N) query indices from the primary vectors.
     fn rebuild_indices(&mut self) {
+        // Ensure primary tables are sorted by their owning function RVA so slice-range maps
+        // are always valid even after deserializing externally produced JSON.
+        if !self.call_edges.is_sorted_by_key(|e| e.caller_rva) {
+            self.call_edges
+                .sort_unstable_by_key(|e| (e.caller_rva, e.site_rva, e.callee_rva, e.kind));
+        }
+        if !self.indirect_calls.is_sorted_by_key(|c| c.caller_rva) {
+            self.indirect_calls
+                .sort_unstable_by_key(|c| (c.caller_rva, c.site_rva));
+        }
+        if !self.data_xrefs.is_sorted_by_key(|x| x.func_rva) {
+            self.data_xrefs
+                .sort_unstable_by_key(|x| (x.func_rva, x.site_rva, x.target_rva, x.kind));
+        }
+        if !self.intra_branches.is_sorted_by_key(|b| b.func_rva) {
+            self.intra_branches.sort_unstable();
+        }
+
         self.func_by_primary = new_u32_map(self.functions.len());
         self.chunk_index.clear();
 
@@ -543,64 +657,60 @@ impl CallGraph {
             self.chunk_prefix_max_end.push(max_end);
         }
 
-        self.outgoing_calls = new_u32_map(self.functions.len());
-        self.incoming_calls = new_u32_map(self.functions.len());
-        for (idx, edge) in self.call_edges.iter().enumerate() {
-            self.outgoing_calls
-                .entry(edge.caller_rva)
-                .or_default()
-                .push(idx);
-            self.incoming_calls
-                .entry(edge.callee_rva)
-                .or_default()
-                .push(idx);
-            // Also index by raw thunk RVA so callers of a thunk itself are directly queryable.
-            if edge.via_thunk && edge.raw_target_rva != edge.callee_rva {
-                self.incoming_calls
-                    .entry(edge.raw_target_rva)
-                    .or_default()
-                    .push(idx);
-            }
-        }
+        self.outgoing_calls =
+            build_sorted_range_map(&self.call_edges, self.functions.len(), |e| e.caller_rva);
 
-        self.indirect_by_func = new_u32_map(self.indirect_calls.len());
+        let call_edges = &self.call_edges;
+        self.incoming_calls = CsrIndex::build(
+            self.functions.len(),
+            call_edges.len(),
+            |emit| {
+                for (idx, edge) in call_edges.iter().enumerate() {
+                    let i = idx as u32;
+                    emit(edge.callee_rva, i);
+                    // Also index by raw thunk RVA so callers of a thunk itself are directly queryable.
+                    if edge.via_thunk && edge.raw_target_rva != edge.callee_rva {
+                        emit(edge.raw_target_rva, i);
+                    }
+                }
+            },
+        );
+
+        self.indirect_by_func =
+            build_sorted_range_map(&self.indirect_calls, self.indirect_calls.len(), |c| {
+                c.caller_rva
+            });
         self.indirect_by_site = new_u32_map(self.indirect_calls.len());
         for (idx, site) in self.indirect_calls.iter().enumerate() {
-            self.indirect_by_func
-                .entry(site.caller_rva)
-                .or_default()
-                .push(idx);
             self.indirect_by_site.insert(site.site_rva, idx);
         }
 
-        self.xrefs_by_target = new_u32_map(self.data_xrefs.len());
-        self.xrefs_by_func = new_u32_map(self.functions.len());
-        for (idx, xref) in self.data_xrefs.iter().enumerate() {
-            self.xrefs_by_target
-                .entry(xref.target_rva)
-                .or_default()
-                .push(idx);
-            self.xrefs_by_func
-                .entry(xref.func_rva)
-                .or_default()
-                .push(idx);
-        }
+        let data_xrefs = &self.data_xrefs;
+        self.xrefs_by_target = CsrIndex::build(
+            (data_xrefs.len() / 2).max(16),
+            data_xrefs.len(),
+            |emit| {
+                for (idx, xref) in data_xrefs.iter().enumerate() {
+                    emit(xref.target_rva, idx as u32);
+                }
+            },
+        );
+        self.xrefs_by_func =
+            build_sorted_range_map(&self.data_xrefs, self.functions.len(), |x| x.func_rva);
 
-        self.data_ptrs_by_target = new_u32_map(self.data_ptr_xrefs.len());
-        for (idx, dp) in self.data_ptr_xrefs.iter().enumerate() {
-            self.data_ptrs_by_target
-                .entry(dp.target_rva)
-                .or_default()
-                .push(idx);
-        }
+        let data_ptr_xrefs = &self.data_ptr_xrefs;
+        self.data_ptrs_by_target = CsrIndex::build(
+            (data_ptr_xrefs.len() / 2).max(16),
+            data_ptr_xrefs.len(),
+            |emit| {
+                for (idx, dp) in data_ptr_xrefs.iter().enumerate() {
+                    emit(dp.target_rva, idx as u32);
+                }
+            },
+        );
 
-        self.intra_branches_by_func = new_u32_map(self.functions.len());
-        for (idx, br) in self.intra_branches.iter().enumerate() {
-            self.intra_branches_by_func
-                .entry(br.func_rva)
-                .or_default()
-                .push(idx);
-        }
+        self.intra_branches_by_func =
+            build_sorted_range_map(&self.intra_branches, self.functions.len(), |b| b.func_rva);
     }
 
     /// Serialize this call graph to compact JSON.
@@ -736,7 +846,11 @@ impl CallGraph {
     pub fn calls_from(&self, caller_rva: u32) -> Vec<&CallEdge> {
         self.outgoing_calls
             .get(&caller_rva)
-            .map(|indices| indices.iter().map(|&i| &self.call_edges[i]).collect())
+            .map(|&(start, end)| {
+                self.call_edges[start as usize..end as usize]
+                    .iter()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -744,9 +858,10 @@ impl CallGraph {
     /// thunk-unwrapped calls, and IAT import calls).
     pub fn callers(&self, target_rva: u32) -> Vec<&CallEdge> {
         self.incoming_calls
-            .get(&target_rva)
-            .map(|indices| indices.iter().map(|&i| &self.call_edges[i]).collect())
-            .unwrap_or_default()
+            .get(target_rva)
+            .iter()
+            .map(|&i| &self.call_edges[i as usize])
+            .collect()
     }
 
     /// Return all import call/tail edges targeting `dll!name` (ASCII case-insensitive DLL match,
@@ -766,24 +881,21 @@ impl CallGraph {
     /// (e.g. `lea reg, [rip + callback_fn]`).
     pub fn addr_taken_by(&self, target_rva: u32) -> Vec<&DataXref> {
         self.xrefs_by_target
-            .get(&target_rva)
-            .map(|indices| {
-                indices
-                    .iter()
-                    .map(|&i| &self.data_xrefs[i])
-                    .filter(|x| x.kind == XrefKind::CodeAddrTaken)
-                    .collect()
-            })
-            .unwrap_or_default()
+            .get(target_rva)
+            .iter()
+            .map(|&i| &self.data_xrefs[i as usize])
+            .filter(|x| x.kind == XrefKind::CodeAddrTaken)
+            .collect()
     }
 
     /// Return all `DIR64` data pointer table entries pointing to `target_rva`
     /// (e.g. `g_callback_table` entries or vtable slots).
     pub fn data_ptrs_to(&self, target_rva: u32) -> Vec<&DataPtrXref> {
         self.data_ptrs_by_target
-            .get(&target_rva)
-            .map(|indices| indices.iter().map(|&i| &self.data_ptr_xrefs[i]).collect())
-            .unwrap_or_default()
+            .get(target_rva)
+            .iter()
+            .map(|&i| &self.data_ptr_xrefs[i as usize])
+            .collect()
     }
 
     /// Bounded-depth BFS returning all callees reachable from `func_rva` within `1..=max_depth` hops,
@@ -940,16 +1052,21 @@ impl CallGraph {
     /// Return all RIP-relative [`DataXref`]s referencing `target_rva`.
     pub fn xrefs_to(&self, target_rva: u32) -> Vec<&DataXref> {
         self.xrefs_by_target
-            .get(&target_rva)
-            .map(|indices| indices.iter().map(|&i| &self.data_xrefs[i]).collect())
-            .unwrap_or_default()
+            .get(target_rva)
+            .iter()
+            .map(|&i| &self.data_xrefs[i as usize])
+            .collect()
     }
 
     /// Return all RIP-relative [`DataXref`]s originating inside `func_rva` (primary + cold chunks).
     pub fn xrefs_from(&self, func_rva: u32) -> Vec<&DataXref> {
         self.xrefs_by_func
             .get(&func_rva)
-            .map(|indices| indices.iter().map(|&i| &self.data_xrefs[i]).collect())
+            .map(|&(start, end)| {
+                self.data_xrefs[start as usize..end as usize]
+                    .iter()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -1002,7 +1119,11 @@ impl CallGraph {
     pub fn indirect_calls_in(&self, func_rva: u32) -> Vec<&IndirectCallSite> {
         self.indirect_by_func
             .get(&func_rva)
-            .map(|indices| indices.iter().map(|&i| &self.indirect_calls[i]).collect())
+            .map(|&(start, end)| {
+                self.indirect_calls[start as usize..end as usize]
+                    .iter()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -1035,7 +1156,11 @@ impl CallGraph {
     pub fn intra_branches_in(&self, func_rva: u32) -> Vec<&IntraBranch> {
         self.intra_branches_by_func
             .get(&func_rva)
-            .map(|indices| indices.iter().map(|&i| &self.intra_branches[i]).collect())
+            .map(|&(start, end)| {
+                self.intra_branches[start as usize..end as usize]
+                    .iter()
+                    .collect()
+            })
             .unwrap_or_default()
     }
 

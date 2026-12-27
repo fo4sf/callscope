@@ -62,6 +62,9 @@ pub struct RelocOptions {
     pub max_propagation_iters: usize,
     /// Minimum RIP-masked byte length eligible for Wave 1 unique masked-signature matching.
     pub min_exact_sig_bytes: usize,
+    /// If `true`, emit concise wave-level progress lines to `stderr` (never `stdout`).
+    #[serde(default)]
+    pub progress: bool,
 }
 
 impl Default for RelocOptions {
@@ -75,6 +78,7 @@ impl Default for RelocOptions {
             min_propagation_score: 0.55,
             max_propagation_iters: 16,
             min_exact_sig_bytes: 6,
+            progress: false,
         }
     }
 }
@@ -351,12 +355,28 @@ pub fn relocate_binaries(
     new_rtti: &RttiIndex,
     opts: &RelocOptions,
 ) -> RelocReport {
+    let t_total = std::time::Instant::now();
+    if opts.progress {
+        eprintln!(
+            "[reloc] extracting features ({} old -> {} new functions)...",
+            old_graph.functions.len(),
+            new_graph.functions.len()
+        );
+    }
+
     // Parallel per-function feature extraction + corpus-wide IDF constant weighting.
+    let t_stage = std::time::Instant::now();
     let (old_feats, new_feats) = rayon::join(
         || BinaryFeatures::extract(old_pe, old_graph),
         || BinaryFeatures::extract(new_pe, new_graph),
     );
     let idf = IdfTable::build(&old_feats, &new_feats);
+    if opts.progress {
+        eprintln!(
+            "[reloc] features extracted in {:.2}s; running Wave 1 (exact anchors)...",
+            t_stage.elapsed().as_secs_f64()
+        );
+    }
 
     let mut state = MatchState::new(old_feats.ordered_rvas.len().min(new_feats.ordered_rvas.len()));
 
@@ -367,6 +387,7 @@ pub fn relocate_binaries(
     // =========================================================================
     // WAVE 1: Exact High-Confidence Anchors
     // =========================================================================
+    let t_w1 = std::time::Instant::now();
 
     // Stage 1A: Explicit symbol hints & optional PE export names.
     wave1_symbol_anchors(
@@ -440,15 +461,34 @@ pub fn relocate_binaries(
         opts.min_exact_sig_bytes,
         &mut state,
     );
+    let w1_matched = state.old_to_new.len();
+    if opts.progress {
+        eprintln!(
+            "[reloc] Wave 1 done: {} matched ({:.2}s); running Wave 2 (structural)...",
+            w1_matched,
+            t_w1.elapsed().as_secs_f64()
+        );
+    }
 
     // =========================================================================
     // WAVE 2: Structural, `.xdata` Unwind & IDF-Weighted Constant Fingerprints
     // =========================================================================
+    let t_w2 = std::time::Instant::now();
     wave2_structural_matching(&old_feats, &new_feats, &idf, opts, &mut state);
+    let w2_matched = state.old_to_new.len();
+    if opts.progress {
+        eprintln!(
+            "[reloc] Wave 2 done: {} matched (+{}, {:.2}s); running Wave 3 (propagation)...",
+            w2_matched,
+            w2_matched.saturating_sub(w1_matched),
+            t_w2.elapsed().as_secs_f64()
+        );
+    }
 
     // =========================================================================
     // WAVE 3: Iterative Call-Graph, `addr_taken_by` & `data_ptr_xref` Propagation
     // =========================================================================
+    let t_w3 = std::time::Instant::now();
     wave3_callgraph_propagation(
         old_graph,
         old_rtti,
@@ -460,6 +500,15 @@ pub fn relocate_binaries(
         opts,
         &mut state,
     );
+    let w3_matched = state.old_to_new.len();
+    if opts.progress {
+        eprintln!(
+            "[reloc] Wave 3 done: {} matched (+{}, {:.2}s); running post-pass...",
+            w3_matched,
+            w3_matched.saturating_sub(w2_matched),
+            t_w3.elapsed().as_secs_f64()
+        );
+    }
 
     // =========================================================================
     // Finalize Vtable Diffs using full 3-wave match map
@@ -561,6 +610,13 @@ pub fn relocate_binaries(
                 ambig_candidates_by_old.insert(old_rva, cands);
             }
         }
+    }
+
+    if opts.progress {
+        eprintln!(
+            "[reloc] complete in {:.2}s total",
+            t_total.elapsed().as_secs_f64()
+        );
     }
 
     // Assemble final sorted `matches` list and `RelocSummary`.

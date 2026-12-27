@@ -693,6 +693,14 @@ pub fn merge_trace(
             if let Some(vc) = rtti.vcall_at(site_rva) {
                 if let Some(cand) = vc.candidates.iter().find(|c| c.func_rva == callee_rva) {
                     callee_rva = cand.resolved_target_rva;
+                } else if vc.candidates_truncated {
+                    if let Some(slot_ref) = rtti
+                        .vtables_containing_func(callee_rva)
+                        .into_iter()
+                        .find(|s| s.func_rva == callee_rva && s.slot_index == vc.slot_index)
+                    {
+                        callee_rva = slot_ref.resolved_target_rva;
+                    }
                 }
             }
         }

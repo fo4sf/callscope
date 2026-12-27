@@ -382,6 +382,18 @@ where
         }
     };
 
+    if !global.json {
+        if let Some(out_path) = &global.out {
+            if out_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                global.json = true;
+            }
+        }
+    }
+
     Ok(CliAction::Run {
         global,
         command: Box::new(command),
@@ -1313,7 +1325,7 @@ GLOBAL OPTIONS:
   --symbols <file>           Load symbol overlay (JSON/JSONL/CSV; repeatable)
   --addrlib <versionlib.bin> Load Address Library v2/v5 for id:<N> target resolution
   --json                     Emit structured JSON output
-  --out <file>               Write output to file instead of stdout
+  --out <file>               Write output to file instead of stdout (auto-enables --json for *.json)
   -h, --help                 Show help (global or per-subcommand)
   -V, --version              Show version
 
@@ -1383,6 +1395,29 @@ mod tests {
                     }
                     other => panic!("unexpected command: {other:?}"),
                 }
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn out_json_extension_infers_json_mode() {
+        match parse_args(["reloc", "old.exe", "new.exe", "--out", "report.json"]).unwrap() {
+            CliAction::Run { global, .. } => {
+                assert!(global.json, "--out *.json should auto-enable --json");
+                assert_eq!(global.out, Some(PathBuf::from("report.json")));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_args(["reloc", "old.exe", "new.exe", "--out", "REPORT.JSON"]).unwrap() {
+            CliAction::Run { global, .. } => {
+                assert!(global.json, "--out *.JSON should auto-enable --json");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_args(["reloc", "old.exe", "new.exe", "--out", "report.txt"]).unwrap() {
+            CliAction::Run { global, .. } => {
+                assert!(!global.json, "--out *.txt should remain human-readable text");
             }
             other => panic!("unexpected action: {other:?}"),
         }

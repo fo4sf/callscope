@@ -118,7 +118,7 @@ Global options are accepted before or after any subcommand:
 | `--symbols <file>` | Load a symbol overlay file (`JSON` address map, `c2scope` `tools/c2builds/*.json`, JSON array, `JSONL`, or `CSV`/`TSV`). Repeatable. |
 | `--addrlib <versionlib.bin>` | Load an Address Library v2 or v5 binary to enable `id:<N>` target resolution and overlay naming. |
 | `--json` | Emit structured JSON instead of human-readable tables. |
-| `--out <file>` | Write primary output to `<file>` instead of stdout. |
+| `--out <file>` | Write primary output to `<file>` instead of stdout (automatically enables `--json` when `<file>` ends with `.json`). |
 | `-h`, `--help` | Show top-level or per-subcommand help (`callscope <subcommand> --help`). |
 | `-V`, `--version` | Print `callscope` version. |
 

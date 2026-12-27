@@ -82,10 +82,26 @@ pub struct AnalysisContext {
 
 impl AnalysisContext {
     pub fn load(pe_path: &Path, global: &GlobalOpts) -> Result<Self, String> {
+        Self::load_with_vcalls(pe_path, global, true)
+    }
+
+    pub fn load_without_vcalls(pe_path: &Path, global: &GlobalOpts) -> Result<Self, String> {
+        Self::load_with_vcalls(pe_path, global, false)
+    }
+
+    pub fn load_with_vcalls(
+        pe_path: &Path,
+        global: &GlobalOpts,
+        resolve_vcalls: bool,
+    ) -> Result<Self, String> {
         let pe = Pe64::open(pe_path)
             .map_err(|e| format!("failed to load PE `{}`: {e}", pe_path.display()))?;
         let graph = CallGraph::build(&pe);
-        let rtti = RttiIndex::scan(&pe, &graph);
+        let rtti = if resolve_vcalls {
+            RttiIndex::scan(&pe, &graph)
+        } else {
+            RttiIndex::scan_without_vcalls(&pe, &graph)
+        };
         let mut symbols = pe.symbol_table();
         for sym_path in &global.symbols {
             symbols.load_file(sym_path).map_err(|e| {
@@ -633,6 +649,8 @@ struct InfoOutput {
     binary: String,
     pe: PeSummary,
     eh_function_count: usize,
+    max_exec_entropy: f64,
+    warnings: Vec<String>,
     sections: Vec<SectionInfo>,
     graph: CallGraphSummary,
     rtti: RttiSummary,
@@ -650,10 +668,26 @@ fn cmd_info(args: &InfoArgs, global: &GlobalOpts) -> Result<CommandOutcome, Stri
         .filter(|f| f.unwind.as_ref().is_some_and(UnwindInfo::has_ehandler))
         .count();
 
+    let max_exec_entropy = ctx.pe.max_exec_entropy();
+    let mut warnings = ctx.pe.detect_packing_warnings();
+    if graph_sum.function_count >= 1000
+        && graph_sum.call_edge_count.saturating_mul(10) < graph_sum.function_count
+    {
+        warnings.push(format!(
+            "unusually sparse call graph ({} call edges across {} functions); executable code may be encrypted, packed, or obfuscated",
+            graph_sum.call_edge_count, graph_sum.function_count
+        ));
+    }
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
+
     let payload = InfoOutput {
         binary: args.pe.display().to_string(),
         pe: pe_sum.clone(),
         eh_function_count,
+        max_exec_entropy,
+        warnings: warnings.clone(),
         sections: ctx.pe.sections.clone(),
         graph: graph_sum.clone(),
         rtti: rtti_sum.clone(),
@@ -692,6 +726,13 @@ fn cmd_info(args: &InfoArgs, global: &GlobalOpts) -> Result<CommandOutcome, Stri
         ),
     );
 
+    if !warnings.is_empty() {
+        write_section(&mut out, &format!("Warnings ({})", warnings.len()));
+        for w in &warnings {
+            let _ = writeln!(out, "  ! {w}");
+        }
+    }
+
     write_section(&mut out, &format!("Sections ({})", ctx.pe.sections.len()));
     let mut sec_tbl = Table::new(&[
         ("Name", Align::Left),
@@ -700,6 +741,7 @@ fn cmd_info(args: &InfoArgs, global: &GlobalOpts) -> Result<CommandOutcome, Stri
         ("RawPtr", Align::Right),
         ("RawSize", Align::Right),
         ("Perms", Align::Left),
+        ("Entropy", Align::Right),
         ("Chars", Align::Right),
     ]);
     for sec in &ctx.pe.sections {
@@ -710,6 +752,7 @@ fn cmd_info(args: &InfoArgs, global: &GlobalOpts) -> Result<CommandOutcome, Stri
             fmt_rva(sec.raw_ptr),
             fmt_rva(sec.raw_size),
             fmt_section_perms(sec),
+            format!("{:.2}", ctx.pe.section_entropy(sec)),
             format!("0x{:08x}", sec.characteristics),
         ]);
     }
@@ -848,7 +891,7 @@ struct FuncsOutput {
 }
 
 fn cmd_funcs(args: &FuncsArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
     let filter_lower = args.filter.as_ref().map(|f| f.to_ascii_lowercase());
 
     let mut rows = Vec::new();
@@ -1039,7 +1082,7 @@ struct CallersOutput {
 }
 
 fn cmd_callers(args: &CallersArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
     let target_rva = ctx.resolve(&args.target)?;
 
     let mut direct_callers = Vec::new();
@@ -1440,7 +1483,7 @@ struct PathOutput {
 }
 
 fn cmd_path(args: &PathArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+    let ctx = AnalysisContext::load_with_vcalls(&args.pe, global, args.trace.is_some())?;
     let from_rva = ctx.resolve(&args.from)?;
     let to_rva = ctx.resolve(&args.to)?;
 
@@ -1741,7 +1784,7 @@ fn format_xref_row(x: &DataXref, ctx: &AnalysisContext) -> XrefEntryRow {
 }
 
 fn cmd_xrefs(args: &XrefsArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
 
     if let Some(substr) = &args.string_substr {
         let raw_hits = ctx.graph.string_xrefs_ci(&ctx.pe, substr);
@@ -2002,7 +2045,7 @@ fn parse_slot_index_arg(s: &str) -> Result<usize, String> {
 }
 
 fn cmd_rtti(args: &RttiArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
 
     // Mode 1: --overrides <class> <slot>
     if let Some((cls_name, slot_str)) = &args.overrides {
@@ -2347,7 +2390,11 @@ fn cmd_vcall(args: &VcallArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
                 let cand_hit = vc.candidates.iter().any(|c| {
                     c.class_name.to_ascii_lowercase().contains(pat)
                         || c.mangled_class_name.to_ascii_lowercase().contains(pat)
-                });
+                }) || (vc.candidates_truncated
+                    && ctx.rtti.vcall_candidates(vc).iter().any(|c| {
+                        c.class_name.to_ascii_lowercase().contains(pat)
+                            || c.mangled_class_name.to_ascii_lowercase().contains(pat)
+                    }));
                 if !narrowed_hit && !cand_hit {
                     return false;
                 }
@@ -2394,7 +2441,7 @@ fn cmd_vcall(args: &VcallArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
             VcallConfidence::HierarchyNarrowed => "HierarchyNarrowed",
             VcallConfidence::SlotWide => "SlotWide",
         };
-        let cands: Vec<String> = vc
+        let mut cands: Vec<String> = vc
             .candidates
             .iter()
             .map(|c| {
@@ -2411,6 +2458,17 @@ fn cmd_vcall(args: &VcallArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
                 )
             })
             .collect();
+        if vc.candidates_truncated {
+            let total = vc.candidate_count();
+            if cands.is_empty() {
+                cands.push(format!(
+                    "({total} candidates omitted; filter with --class or --func)"
+                ));
+            } else {
+                let omitted = total.saturating_sub(cands.len());
+                cands.push(format!("... (+{omitted} more, {total} total)"));
+            }
+        }
         tbl.push_row([
             format!("{} ({})", ctx.label(vc.caller_rva), fmt_rva(vc.caller_rva)),
             fmt_rva(vc.site_rva),
@@ -2430,7 +2488,7 @@ fn cmd_vcall(args: &VcallArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
 // ============================================================================
 
 fn cmd_hook(args: &HookArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+    let ctx = AnalysisContext::load_with_vcalls(&args.pe, global, args.callsite)?;
     let target_rva = ctx.resolve(&args.target)?;
 
     if args.callsite {
@@ -2859,7 +2917,7 @@ struct SigScanOutput {
 }
 
 fn cmd_sig(args: &SigArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
 
     if let Some(pat_str) = &args.scan {
         let parsed = parse_pattern(pat_str)
@@ -3049,7 +3107,15 @@ fn collect_overlay_hints(symbols: &SymbolTable) -> BTreeMap<u32, String> {
 fn cmd_reloc(args: &RelocArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
     let mut old_global = global.clone();
     old_global.symbols.extend(args.old_symbols.iter().cloned());
-    let old_ctx = AnalysisContext::load(&args.old_pe, &old_global)?;
+    let t_old = std::time::Instant::now();
+    eprintln!("[reloc] loading old PE: {}...", args.old_pe.display());
+    let old_ctx = AnalysisContext::load_without_vcalls(&args.old_pe, &old_global)?;
+    eprintln!(
+        "[reloc] old PE ready ({} funcs, {} RTTI classes) in {:.2}s",
+        old_ctx.graph.functions.len(),
+        old_ctx.rtti.classes.len(),
+        t_old.elapsed().as_secs_f64()
+    );
 
     let new_global = GlobalOpts {
         symbols: args.new_symbols.clone(),
@@ -3057,12 +3123,21 @@ fn cmd_reloc(args: &RelocArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
         json: global.json,
         out: None,
     };
-    let new_ctx = AnalysisContext::load(&args.new_pe, &new_global)?;
+    let t_new = std::time::Instant::now();
+    eprintln!("[reloc] loading new PE: {}...", args.new_pe.display());
+    let new_ctx = AnalysisContext::load_without_vcalls(&args.new_pe, &new_global)?;
+    eprintln!(
+        "[reloc] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
+        new_ctx.graph.functions.len(),
+        new_ctx.rtti.classes.len(),
+        t_new.elapsed().as_secs_f64()
+    );
 
     let opts = RelocOptions {
         use_export_names: args.use_exports,
         old_symbol_hints: collect_overlay_hints(&old_ctx.symbols),
         new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
+        progress: true,
         ..RelocOptions::default()
     };
 
@@ -3732,7 +3807,7 @@ fn cmd_addrlib_check(
     args: &AddrlibCheckArgs,
     global: &GlobalOpts,
 ) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
     let lib = AddrLib::open(&args.versionlib).map_err(|e| {
         format!(
             "failed to load Address Library `{}`: {e}",
@@ -4114,7 +4189,7 @@ fn cmd_export(args: &ExportArgs, global: &GlobalOpts) -> Result<CommandOutcome, 
         let new_pe = Pe64::open(new_pe_path)
             .map_err(|e| format!("failed to load new PE `{}`: {e}", new_pe_path.display()))?;
         let new_graph = CallGraph::build(&new_pe);
-        let new_rtti = RttiIndex::scan(&new_pe, &new_graph);
+        let new_rtti = RttiIndex::scan_without_vcalls(&new_pe, &new_graph);
         let reloc_opts = RelocOptions {
             use_export_names: args.use_exports,
             old_symbol_hints: collect_overlay_hints(&ctx.symbols),
