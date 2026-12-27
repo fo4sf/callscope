@@ -277,6 +277,7 @@ pub(crate) fn align_all_vtables(
     known_new_to_old: &FastU32Map<u32>,
     old_names: &BTreeMap<u32, String>,
     new_names: &BTreeMap<u32, String>,
+    cross_game: bool,
 ) -> VtableAlignmentResult {
     let class_pairs = match_rtti_classes(old_rtti, new_rtti);
 
@@ -313,6 +314,7 @@ pub(crate) fn align_all_vtables(
                 old_names,
                 new_names,
                 base_hint,
+                cross_game,
             );
 
             // Record slot transition map for derived classes.
@@ -557,6 +559,7 @@ fn compute_slot_similarity(
     old_names: &BTreeMap<u32, String>,
     new_names: &BTreeMap<u32, String>,
     base_hint: Option<&BTreeMap<usize, usize>>,
+    cross_game: bool,
 ) -> f64 {
     // Pure virtual stubs (`_purecall`).
     if old_s.is_pure_stub && new_s.is_pure_stub {
@@ -602,7 +605,7 @@ fn compute_slot_similarity(
         pair_struct_sim(old_t, new_t, old_feats, new_feats, idf)
     } else if old_feats.get(old_s.func_rva).is_some() && new_feats.get(new_s.func_rva).is_some() {
         pair_struct_sim(old_s.func_rva, new_s.func_rva, old_feats, new_feats, idf)
-    } else if old_t == new_t && old_s.func_rva == new_s.func_rva {
+    } else if !cross_game && old_t == new_t && old_s.func_rva == new_s.func_rva {
         0.90
     } else {
         0.0
@@ -637,6 +640,7 @@ fn align_single_vtable(
     old_names: &BTreeMap<u32, String>,
     new_names: &BTreeMap<u32, String>,
     base_hint: Option<&BTreeMap<usize, usize>>,
+    cross_game: bool,
 ) -> VtableDiff {
     let m = old_vt.slots.len();
     let n = new_vt.slots.len();
@@ -656,6 +660,7 @@ fn align_single_vtable(
                 old_names,
                 new_names,
                 base_hint,
+                cross_game,
             );
         }
     }
@@ -947,5 +952,127 @@ fn make_removed_diff(os: &VtableSlot) -> VtableSlotDiff {
         is_pure_stub: os.is_pure_stub,
         similarity: 0.0,
         status: VtableSlotStatus::Removed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::features::new_u32_map;
+
+    #[test]
+    fn unindexed_slot_same_rva_fallback_respects_cross_game() {
+        let old_slot = VtableSlot {
+            index: 0,
+            byte_offset: 0,
+            func_rva: 0x4000,
+            is_pure_stub: false,
+            adjustor_delta: None,
+            resolved_target_rva: 0x4000,
+        };
+        let new_slot = old_slot.clone();
+        let empty_feats = BinaryFeatures {
+            by_rva: new_u32_map(0),
+            ordered_rvas: Vec::new(),
+        };
+        let idf = IdfTable::build(&empty_feats, &empty_feats);
+        let empty_map = new_u32_map(0);
+        let empty_names = BTreeMap::new();
+
+        let sim_same = compute_slot_similarity(
+            &old_slot,
+            &new_slot,
+            &empty_feats,
+            &empty_feats,
+            &idf,
+            &empty_map,
+            &empty_map,
+            &empty_names,
+            &empty_names,
+            None,
+            false,
+        );
+        let sim_cross = compute_slot_similarity(
+            &old_slot,
+            &new_slot,
+            &empty_feats,
+            &empty_feats,
+            &idf,
+            &empty_map,
+            &empty_map,
+            &empty_names,
+            &empty_names,
+            None,
+            true,
+        );
+        assert_eq!(sim_same, 0.90);
+        assert_eq!(sim_cross, 0.0);
+
+        // Verify propagation through align_all_vtables.
+        let vt = VtableInfo {
+            class_name: "Widget".into(),
+            mangled_class_name: ".?AVWidget@@".into(),
+            vtable_rva: 0x5000,
+            col_rva: 0x5100,
+            subobject_offset: 0,
+            cd_offset: 0,
+            is_primary: true,
+            base_subobject: None,
+            slots: vec![old_slot],
+        };
+        let cls = ClassInfo {
+            mangled_name: ".?AVWidget@@".into(),
+            demangled_name: "Widget".into(),
+            type_descriptor_rva: 0x5200,
+            hierarchy_rva: 0x5300,
+            attributes: 1,
+            bases: Vec::new(),
+            direct_bases: Vec::new(),
+            derived_classes: Vec::new(),
+            vtables: vec![vt.clone()],
+            ctors: Vec::new(),
+            dtors: Vec::new(),
+        };
+        let raw = serde_json::json!({
+            "classes": [cls],
+            "vtables": [vt],
+            "vcall_resolutions": []
+        })
+        .to_string();
+        let rtti = RttiIndex::from_json(&raw).expect("synthetic RttiIndex");
+
+        let res_same = align_all_vtables(
+            &rtti,
+            &rtti,
+            &empty_feats,
+            &empty_feats,
+            &idf,
+            &empty_map,
+            &empty_map,
+            &empty_names,
+            &empty_names,
+            false,
+        );
+        assert_eq!(res_same.diffs[0].slots[0].similarity, 0.90);
+        assert_eq!(res_same.slot_anchors.len(), 1);
+
+        let res_cross = align_all_vtables(
+            &rtti,
+            &rtti,
+            &empty_feats,
+            &empty_feats,
+            &idf,
+            &empty_map,
+            &empty_map,
+            &empty_names,
+            &empty_names,
+            true,
+        );
+        assert!(res_cross.slot_anchors.is_empty());
+        assert!(res_cross
+            .diffs[0]
+            .slots
+            .iter()
+            .all(|s| s.similarity == 0.0));
     }
 }

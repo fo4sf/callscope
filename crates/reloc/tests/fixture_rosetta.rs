@@ -6,8 +6,13 @@ use std::path::PathBuf;
 
 use graph::CallGraph;
 use pe64::Pe64;
+use reloc::rosetta::{
+    evaluate_rosetta_pairs, rosetta_match_combined, KnownPair, RosettaAgreement,
+    RosettaConfidence,
+};
 use reloc::{
-    rosetta_match_prepared, PreparedRosettaBinary, PreparedRosettaFunc, RosettaOptions,
+    relocate_binaries, rosetta_match_prepared, PreparedRosettaBinary, PreparedRosettaFunc,
+    RelocOptions, RosettaOptions,
 };
 use rtti::RttiIndex;
 use serde_json::Value;
@@ -133,10 +138,19 @@ fn fixture_rosetta_matches_vtable_strings_imports_and_shifted_slots() {
             ..RosettaOptions::default()
         },
     );
-    assert!(
-        ov_report.summary.matched_high_confidence >= 1,
-        "expected >=1 high-confidence exact vtable slot match, got {:?}",
+    assert_eq!(
+        ov_report.summary.matched_high_confidence, 0,
+        "standalone rosetta must never mark High without reloc agreement, got {:?}",
         ov_report.summary
+    );
+    assert!(
+        ov_report.summary.matched_low_confidence >= 1,
+        "expected >=1 low-confidence standalone exact vtable slot match, got {:?}",
+        ov_report.summary
+    );
+    assert_eq!(
+        ov_report.summary.rosetta_only,
+        ov_report.summary.matched_candidates
     );
 
     // Exact vtable slot match (BaseA::tick or Derived::tick).
@@ -378,10 +392,21 @@ fn fixture_rosetta_use_rtti_matched_only_and_limit() {
         full.summary.source_evaluated >= 1,
         "expected RTTI-labeled source functions to be evaluated"
     );
-    assert!(
-        full.summary.matched_high_confidence >= 1,
-        "expected >=1 high-confidence RTTI slot match, got {:?}",
+    assert_eq!(
+        full.summary.matched_high_confidence, 0,
+        "standalone rosetta must never mark High without reloc agreement, got {:?}",
         full.summary
+    );
+    assert!(
+        full.summary.matched_low_confidence >= 1,
+        "expected >=1 low-confidence RTTI slot match, got {:?}",
+        full.summary
+    );
+    assert!(
+        full.matches.iter().all(|m| {
+            m.confidence == RosettaConfidence::Low && m.agreement == RosettaAgreement::RosettaOnly
+        }),
+        "standalone matched_only rows must all be Low/RosettaOnly"
     );
     assert!(
         full.matches.iter().all(|m| !m.candidates.is_empty()),
@@ -410,3 +435,72 @@ fn fixture_rosetta_use_rtti_matched_only_and_limit() {
     assert_eq!(limited.summary.source_evaluated, full.summary.source_evaluated);
     assert_eq!(limited.summary.unmatched, full.summary.unmatched);
 }
+
+#[test]
+fn fixture_rosetta_combined_and_eval() {
+    let (v1, g1, r1, v2, g2, r2, manifest) = load_fixtures();
+    let mut s1_ov = pe64::SymbolTable::new(v1.image_base);
+    let base_tick_v1 = manifest_rva(&manifest, "v1", "internal_symbols", "BaseA::tick");
+    let base_tick_v2 = manifest_rva(&manifest, "v2", "internal_symbols", "BaseA::tick");
+    let derived_tick_v1 = manifest_rva(&manifest, "v1", "internal_symbols", "Derived::tick");
+    let derived_tick_v2 = manifest_rva(&manifest, "v2", "internal_symbols", "Derived::tick");
+    s1_ov.insert(base_tick_v1, "BaseA::tick");
+    s1_ov.insert(derived_tick_v1, "Derived::tick");
+
+    let s2_empty = pe64::SymbolTable::new(v2.image_base);
+    let src_ov = PreparedRosettaBinary::extract(&v1, &g1, &r1, &s1_ov, false);
+    let tgt_ov = PreparedRosettaBinary::extract(&v2, &g2, &r2, &s2_empty, false);
+
+    let reloc_opts = RelocOptions {
+        use_export_names: false,
+        ..RelocOptions::default()
+    };
+    let reloc_report = relocate_binaries(&v1, &g1, &r1, &v2, &g2, &r2, &reloc_opts);
+    let combined = rosetta_match_combined(
+        &src_ov,
+        &tgt_ov,
+        &reloc_report,
+        &RosettaOptions {
+            min_score: 0.25,
+            ..RosettaOptions::default()
+        },
+    );
+
+    assert!(
+        combined.summary.matched_high_confidence >= 1,
+        "expected >=1 High BothAgree match in combined mode, got {:?}",
+        combined.summary
+    );
+    assert_eq!(
+        combined.summary.both_agree,
+        combined.summary.matched_high_confidence + combined.summary.target_conflicts_demoted
+    );
+
+    let derived = combined
+        .matches
+        .iter()
+        .find(|m| m.source_rva == derived_tick_v1)
+        .expect("Derived::tick in combined report");
+    assert_eq!(derived.confidence, RosettaConfidence::High);
+    assert_eq!(derived.agreement, RosettaAgreement::BothAgree);
+    assert_eq!(derived.target_rva, Some(derived_tick_v2));
+
+    let pairs = vec![
+        KnownPair {
+            source_rva: base_tick_v1,
+            target_rva: Some(base_tick_v2),
+            label: Some("BaseA::tick".to_string()),
+        },
+        KnownPair {
+            source_rva: derived_tick_v1,
+            target_rva: Some(derived_tick_v2),
+            label: Some("Derived::tick".to_string()),
+        },
+    ];
+    let eval = evaluate_rosetta_pairs(&pairs, &combined);
+    assert_eq!(eval.total_pairs, 2);
+    assert!(eval.high.right >= 1, "expected >=1 high.right, got {eval:?}");
+    assert_eq!(eval.high.wrong, 0, "unexpected wrong high match: {eval:?}");
+    assert_eq!(eval.high.right + eval.high.wrong + eval.high.no_answer, 2);
+}
+

@@ -43,10 +43,11 @@ use pe64::{
     Pe64, PeSummary, ResourceWriteError, SectionInfo, SymbolTable, UnwindInfo,
 };
 use reloc::{
-    precompute_old_hooks, relocate_binaries, relocate_hooks, relocate_hooks_with_precomputed_old,
-    relocate_prepared, rosetta_match_prepared, HookPortfolioReport, HookRelocVerdict, HookSpec,
-    PreparedRelocBinary, PreparedRosettaBinary, RelocOptions, RelocReport, RelocStatus,
-    RosettaOptions, RosettaReport, VtableDiff, VtableSlotStatus,
+    evaluate_rosetta_pairs, parse_known_pairs, precompute_old_hooks, relocate_binaries,
+    relocate_hooks, relocate_hooks_with_precomputed_old, relocate_prepared, rosetta_match_combined,
+    rosetta_match_prepared, HookPortfolioReport, HookRelocVerdict, HookSpec, PreparedRelocBinary,
+    PreparedRosettaBinary, RelocOptions, RelocReport, RelocStatus, RosettaAgreement,
+    RosettaConfidence, RosettaOptions, RosettaReport, VtableDiff, VtableSlotStatus,
 };
 use rtti::{
     ClassInfo, NarrowedRoot, RttiIndex, RttiScanOptions, RttiSummary, SlotOverride,
@@ -63,8 +64,8 @@ use trace::{
 use crate::args::{
     parse_u32_auto, AddrlibCheckArgs, CalleesArgs, CallersArgs, Command, DbArgs, DumpArgs,
     ExportArgs, FuncsArgs, GlobalOpts, HookArgs, InfoArgs, MapArgs, MergeTraceArgs, PathArgs,
-    RelocArgs, RosettaArgs, RttiArgs, ScanContractsArgs, SigArgs, UnwindDumpArgs, UpdateCheckArgs,
-    VcallArgs, XrefsArgs,
+    RelocArgs, RosettaArgs, RosettaEvalArgs, RttiArgs, ScanContractsArgs, SigArgs, UnwindDumpArgs,
+    UpdateCheckArgs, VcallArgs, XrefsArgs,
 };
 use crate::format::{
     display_name, escape_display_string, fmt_eh_kind, fmt_hex_bytes, fmt_opt_rva, fmt_rva,
@@ -625,6 +626,7 @@ pub fn execute(
         Command::Map(args) => cmd_map(&args, global, guard),
         Command::Dump(args) => cmd_dump(&args, global, guard),
         Command::Rosetta(args) => cmd_rosetta(&args, global, guard),
+        Command::RosettaEval(args) => cmd_rosetta_eval(&args, global, guard),
     }
 }
 
@@ -3755,6 +3757,7 @@ fn cmd_reloc(
     )?;
     let opts = RelocOptions {
         use_export_names: args.use_exports,
+        cross_game: args.cross_game,
         old_symbol_hints,
         new_symbol_hints,
         progress: true,
@@ -3913,10 +3916,11 @@ fn cmd_reloc(
     write_kv(
         &mut out,
         "Mode",
-        if payload.reloc.use_export_names {
-            "export-assisted"
-        } else {
-            "stripped structural"
+        match (payload.reloc.use_export_names, args.cross_game) {
+            (true, true) => "export-assisted (cross-game)",
+            (true, false) => "export-assisted",
+            (false, true) => "stripped structural (cross-game)",
+            (false, false) => "stripped structural",
         },
     );
     write_kv(
@@ -8426,7 +8430,7 @@ fn cmd_dump(
 }
 
 // ============================================================================
-// 22. rosetta
+// 22. rosetta & 23. rosetta-eval
 // ============================================================================
 
 #[derive(Serialize)]
@@ -8436,42 +8440,88 @@ struct RosettaCommandOutput {
     seed: Option<RosettaSeedSummary>,
 }
 
-fn cmd_rosetta(
-    args: &RosettaArgs,
+struct RosettaPairSpec<'a> {
+    source_pe: &'a Path,
+    target_pe: &'a Path,
+    source_map: Option<&'a Path>,
+    source_symbols: &'a [PathBuf],
+    target_symbols: &'a [PathBuf],
+    use_exports: bool,
+    use_rtti: bool,
+    rosetta_only: bool,
+    need_target_meta: bool,
+}
+
+type TargetBuildMeta = (String, u64, u32, u32);
+
+/// Execute Rosetta matching (combined with cross-game stripped `reloc` unless `rosetta_only`)
+/// with strict sequential low-RAM staging so only one full PE image is resident at a time.
+fn run_rosetta_pair(
+    spec: &RosettaPairSpec<'_>,
+    opts: &RosettaOptions,
     global: &GlobalOpts,
     guard: &MemoryGuard,
-) -> Result<CommandOutcome, CommandError> {
+) -> Result<(RosettaReport, Option<TargetBuildMeta>), CommandError> {
     let profile = guard.select_profile();
-    eprintln!("{}", format_guard_progress_line("rosetta", guard));
 
-    // 1. Load source PE, extract compact Rosetta features, then drop source PE completely.
+    // 1. Load source PE, extract compact Rosetta (and optional reloc) features, then release PE.
     let mut source_global = global.clone();
-    source_global.map = args.source_map.clone().or_else(|| global.map.clone());
-    source_global.symbols.extend(args.source_symbols.iter().cloned());
+    source_global.map = spec
+        .source_map
+        .map(Path::to_path_buf)
+        .or_else(|| global.map.clone());
+    source_global
+        .symbols
+        .extend(spec.source_symbols.iter().cloned());
     let t_src = std::time::Instant::now();
-    eprintln!("[rosetta] loading source PE: {}...", args.source_pe.display());
+    eprintln!("[rosetta] loading source PE: {}...", spec.source_pe.display());
     let source_ctx = AnalysisContext::load_with_profile(
-        &args.source_pe,
+        spec.source_pe,
         &source_global,
         true,
         guard,
         Some(profile),
     )?;
-    let mut source_prepared = PreparedRosettaBinary::extract(
+    let mut source_rosetta = PreparedRosettaBinary::extract(
         &source_ctx.pe,
         &source_ctx.graph,
         &source_ctx.rtti,
         &source_ctx.symbols,
-        args.use_exports,
+        spec.use_exports,
     );
-    if args.use_rtti {
-        source_prepared.apply_rtti_vtable_names();
+    if spec.use_rtti {
+        source_rosetta.apply_rtti_vtable_names();
     }
     let src_rtti_len = source_ctx.rtti.classes.len();
-    drop(source_ctx);
+    let source_reloc = if !spec.rosetta_only {
+        let AnalysisContext {
+            pe,
+            graph,
+            rtti,
+            symbols,
+            addrlib,
+            labels,
+        } = source_ctx;
+        let prepared = PreparedRelocBinary::extract_checked(
+            &pe,
+            &graph,
+            rtti,
+            profile.decode_batch_size(),
+            Some(guard),
+        )?;
+        drop(pe);
+        drop(graph);
+        drop(symbols);
+        drop(addrlib);
+        drop(labels);
+        Some(prepared)
+    } else {
+        drop(source_ctx);
+        None
+    };
     eprintln!(
         "[rosetta] staged source PE ({} funcs, {} RTTI classes) in {:.2}s; released before loading target",
-        source_prepared.function_count(),
+        source_rosetta.function_count(),
         src_rtti_len,
         t_src.elapsed().as_secs_f64()
     );
@@ -8479,7 +8529,7 @@ fn cmd_rosetta(
 
     // 2. Load target PE cleanly (never overlay source map onto target).
     let target_global = GlobalOpts {
-        symbols: args.target_symbols.clone(),
+        symbols: spec.target_symbols.to_vec(),
         map: None,
         addrlib: None,
         max_ram: global.max_ram,
@@ -8491,41 +8541,108 @@ fn cmd_rosetta(
         out: None,
     };
     let t_tgt = std::time::Instant::now();
-    eprintln!("[rosetta] loading target PE: {}...", args.target_pe.display());
+    eprintln!("[rosetta] loading target PE: {}...", spec.target_pe.display());
     let target_ctx = AnalysisContext::load_with_profile(
-        &args.target_pe,
+        spec.target_pe,
         &target_global,
         true,
         guard,
         Some(profile),
     )?;
-    let target_meta = args.seed_map.as_ref().map(|_| {
-        (
+    let target_meta = if spec.need_target_meta {
+        Some((
             target_ctx.pe.sha256_hex(),
             target_ctx.pe.image_base,
             target_ctx.pe.timestamp,
             target_ctx.pe.size_of_image,
-        )
-    });
-    let mut target_prepared = PreparedRosettaBinary::extract(
+        ))
+    } else {
+        None
+    };
+    let mut target_rosetta = PreparedRosettaBinary::extract(
         &target_ctx.pe,
         &target_ctx.graph,
         &target_ctx.rtti,
         &target_ctx.symbols,
-        args.use_exports,
+        spec.use_exports,
     );
-    if args.use_rtti {
-        target_prepared.apply_rtti_vtable_names();
+    if spec.use_rtti {
+        target_rosetta.apply_rtti_vtable_names();
     }
     let tgt_rtti_len = target_ctx.rtti.classes.len();
-    drop(target_ctx);
+    let target_reloc = if !spec.rosetta_only {
+        let AnalysisContext {
+            pe,
+            graph,
+            rtti,
+            symbols,
+            addrlib,
+            labels,
+        } = target_ctx;
+        let prepared = PreparedRelocBinary::extract_checked(
+            &pe,
+            &graph,
+            rtti,
+            profile.decode_batch_size(),
+            Some(guard),
+        )?;
+        drop(pe);
+        drop(graph);
+        drop(symbols);
+        drop(addrlib);
+        drop(labels);
+        Some(prepared)
+    } else {
+        drop(target_ctx);
+        None
+    };
     eprintln!(
         "[rosetta] staged target PE ({} funcs, {} RTTI classes) in {:.2}s",
-        target_prepared.function_count(),
+        target_rosetta.function_count(),
         tgt_rtti_len,
         t_tgt.elapsed().as_secs_f64()
     );
 
+    let rosetta = if let (Some(src_reloc), Some(tgt_reloc)) = (source_reloc, target_reloc) {
+        let reloc_opts = RelocOptions {
+            cross_game: true,
+            use_export_names: false,
+            progress: true,
+            low_ram: profile == MemoryProfile::LowRam,
+            ..RelocOptions::default()
+        };
+        let reloc_report = relocate_prepared(&src_reloc, &tgt_reloc, &reloc_opts);
+        drop(src_reloc);
+        drop(tgt_reloc);
+        rosetta_match_combined(&source_rosetta, &target_rosetta, &reloc_report, opts)
+    } else {
+        rosetta_match_prepared(&source_rosetta, &target_rosetta, opts)
+    };
+    drop(source_rosetta);
+    drop(target_rosetta);
+    guard.check("after rosetta matching")?;
+
+    Ok((rosetta, target_meta))
+}
+
+fn cmd_rosetta(
+    args: &RosettaArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    eprintln!("{}", format_guard_progress_line("rosetta", guard));
+
+    let spec = RosettaPairSpec {
+        source_pe: &args.source_pe,
+        target_pe: &args.target_pe,
+        source_map: args.source_map.as_deref(),
+        source_symbols: &args.source_symbols,
+        target_symbols: &args.target_symbols,
+        use_exports: args.use_exports,
+        use_rtti: args.use_rtti,
+        rosetta_only: args.rosetta_only,
+        need_target_meta: args.seed_map.is_some(),
+    };
     let opts = RosettaOptions {
         filter: args.filter.clone(),
         include_unnamed: args.include_unnamed,
@@ -8535,10 +8652,7 @@ fn cmd_rosetta(
         top_k: args.top_k,
         ..RosettaOptions::default()
     };
-    let rosetta = rosetta_match_prepared(&source_prepared, &target_prepared, &opts);
-    drop(source_prepared);
-    drop(target_prepared);
-    guard.check("after rosetta matching")?;
+    let (rosetta, target_meta) = run_rosetta_pair(&spec, &opts, global, guard)?;
 
     let seed = if let (Some(map_path), Some((tgt_sha, tgt_ib, tgt_ts, tgt_sz))) =
         (&args.seed_map, target_meta)
@@ -8590,15 +8704,42 @@ fn cmd_rosetta(
             args.target_pe.display()
         ),
     );
+    write_kv(
+        &mut out,
+        "Mode",
+        if args.rosetta_only {
+            "rosetta-only"
+        } else {
+            "combined (reloc cross-game + rosetta)"
+        },
+    );
     write_kv(&mut out, "Source Evaluated", s.source_evaluated.to_string());
     write_kv(
         &mut out,
-        "Matched (High / Any / Unm)",
+        "Matches (High / Med / Low / Unm)",
         format!(
-            "{} / {} / {}",
-            s.matched_high_confidence, s.matched_candidates, s.unmatched
+            "{} / {} / {} / {}",
+            s.matched_high_confidence,
+            s.matched_medium_confidence,
+            s.matched_low_confidence,
+            s.unmatched
         ),
     );
+    write_kv(
+        &mut out,
+        "Agreement (Both / Reloc / Dis / Ros)",
+        format!(
+            "{} / {} / {} / {}",
+            s.both_agree, s.reloc_only, s.disagree, s.rosetta_only
+        ),
+    );
+    if s.target_conflicts_demoted > 0 {
+        write_kv(
+            &mut out,
+            "Target Conflicts Demoted",
+            s.target_conflicts_demoted.to_string(),
+        );
+    }
     write_kv(
         &mut out,
         "Shared RTTI / Rare Strings",
@@ -8610,8 +8751,10 @@ fn cmd_rosetta(
             &mut out,
             "Map Seeded (ai_guess)",
             format!(
-                "seeded={}, skipped(existing={}, low_score={}, ambiguous={}, unnamed={}), batch={}",
+                "seeded={}, skipped(not_high={}, target_conflict={}, existing={}, low_score={}, ambiguous={}, unnamed={}), batch={}",
                 sd.seeded,
+                sd.skipped_not_high,
+                sd.skipped_target_conflict,
                 sd.skipped_existing,
                 sd.skipped_low_score,
                 sd.skipped_ambiguous,
@@ -8633,6 +8776,7 @@ fn cmd_rosetta(
         };
         write_section(&mut out, &header);
         let mut tbl = Table::new(&[
+            ("Tier", Align::Left),
             ("Src RVA", Align::Right),
             ("Source Name", Align::Left),
             ("Target RVA", Align::Right),
@@ -8641,32 +8785,271 @@ fn cmd_rosetta(
             ("Signals", Align::Left),
         ]);
         for m in &payload.rosetta.matches {
-            let src_name = m
-                .source_name
-                .as_deref()
-                .unwrap_or("-");
-            if let Some(c0) = m.candidates.first() {
-                tbl.push_row([
-                    m.source_rva_hex.clone(),
-                    truncate_str(src_name, 36),
-                    c0.target_rva_hex.clone(),
-                    format!("{:.3}", c0.score),
-                    format!("{:.3}", m.margin),
-                    truncate_str(&c0.signals.join(", "), 64),
-                ]);
-            } else {
-                tbl.push_row([
-                    m.source_rva_hex.clone(),
-                    truncate_str(src_name, 36),
-                    "-".to_string(),
-                    "0.000".to_string(),
-                    "0.000".to_string(),
-                    "(no candidate)".to_string(),
-                ]);
+            let src_name = m.source_name.as_deref().unwrap_or("-");
+            match (m.confidence, m.agreement) {
+                (RosettaConfidence::High, RosettaAgreement::BothAgree) => {
+                    let tgt = m
+                        .target_rva_hex
+                        .as_deref()
+                        .or_else(|| m.candidates.first().map(|c| c.target_rva_hex.as_str()))
+                        .unwrap_or("-");
+                    let ros_sig = m
+                        .candidates
+                        .first()
+                        .map(|c| c.signals.join(", "))
+                        .unwrap_or_default();
+                    let signals = match &m.reloc_pick {
+                        Some(rp) if !ros_sig.is_empty() => {
+                            format!("reloc={:.3} | {ros_sig}", rp.score)
+                        }
+                        Some(rp) => format!("reloc={:.3} ({})", rp.score, rp.evidence),
+                        None => ros_sig,
+                    };
+                    tbl.push_row([
+                        "high:both_agree".to_string(),
+                        m.source_rva_hex.clone(),
+                        truncate_str(src_name, 36),
+                        tgt.to_string(),
+                        format!("{:.3}", m.top_score),
+                        format!("{:.3}", m.margin),
+                        truncate_str(&signals, 64),
+                    ]);
+                }
+                (RosettaConfidence::Low, RosettaAgreement::BothAgree) => {
+                    let tgt = m
+                        .target_rva_hex
+                        .as_deref()
+                        .or_else(|| m.candidates.first().map(|c| c.target_rva_hex.as_str()))
+                        .unwrap_or("-");
+                    let ros_sig = m
+                        .candidates
+                        .first()
+                        .map(|c| c.signals.join(", "))
+                        .unwrap_or_default();
+                    let signals = if ros_sig.is_empty() {
+                        "target collision".to_string()
+                    } else {
+                        format!("target collision | {ros_sig}")
+                    };
+                    tbl.push_row([
+                        "low:both_agree*".to_string(),
+                        m.source_rva_hex.clone(),
+                        truncate_str(src_name, 36),
+                        tgt.to_string(),
+                        format!("{:.3}", m.top_score),
+                        format!("{:.3}", m.margin),
+                        truncate_str(&signals, 64),
+                    ]);
+                }
+                (RosettaConfidence::Medium, RosettaAgreement::RelocOnly) => {
+                    let tgt = m
+                        .target_rva_hex
+                        .as_deref()
+                        .or_else(|| m.reloc_pick.as_ref().map(|rp| rp.target_rva_hex.as_str()))
+                        .unwrap_or("-");
+                    let score = m.reloc_pick.as_ref().map_or(m.top_score, |rp| rp.score);
+                    let signals = match &m.reloc_pick {
+                        Some(rp) if !rp.evidence.is_empty() => {
+                            format!("reloc({:?}): {}", rp.wave, rp.evidence)
+                        }
+                        Some(rp) => format!("reloc({:?})", rp.wave),
+                        None => "reloc_only".to_string(),
+                    };
+                    tbl.push_row([
+                        "med:reloc_only".to_string(),
+                        m.source_rva_hex.clone(),
+                        truncate_str(src_name, 36),
+                        tgt.to_string(),
+                        format!("{score:.3}"),
+                        "-".to_string(),
+                        truncate_str(&signals, 64),
+                    ]);
+                }
+                (_, RosettaAgreement::Disagree) => {
+                    let rp_hex = m
+                        .reloc_pick
+                        .as_ref()
+                        .map_or("-", |rp| rp.target_rva_hex.as_str());
+                    let rp_score = m.reloc_pick.as_ref().map_or(0.0, |rp| rp.score);
+                    let rp_ev = m.reloc_pick.as_ref().map_or("", |rp| rp.evidence.as_str());
+                    let c0 = m.candidates.first();
+                    let ros_hex = c0.map_or("-", |c| c.target_rva_hex.as_str());
+                    let ros_score = c0.map_or(m.top_score, |c| c.score);
+                    let ros_sig = c0.map(|c| c.signals.join(", ")).unwrap_or_default();
+                    let signals = format!("reloc: {rp_ev} | ros: {ros_sig}");
+                    tbl.push_row([
+                        "low:disagree".to_string(),
+                        m.source_rva_hex.clone(),
+                        truncate_str(src_name, 36),
+                        format!("reloc={rp_hex}/ros={ros_hex}"),
+                        format!("r:{rp_score:.2}/s:{ros_score:.2}"),
+                        format!("{:.3}", m.margin),
+                        truncate_str(&signals, 64),
+                    ]);
+                }
+                (_, RosettaAgreement::RosettaOnly) => {
+                    if let Some(c0) = m.candidates.first() {
+                        tbl.push_row([
+                            "low:rosetta_only".to_string(),
+                            m.source_rva_hex.clone(),
+                            truncate_str(src_name, 36),
+                            c0.target_rva_hex.clone(),
+                            format!("{:.3}", c0.score),
+                            format!("{:.3}", m.margin),
+                            truncate_str(&c0.signals.join(", "), 64),
+                        ]);
+                    } else {
+                        tbl.push_row([
+                            "low:rosetta_only".to_string(),
+                            m.source_rva_hex.clone(),
+                            truncate_str(src_name, 36),
+                            m.target_rva_hex.clone().unwrap_or_else(|| "-".to_string()),
+                            format!("{:.3}", m.top_score),
+                            format!("{:.3}", m.margin),
+                            "(no candidate)".to_string(),
+                        ]);
+                    }
+                }
+                _ => {
+                    tbl.push_row([
+                        "none:unmatched".to_string(),
+                        m.source_rva_hex.clone(),
+                        truncate_str(src_name, 36),
+                        "-".to_string(),
+                        "0.000".to_string(),
+                        "0.000".to_string(),
+                        "(no candidate)".to_string(),
+                    ]);
+                }
             }
         }
         out.push_str(&tbl.render());
     }
+
+    Ok(CommandOutcome::ok(out))
+}
+
+fn fmt_precision(right: usize, wrong: usize) -> String {
+    let answered = right + wrong;
+    if answered == 0 {
+        "-".to_string()
+    } else {
+        format!("{:.1}%", (100.0 * right as f64) / answered as f64)
+    }
+}
+
+fn load_rosetta_report_file(path: &Path) -> Result<RosettaReport, CommandError> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read rosetta report `{}`: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed to parse rosetta report JSON `{}`: {e}", path.display()))?;
+    if let Some(inner) = val.get("rosetta") {
+        serde_json::from_value::<RosettaReport>(inner.clone()).map_err(|e| {
+            format!(
+                "failed to deserialize `rosetta` field in `{}`: {e}",
+                path.display()
+            )
+            .into()
+        })
+    } else {
+        serde_json::from_value::<RosettaReport>(val).map_err(|e| {
+            format!(
+                "failed to deserialize RosettaReport from `{}`: {e}",
+                path.display()
+            )
+            .into()
+        })
+    }
+}
+
+fn cmd_rosetta_eval(
+    args: &RosettaEvalArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let pairs_raw = fs::read_to_string(&args.pairs)
+        .map_err(|e| format!("failed to read pairs file `{}`: {e}", args.pairs.display()))?;
+    let pairs = parse_known_pairs(&pairs_raw)
+        .map_err(|e| format!("failed to parse pairs file `{}`: {e}", args.pairs.display()))?;
+
+    let report = if let Some(report_path) = &args.report {
+        load_rosetta_report_file(report_path)?
+    } else {
+        let source_pe = args
+            .source_pe
+            .as_deref()
+            .ok_or_else(|| "missing `<source_pe>` argument".to_string())?;
+        let target_pe = args
+            .target_pe
+            .as_deref()
+            .ok_or_else(|| "missing `<target_pe>` argument".to_string())?;
+        eprintln!("{}", format_guard_progress_line("rosetta-eval", guard));
+        let spec = RosettaPairSpec {
+            source_pe,
+            target_pe,
+            source_map: args.source_map.as_deref(),
+            source_symbols: &args.source_symbols,
+            target_symbols: &args.target_symbols,
+            use_exports: args.use_exports,
+            use_rtti: args.use_rtti,
+            rosetta_only: args.rosetta_only,
+            need_target_meta: false,
+        };
+        let opts = RosettaOptions {
+            filter: None,
+            include_unnamed: true,
+            matched_only: false,
+            limit: None,
+            min_score: args.min_score_bp as f64 / 10_000.0,
+            top_k: args.top_k,
+            ..RosettaOptions::default()
+        };
+        run_rosetta_pair(&spec, &opts, global, guard)?.0
+    };
+
+    let eval = evaluate_rosetta_pairs(&pairs, &report);
+    if global.json {
+        return Ok(CommandOutcome::ok(to_pretty_json(&eval)?));
+    }
+
+    let mut out = String::new();
+    write_section(&mut out, "Rosetta Evaluation");
+    write_kv(&mut out, "Total Known Pairs", eval.total_pairs.to_string());
+    let mut tbl = Table::new(&[
+        ("Bucket", Align::Left),
+        ("Right", Align::Right),
+        ("Wrong", Align::Right),
+        ("No Answer", Align::Right),
+        ("Precision", Align::Right),
+    ]);
+    for (label, c) in [
+        ("High (both agree)", eval.high),
+        ("Medium (reloc only)", eval.medium),
+        ("Low (rosetta only)", eval.low_rosetta_only),
+        ("Low (overall)", eval.low),
+        ("reloc raw (reference)", eval.reloc_raw),
+    ] {
+        tbl.push_row([
+            label.to_string(),
+            c.right.to_string(),
+            c.wrong.to_string(),
+            c.no_answer.to_string(),
+            fmt_precision(c.right, c.wrong),
+        ]);
+    }
+    out.push_str(&tbl.render());
+    write_kv(
+        &mut out,
+        "Low (disagree)",
+        format!(
+            "total={}, reloc_right={}, rosetta_right={}, neither_right={}",
+            eval.low_disagree.total,
+            eval.low_disagree.reloc_right,
+            eval.low_disagree.rosetta_right,
+            eval.low_disagree.neither_right
+        ),
+    );
+    write_kv(&mut out, "No answer (overall)", eval.no_answer.to_string());
 
     Ok(CommandOutcome::ok(out))
 }

@@ -3378,3 +3378,202 @@ fn step1b_db_ingest_40mib_bundle_under_96m_ram_cap() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn step2_rosetta_combined_and_eval_e2e() {
+    let dir = temp_dir("step2_rosetta_eval");
+    let v1 = fixture("fixture_v1.dll");
+    let v2 = fixture("fixture_v2.dll");
+    let v1_s = v1.to_str().unwrap();
+    let v2_s = v2.to_str().unwrap();
+    let manifest = load_manifest();
+
+    // Verify help advertises new subcommand and flags.
+    let h = assert_ok(&run_cli(["--help"]), "--help");
+    assert!(h.contains("rosetta-eval"), "global --help missing rosetta-eval");
+    let reloc_h = assert_ok(&run_cli(["reloc", "--help"]), "reloc --help");
+    assert!(reloc_h.contains("--cross-game"), "reloc --help missing --cross-game");
+    let rosetta_h = assert_ok(&run_cli(["rosetta", "--help"]), "rosetta --help");
+    assert!(rosetta_h.contains("--rosetta-only"), "rosetta --help missing --rosetta-only");
+    let eval_h = assert_ok(&run_cli(["rosetta-eval", "--help"]), "rosetta-eval --help");
+    assert!(eval_h.contains("--pairs"), "rosetta-eval --help missing --pairs");
+
+    // 1. reloc --cross-game
+    let reloc_j = assert_json_ok(
+        &run_cli(["reloc", v1_s, v2_s, "--cross-game", "--json"]),
+        "reloc --cross-game --json",
+    );
+    assert_eq!(reloc_j["reloc"]["use_export_names"].as_bool(), Some(false));
+    assert!(
+        reloc_j["reloc"]["summary"]["matched_count"].as_u64().unwrap_or(0) >= 1,
+        "expected cross-game reloc matches on fixtures"
+    );
+
+    // 2. Build ground-truth pairs.csv from common exports plus inlined `mid_beta` as no-match (`-`).
+    let v1_exports = manifest["v1"]["exports"].as_object().expect("v1 exports");
+    let v2_exports = manifest["v2"]["exports"].as_object().expect("v2 exports");
+    let mut csv = String::from("source_rva,target_rva,label\n");
+    let mut pair_count = 0u64;
+    let mut keys: Vec<&String> = v1_exports.keys().collect();
+    keys.sort();
+    for name in keys {
+        let src_rva = v1_exports[name].as_u64().unwrap();
+        if let Some(tgt_val) = v2_exports.get(name) {
+            csv.push_str(&format!(
+                "0x{src_rva:x},0x{:x},{name}\n",
+                tgt_val.as_u64().unwrap()
+            ));
+        } else {
+            csv.push_str(&format!("0x{src_rva:x},-,{name}\n"));
+        }
+        pair_count += 1;
+    }
+    assert!(pair_count >= 24);
+    let pairs_path = dir.join("pairs.csv");
+    fs::write(&pairs_path, &csv).expect("write pairs.csv");
+    let pairs_s = pairs_path.to_str().unwrap();
+
+    // 3. Combined rosetta -> report.json (wrapped RosettaCommandOutput) and raw report.
+    let report_path = dir.join("report.json");
+    let report_s = report_path.to_str().unwrap();
+    let stdout = assert_ok(
+        &run_cli([
+            "rosetta",
+            v1_s,
+            v2_s,
+            "--use-exports",
+            "--include-unnamed",
+            "--json",
+            "--out",
+            report_s,
+        ]),
+        "rosetta --use-exports --include-unnamed --json --out report.json",
+    );
+    assert!(stdout.trim().is_empty(), "expected empty stdout with --out");
+    let report_val: Value =
+        serde_json::from_str(&fs::read_to_string(&report_path).unwrap()).expect("parse report.json");
+    assert!(
+        report_val["rosetta"]["summary"]["matched_high_confidence"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected >=1 High (both_agree) match in combined mode: {}",
+        report_val["rosetta"]["summary"]
+    );
+    assert_eq!(
+        report_val["rosetta"]["summary"]["both_agree"].as_u64().unwrap_or(0),
+        report_val["rosetta"]["summary"]["matched_high_confidence"]
+            .as_u64()
+            .unwrap_or(0)
+            + report_val["rosetta"]["summary"]["target_conflicts_demoted"]
+                .as_u64()
+                .unwrap_or(0)
+    );
+
+    let raw_report_path = dir.join("raw_report.json");
+    fs::write(
+        &raw_report_path,
+        serde_json::to_string_pretty(&report_val["rosetta"]).unwrap(),
+    )
+    .expect("write raw_report.json");
+
+    let rosetta_txt = assert_ok(
+        &run_cli(["rosetta", v1_s, v2_s, "--use-exports"]),
+        "rosetta human output",
+    );
+    assert!(rosetta_txt.contains("Matches (High / Med / Low / Unm)"));
+    assert!(rosetta_txt.contains("Agreement (Both / Reloc / Dis / Ros)"));
+
+    // 4. rosetta-eval --report (wrapped & raw) must match direct dual-PE mode identically.
+    let eval_from_report = assert_json_ok(
+        &run_cli([
+            "rosetta-eval",
+            "--pairs",
+            pairs_s,
+            "--report",
+            report_s,
+            "--json",
+        ]),
+        "rosetta-eval --report wrapped",
+    );
+    let eval_from_raw = assert_json_ok(
+        &run_cli([
+            "rosetta-eval",
+            "--pairs",
+            pairs_s,
+            "--report",
+            raw_report_path.to_str().unwrap(),
+            "--json",
+        ]),
+        "rosetta-eval --report raw",
+    );
+    let eval_direct = assert_json_ok(
+        &run_cli([
+            "rosetta-eval",
+            v1_s,
+            v2_s,
+            "--pairs",
+            pairs_s,
+            "--use-exports",
+            "--json",
+        ]),
+        "rosetta-eval direct dual-PE",
+    );
+    assert_eq!(eval_from_report, eval_from_raw);
+    assert_eq!(eval_from_report, eval_direct);
+    assert_eq!(eval_direct["total_pairs"].as_u64(), Some(pair_count));
+    for bucket in ["high", "medium", "low", "low_rosetta_only", "reloc_raw"] {
+        let b = &eval_direct[bucket];
+        let total = b["right"].as_u64().unwrap()
+            + b["wrong"].as_u64().unwrap()
+            + b["no_answer"].as_u64().unwrap();
+        assert_eq!(total, pair_count, "bucket {bucket} must sum to total_pairs");
+    }
+
+    let eval_txt = assert_ok(
+        &run_cli(["rosetta-eval", "--pairs", pairs_s, "--report", report_s]),
+        "rosetta-eval human output",
+    );
+    for needle in [
+        "High (both agree)",
+        "Medium (reloc only)",
+        "Low (rosetta only)",
+        "Low (overall)",
+        "Low (disagree)",
+        "No answer (overall)",
+        "reloc raw (reference)",
+    ] {
+        assert!(eval_txt.contains(needle), "rosetta-eval text missing `{needle}`:\n{eval_txt}");
+    }
+
+    // 5. --rosetta-only must seed 0 entries and increment skipped_not_high.
+    let empty_map = dir.join("empty.map.sqlite3");
+    let empty_map_s = empty_map.to_str().unwrap();
+    let ro_j = assert_json_ok(
+        &run_cli([
+            "rosetta",
+            v1_s,
+            v2_s,
+            "--use-exports",
+            "--rosetta-only",
+            "--seed-map",
+            empty_map_s,
+            "--json",
+        ]),
+        "rosetta --rosetta-only --seed-map",
+    );
+    assert_eq!(ro_j["rosetta"]["summary"]["matched_high_confidence"].as_u64(), Some(0));
+    assert_eq!(ro_j["seed"]["seeded"].as_u64(), Some(0));
+    assert!(
+        ro_j["seed"]["skipped_not_high"].as_u64().unwrap_or(0) >= 1,
+        "expected skipped_not_high >= 1 in --rosetta-only mode, got: {}",
+        ro_j["seed"]
+    );
+    let empty_list = assert_json_ok(
+        &run_cli(["map", "list", "--map", empty_map_s, "--pe", v2_s, "--json"]),
+        "map list on rosetta-only seed map",
+    );
+    assert_eq!(empty_list.as_array().unwrap().len(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
