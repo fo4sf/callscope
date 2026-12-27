@@ -1986,6 +1986,75 @@ class TestStreamingIngest(unittest.TestCase):
             self.assertEqual(out["counts"]["vtables"], 3, msg=label)
             self.assertEqual(out["counts"]["vtable_slots"], 4, msg=label)
 
+    def _parse_counting_decodes(self, text: str, chunk_size: int) -> tuple[Any, int]:
+        class CountingDecoder:
+            def __init__(self) -> None:
+                self.inner = json.JSONDecoder()
+                self.count = 0
+
+            def raw_decode(self, doc: str, idx: int = 0) -> Any:
+                self.count += 1
+                return self.inner.raw_decode(doc, idx)
+
+        path = self.tmp_dir / f"counting_{chunk_size}_{len(text)}.json"
+        path.write_text(text, encoding="utf-8")
+        counter = CountingDecoder()
+        with path.open("rb") as fh:
+            reader = cm_sql._JsonStreamReader(fh, chunk_size=chunk_size)
+            reader._decoder = counter
+            value = reader.parse_value()
+        return value, counter.count
+
+    def test_large_value_decode_attempts_grow_logarithmically(self) -> None:
+        # Work must be bounded: attempts grow with log(size), not linearly,
+        # when one value spans many tiny chunks (no wall-clock involved).
+        counts = []
+        for n in (20000, 160000):
+            text = '{"items": [' + ",".join(str(i) for i in range(n)) + "]}"
+            value, count = self._parse_counting_decodes(text, chunk_size=32)
+            self.assertEqual(value["items"][-1], n - 1)
+            self.assertEqual(len(value["items"]), n)
+            counts.append(count)
+        self.assertLess(counts[0], 60)
+        self.assertLessEqual(counts[1], counts[0] + 6)
+
+    def test_early_syntax_error_in_long_input_fails_in_few_attempts(self) -> None:
+        text = '{"a": @' + "1" * 300000 + "}"
+        path = self.tmp_dir / "early_error.json"
+        path.write_text(text, encoding="utf-8")
+
+        class CountingDecoder:
+            def __init__(self) -> None:
+                self.inner = json.JSONDecoder()
+                self.count = 0
+
+            def raw_decode(self, doc: str, idx: int = 0) -> Any:
+                self.count += 1
+                return self.inner.raw_decode(doc, idx)
+
+        counter = CountingDecoder()
+        with path.open("rb") as fh:
+            reader = cm_sql._JsonStreamReader(fh, chunk_size=32)
+            reader._decoder = counter
+            with self.assertRaises(json.JSONDecodeError):
+                reader.parse_value()
+        self.assertLessEqual(counter.count, 40)
+
+    def test_ingest_rejects_duplicate_top_level_key_preserving_db(self) -> None:
+        good_path = self._write_bundle(build_sample_callmap_bundle(), "dup_good.json")
+        db_path = self.tmp_dir / "dup_keep.sqlite3"
+        cm_sql.ingest_bundle(good_path, db_path)
+        before = db_path.read_bytes()
+
+        raw = good_path.read_text(encoding="utf-8")
+        dup_path = self.tmp_dir / "dup_key.json"
+        dup_path.write_text('{"schema": "callmap.v1", ' + raw[1:], encoding="utf-8")
+        with self.assertRaises(ValueError) as ctx:
+            cm_sql.ingest_bundle(dup_path, db_path)
+        self.assertIn("duplicate top-level key", str(ctx.exception))
+        self.assertEqual(db_path.read_bytes(), before)
+        self.assertEqual(list(self.tmp_dir.glob(f".{db_path.name}.*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()
