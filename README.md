@@ -61,7 +61,7 @@ flowchart LR
 
 ### Option 1 — Download Pre-Built Binary (Recommended for Testing)
 
-Pre-built Windows (`callscope.exe`) and Linux (`callscope`) release binaries plus `SHA256SUMS.txt` are built automatically by GitHub Actions and attached to [GitHub Releases](https://github.com/fo4sf/callscope/releases/latest) (no Rust or Visual Studio installation required):
+Pre-built Windows (`callscope.exe`, statically linked against the MSVC CRT so no Visual C++ Redistributable is required) and Linux (`callscope`) release binaries plus `SHA256SUMS.txt` are built automatically by GitHub Actions and attached to [GitHub Releases](https://github.com/fo4sf/callscope/releases/latest) (no Rust or Visual Studio installation required):
 
 **Windows (PowerShell):**
 ```powershell
