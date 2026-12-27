@@ -16,7 +16,8 @@ use addrlib::{
 };
 use db::{
     ingest_bundle_json, write_cache_db_direct, AddNoteRequest, CacheDb, CarryOverRequest,
-    CarryOverSummary, DbError, MapConfidence, MapDb, MapEntityKind, SetNameRequest,
+    CarryOverSummary, DbError, MapConfidence, MapDb, MapEntityKind, RosettaSeedRequest,
+    RosettaSeedSummary, SetNameRequest,
 };
 use decomp::{
     check_target_unpacked, disassemble_function, filter_discovered_functions, locate_worker,
@@ -43,8 +44,9 @@ use pe64::{
 };
 use reloc::{
     precompute_old_hooks, relocate_binaries, relocate_hooks, relocate_hooks_with_precomputed_old,
-    relocate_prepared, HookPortfolioReport, HookRelocVerdict, HookSpec, PreparedRelocBinary,
-    RelocOptions, RelocReport, RelocStatus, VtableDiff, VtableSlotStatus,
+    relocate_prepared, rosetta_match_prepared, HookPortfolioReport, HookRelocVerdict, HookSpec,
+    PreparedRelocBinary, PreparedRosettaBinary, RelocOptions, RelocReport, RelocStatus,
+    RosettaOptions, RosettaReport, VtableDiff, VtableSlotStatus,
 };
 use rtti::{
     ClassInfo, NarrowedRoot, RttiIndex, RttiScanOptions, RttiSummary, SlotOverride,
@@ -61,8 +63,8 @@ use trace::{
 use crate::args::{
     parse_u32_auto, AddrlibCheckArgs, CalleesArgs, CallersArgs, Command, DbArgs, DumpArgs,
     ExportArgs, FuncsArgs, GlobalOpts, HookArgs, InfoArgs, MapArgs, MergeTraceArgs, PathArgs,
-    RelocArgs, RttiArgs, ScanContractsArgs, SigArgs, UnwindDumpArgs, UpdateCheckArgs, VcallArgs,
-    XrefsArgs,
+    RelocArgs, RosettaArgs, RttiArgs, ScanContractsArgs, SigArgs, UnwindDumpArgs, UpdateCheckArgs,
+    VcallArgs, XrefsArgs,
 };
 use crate::format::{
     display_name, escape_display_string, fmt_eh_kind, fmt_hex_bytes, fmt_opt_rva, fmt_rva,
@@ -622,6 +624,7 @@ pub fn execute(
         Command::Db(args) => cmd_db(&args, global, guard),
         Command::Map(args) => cmd_map(&args, global, guard),
         Command::Dump(args) => cmd_dump(&args, global, guard),
+        Command::Rosetta(args) => cmd_rosetta(&args, global, guard),
     }
 }
 
@@ -8417,6 +8420,252 @@ fn cmd_dump(
             let _ = writeln!(out, "//   {} ({})", c.rva_hex, c.first_insn);
         }
     }
+    Ok(CommandOutcome::ok(out))
+}
+
+// ============================================================================
+// 22. rosetta
+// ============================================================================
+
+#[derive(Serialize)]
+struct RosettaCommandOutput {
+    rosetta: RosettaReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    seed: Option<RosettaSeedSummary>,
+}
+
+fn cmd_rosetta(
+    args: &RosettaArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let profile = guard.select_profile();
+    eprintln!("{}", format_guard_progress_line("rosetta", guard));
+
+    // 1. Load source PE, extract compact Rosetta features, then drop source PE completely.
+    let mut source_global = global.clone();
+    source_global.map = args.source_map.clone().or_else(|| global.map.clone());
+    source_global.symbols.extend(args.source_symbols.iter().cloned());
+    let t_src = std::time::Instant::now();
+    eprintln!("[rosetta] loading source PE: {}...", args.source_pe.display());
+    let source_ctx = AnalysisContext::load_with_profile(
+        &args.source_pe,
+        &source_global,
+        true,
+        guard,
+        Some(profile),
+    )?;
+    let mut source_prepared = PreparedRosettaBinary::extract(
+        &source_ctx.pe,
+        &source_ctx.graph,
+        &source_ctx.rtti,
+        &source_ctx.symbols,
+        args.use_exports,
+    );
+    if args.use_rtti {
+        source_prepared.apply_rtti_vtable_names();
+    }
+    let src_rtti_len = source_ctx.rtti.classes.len();
+    drop(source_ctx);
+    eprintln!(
+        "[rosetta] staged source PE ({} funcs, {} RTTI classes) in {:.2}s; released before loading target",
+        source_prepared.function_count(),
+        src_rtti_len,
+        t_src.elapsed().as_secs_f64()
+    );
+    guard.check("after staging source PE for rosetta")?;
+
+    // 2. Load target PE cleanly (never overlay source map onto target).
+    let target_global = GlobalOpts {
+        symbols: args.target_symbols.clone(),
+        map: None,
+        addrlib: None,
+        max_ram: global.max_ram,
+        max_disk: global.max_disk,
+        low_ram: global.low_ram,
+        threads: global.threads,
+        include_unreferenced: global.include_unreferenced,
+        json: global.json,
+        out: None,
+    };
+    let t_tgt = std::time::Instant::now();
+    eprintln!("[rosetta] loading target PE: {}...", args.target_pe.display());
+    let target_ctx = AnalysisContext::load_with_profile(
+        &args.target_pe,
+        &target_global,
+        true,
+        guard,
+        Some(profile),
+    )?;
+    let target_meta = args.seed_map.as_ref().map(|_| {
+        (
+            target_ctx.pe.sha256_hex(),
+            target_ctx.pe.image_base,
+            target_ctx.pe.timestamp,
+            target_ctx.pe.size_of_image,
+        )
+    });
+    let mut target_prepared = PreparedRosettaBinary::extract(
+        &target_ctx.pe,
+        &target_ctx.graph,
+        &target_ctx.rtti,
+        &target_ctx.symbols,
+        args.use_exports,
+    );
+    if args.use_rtti {
+        target_prepared.apply_rtti_vtable_names();
+    }
+    let tgt_rtti_len = target_ctx.rtti.classes.len();
+    drop(target_ctx);
+    eprintln!(
+        "[rosetta] staged target PE ({} funcs, {} RTTI classes) in {:.2}s",
+        target_prepared.function_count(),
+        tgt_rtti_len,
+        t_tgt.elapsed().as_secs_f64()
+    );
+
+    let opts = RosettaOptions {
+        filter: args.filter.clone(),
+        include_unnamed: args.include_unnamed,
+        matched_only: args.matched_only,
+        limit: args.limit,
+        min_score: args.min_score_bp as f64 / 10_000.0,
+        top_k: args.top_k,
+        ..RosettaOptions::default()
+    };
+    let rosetta = rosetta_match_prepared(&source_prepared, &target_prepared, &opts);
+    drop(source_prepared);
+    drop(target_prepared);
+    guard.check("after rosetta matching")?;
+
+    let seed = if let (Some(map_path), Some((tgt_sha, tgt_ib, tgt_ts, tgt_sz))) =
+        (&args.seed_map, target_meta)
+    {
+        let mut map_db = MapDb::open_or_create(map_path)?;
+        let batch_id = args
+            .batch
+            .clone()
+            .unwrap_or_else(|| "rosetta-seed".to_string());
+        let agent_id = args
+            .agent
+            .clone()
+            .unwrap_or_else(|| "callscope-rosetta".to_string());
+        let target_label = args.target_label.clone().unwrap_or_else(|| {
+            args.target_pe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("target_build")
+                .to_string()
+        });
+        let req = RosettaSeedRequest {
+            target_pe_sha256: tgt_sha,
+            target_label,
+            target_image_base: tgt_ib,
+            target_timestamp: tgt_ts,
+            target_size_of_image: tgt_sz,
+            min_score: args.seed_min_score_bp as f64 / 10_000.0,
+            min_margin: args.seed_min_margin_bp as f64 / 10_000.0,
+            agent_id,
+            batch_id,
+        };
+        Some(map_db.seed_rosetta_guesses(&req, &rosetta)?)
+    } else {
+        None
+    };
+
+    let payload = RosettaCommandOutput { rosetta, seed };
+    if global.json {
+        return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+    }
+
+    let mut out = String::new();
+    let s = &payload.rosetta.summary;
+    write_section(
+        &mut out,
+        &format!(
+            "Rosetta Stone Match: {} -> {}",
+            args.source_pe.display(),
+            args.target_pe.display()
+        ),
+    );
+    write_kv(&mut out, "Source Evaluated", s.source_evaluated.to_string());
+    write_kv(
+        &mut out,
+        "Matched (High / Any / Unm)",
+        format!(
+            "{} / {} / {}",
+            s.matched_high_confidence, s.matched_candidates, s.unmatched
+        ),
+    );
+    write_kv(
+        &mut out,
+        "Shared RTTI / Rare Strings",
+        format!("{} / {}", s.shared_rtti_classes, s.shared_rare_strings),
+    );
+    write_kv(&mut out, "Elapsed", format!("{} ms", s.elapsed_ms));
+    if let Some(sd) = &payload.seed {
+        write_kv(
+            &mut out,
+            "Map Seeded (ai_guess)",
+            format!(
+                "seeded={}, skipped(existing={}, low_score={}, ambiguous={}, unnamed={}), batch={}",
+                sd.seeded,
+                sd.skipped_existing,
+                sd.skipped_low_score,
+                sd.skipped_ambiguous,
+                sd.skipped_unnamed,
+                sd.batch_id
+            ),
+        );
+    }
+
+    if !payload.rosetta.matches.is_empty() {
+        let header = if payload.rosetta.matches.len() < s.source_evaluated {
+            format!(
+                "Ranked Candidates ({} shown of {} evaluated)",
+                payload.rosetta.matches.len(),
+                s.source_evaluated
+            )
+        } else {
+            format!("Ranked Candidates ({})", payload.rosetta.matches.len())
+        };
+        write_section(&mut out, &header);
+        let mut tbl = Table::new(&[
+            ("Src RVA", Align::Right),
+            ("Source Name", Align::Left),
+            ("Target RVA", Align::Right),
+            ("Score", Align::Right),
+            ("Margin", Align::Right),
+            ("Signals", Align::Left),
+        ]);
+        for m in &payload.rosetta.matches {
+            let src_name = m
+                .source_name
+                .as_deref()
+                .unwrap_or("-");
+            if let Some(c0) = m.candidates.first() {
+                tbl.push_row([
+                    m.source_rva_hex.clone(),
+                    truncate_str(src_name, 36),
+                    c0.target_rva_hex.clone(),
+                    format!("{:.3}", c0.score),
+                    format!("{:.3}", m.margin),
+                    truncate_str(&c0.signals.join(", "), 64),
+                ]);
+            } else {
+                tbl.push_row([
+                    m.source_rva_hex.clone(),
+                    truncate_str(src_name, 36),
+                    "-".to_string(),
+                    "0.000".to_string(),
+                    "0.000".to_string(),
+                    "(no candidate)".to_string(),
+                ]);
+            }
+        }
+        out.push_str(&tbl.render());
+    }
+
     Ok(CommandOutcome::ok(out))
 }
 

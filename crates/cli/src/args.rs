@@ -65,6 +65,7 @@ pub enum Command {
     Db(DbArgs),
     Map(MapArgs),
     Dump(DumpArgs),
+    Rosetta(RosettaArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +387,30 @@ pub struct DumpArgs {
     pub limit: Option<usize>,
 }
 
+/// Arguments for `callscope rosetta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosettaArgs {
+    pub source_pe: PathBuf,
+    pub target_pe: PathBuf,
+    pub source_map: Option<PathBuf>,
+    pub source_symbols: Vec<PathBuf>,
+    pub target_symbols: Vec<PathBuf>,
+    pub use_exports: bool,
+    pub use_rtti: bool,
+    pub include_unnamed: bool,
+    pub matched_only: bool,
+    pub limit: Option<usize>,
+    pub filter: Option<String>,
+    pub min_score_bp: u32,
+    pub seed_min_score_bp: u32,
+    pub seed_min_margin_bp: u32,
+    pub top_k: usize,
+    pub seed_map: Option<PathBuf>,
+    pub target_label: Option<String>,
+    pub agent: Option<String>,
+    pub batch: Option<String>,
+}
+
 /// Cursor over raw argument strings supporting `--flag=value` and `--flag value`.
 struct ArgCursor {
     args: Vec<String>,
@@ -616,6 +641,7 @@ where
         "db" => parse_db(&mut cur, &mut global)?,
         "map" => parse_map(&mut cur, &mut global)?,
         "dump" => parse_dump(&mut cur, &mut global)?,
+        "rosetta" => parse_rosetta(&mut cur, &mut global)?,
         other => {
             return Err(format!(
                 "unknown subcommand `{other}` (run `callscope --help` for available subcommands)"
@@ -2214,6 +2240,153 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
     }))
 }
 
+fn parse_bp_unit(raw: &str, flag: &str) -> Result<u32, String> {
+    let val: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid `{flag}` value `{raw}` (expected number in 0.0..=1.0)"))?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(format!(
+            "invalid `{flag}` value `{raw}` (must be between 0.0 and 1.0)"
+        ));
+    }
+    Ok((val * 10_000.0).round() as u32)
+}
+
+fn parse_rosetta(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut source_map = None;
+    let mut source_symbols = Vec::new();
+    let mut target_symbols = Vec::new();
+    let mut use_exports = false;
+    let mut use_rtti = false;
+    let mut include_unnamed = false;
+    let mut matched_only = false;
+    let mut limit = None;
+    let mut filter = None;
+    let mut min_score_bp = 4500u32;
+    let mut seed_min_score_bp = 6500u32;
+    let mut seed_min_margin_bp = 1000u32;
+    let mut top_k = 3usize;
+    let mut seed_map = None;
+    let mut target_label = None;
+    let mut agent = None;
+    let mut batch = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--source-map" => {
+                    source_map = Some(PathBuf::from(cur.take_value("--source-map", inline)?));
+                }
+                "--source-symbols" => {
+                    source_symbols.push(PathBuf::from(cur.take_value("--source-symbols", inline)?));
+                }
+                "--target-symbols" => {
+                    target_symbols.push(PathBuf::from(cur.take_value("--target-symbols", inline)?));
+                }
+                "--use-exports" => {
+                    if inline.is_some() {
+                        return Err("`--use-exports` does not accept a value".to_string());
+                    }
+                    use_exports = true;
+                }
+                "--use-rtti" => {
+                    if inline.is_some() {
+                        return Err("`--use-rtti` does not accept a value".to_string());
+                    }
+                    use_rtti = true;
+                }
+                "--include-unnamed" => {
+                    if inline.is_some() {
+                        return Err("`--include-unnamed` does not accept a value".to_string());
+                    }
+                    include_unnamed = true;
+                }
+                "--matched-only" => {
+                    if inline.is_some() {
+                        return Err("`--matched-only` does not accept a value".to_string());
+                    }
+                    matched_only = true;
+                }
+                "--limit" => {
+                    let v = cur.take_value("--limit", inline)?;
+                    limit = Some(parse_usize_auto(&v, "--limit")?);
+                }
+                "--filter" => filter = Some(cur.take_value("--filter", inline)?),
+                "--min-score" => {
+                    let v = cur.take_value("--min-score", inline)?;
+                    min_score_bp = parse_bp_unit(&v, "--min-score")?;
+                }
+                "--seed-min-score" => {
+                    let v = cur.take_value("--seed-min-score", inline)?;
+                    seed_min_score_bp = parse_bp_unit(&v, "--seed-min-score")?;
+                }
+                "--seed-min-margin" => {
+                    let v = cur.take_value("--seed-min-margin", inline)?;
+                    seed_min_margin_bp = parse_bp_unit(&v, "--seed-min-margin")?;
+                }
+                "--top" => {
+                    let v = cur.take_value("--top", inline)?;
+                    top_k = parse_usize_auto(&v, "--top")?;
+                    if top_k == 0 {
+                        return Err("`--top` must be greater than 0".to_string());
+                    }
+                }
+                "--seed-map" => {
+                    seed_map = Some(PathBuf::from(cur.take_value("--seed-map", inline)?));
+                }
+                "--target-label" => {
+                    target_label = Some(cur.take_value("--target-label", inline)?);
+                }
+                "--agent" => agent = Some(cur.take_value("--agent", inline)?),
+                "--batch" => batch = Some(cur.take_value("--batch", inline)?),
+                _ => return Err(format!("unknown option `{tok}` for `rosetta`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("rosetta", &pos, 2)?;
+    if pos.len() < 2 {
+        return Err(
+            "usage: callscope rosetta <source_pe> <target_pe> [--source-map <map.sqlite3>] [--source-symbols <file>] [--target-symbols <file>] [--use-exports] [--use-rtti] [--include-unnamed] [--matched-only] [--limit N] [--filter <pat>] [--min-score <0..=1>] [--top N] [--seed-map <target.map.sqlite3>] [--seed-min-score <0..=1>] [--seed-min-margin <0..=1>] [--target-label <label>] [--agent <id>] [--batch <id>]"
+                .to_string(),
+        );
+    }
+
+    Ok(Command::Rosetta(RosettaArgs {
+        source_pe: PathBuf::from(&pos[0]),
+        target_pe: PathBuf::from(&pos[1]),
+        source_map,
+        source_symbols,
+        target_symbols,
+        use_exports,
+        use_rtti,
+        include_unnamed,
+        matched_only,
+        limit,
+        filter,
+        min_score_bp,
+        seed_min_score_bp,
+        seed_min_margin_bp,
+        top_k,
+        seed_map,
+        target_label,
+        agent,
+        batch,
+    }))
+}
+
 /// Render top-level or per-subcommand usage help text.
 pub fn format_help(subcommand: Option<&str>) -> String {
     match subcommand {
@@ -2418,6 +2591,33 @@ Options:
   --sleigh-dir <dir>       Explicit path to compiled Win64 SLEIGH specs directory
   --discover               Validate and report newly discovered callee RVAs"
             .to_string(),
+        Some("rosetta") => "\
+callscope rosetta <source_pe> <target_pe> [options]
+
+Cross-game \"Rosetta Stone\" structural matcher (e.g., Fallout 4 -> Starfield).
+Matches named source functions onto target functions using compiler-resilient anchors:
+MSVC RTTI vtable slots (exact & shifted), rare string xrefs, RTTI class references,
+rare import names, and 1-hop call-graph neighborhood propagation (never O(N^2)).
+
+Options:
+  --source-map <map.sqlite3>   Overlay names from a callscope.map.v1 source map
+  --source-symbols <file>      Source symbol overlay (repeatable)
+  --target-symbols <file>      Target symbol overlay (repeatable)
+  --use-exports                Include PE export names as source/target anchors
+  --use-rtti                   Auto-label unnamed RTTI vtable methods (Class::slot_N)
+  --include-unnamed            Also evaluate unnamed source functions
+  --matched-only               Omit unmatched source rows from output (summary keeps full counts)
+  --limit <N>                  Cap emitted rows after sorting by score descending
+  --filter <pat>               Filter source functions by name or hex RVA substring
+  --min-score <0..=1>          Minimum candidate score to display (default: 0.45)
+  --top <N>                    Max candidates per source function (default: 3)
+  --seed-map <target.sqlite3>  Seed high-confidence matches as ai_guess into target map
+  --seed-min-score <0..=1>     Min score to seed into --seed-map (default: 0.65)
+  --seed-min-margin <0..=1>    Min top-1 margin to seed into --seed-map (default: 0.10)
+  --target-label <label>       Build label for target PE when seeding
+  --agent <id>                 Attribution agent ID (default: callscope-rosetta)
+  --batch <id>                 Attribution batch ID (default: rosetta-seed)"
+            .to_string(),
         _ => format!(
             "\
 callscope {version} — Win64 PE32+ call-graph, RTTI, hook-audit, relocation, unwind & Address Library analyzer
@@ -2460,6 +2660,7 @@ SUBCOMMANDS:
   hook           Full hookaudit report (or single callsite audit with --callsite)
   sig            Emit verified-unique masked signature or scan an IDA byte pattern
   reloc          3-wave cross-build relocation, vtable slot diffs, hook re-audit, and --carry-over
+  rosetta        Cross-game Rosetta Stone matcher (RTTI/strings/imports/neighbors) + map seeding
   unwind-dump    True Win64 .pdata/.xdata minidump stack unwind with stale-pointer diagnostics
   merge-trace    Fuse trace.edge.v1 runtime edges onto static graph with RTTI annotation
   addrlib-check  Validate Address Library v1/v2/v5, verify fail-closed contracts, emit C++17 guard

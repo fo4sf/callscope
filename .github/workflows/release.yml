@@ -63,57 +63,71 @@ jobs:
           $env:PYTHONDONTWRITEBYTECODE = "1"
           python -m unittest scripts/test_scripts.py -v
 
+      - name: Build native C++ callscope-decomp worker (MSVC /MT static CRT)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S worker -B target/worker-build
+          cmake --build target/worker-build --config Release --parallel
+
       - name: Build release binary (static CRT — no VCRUNTIME140.dll dependency)
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin callscope
 
-      - name: Smoke test, verify zero VCRUNTIME imports & package Windows archive
+      - name: Smoke test, verify zero VCRUNTIME imports on BOTH executables & package Windows archive
         shell: pwsh
         env:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $exe = "target\x86_64-pc-windows-msvc\release\callscope.exe"
+          $worker = "target\worker-build\Release\callscope-decomp.exe"
           & $exe --version
           & $exe --help | Out-Null
+          & $worker --version
           $check = '
           import struct, sys
-          data = open(sys.argv[1], "rb").read()
-          pe = struct.unpack_from("<I", data, 0x3c)[0]
-          nsect = struct.unpack_from("<H", data, pe + 6)[0]
-          optsz = struct.unpack_from("<H", data, pe + 20)[0]
-          opt = pe + 24
-          imp_rva, imp_sz = struct.unpack_from("<II", data, opt + 120)
-          sects = [struct.unpack_from("<8sIIII", data, opt + optsz + i * 40) for i in range(nsect)]
-          def rva2off(r):
-              for _, vs, va, rs, rp in sects:
-                  if va <= r < va + max(vs, rs):
-                      return rp + (r - va)
-              raise ValueError(f"unmapped rva {hex(r)}")
-          dlls = []
-          if imp_rva and imp_sz:
-              off = rva2off(imp_rva)
-              while True:
-                  orig, ts, fwd, name_rva, ft = struct.unpack_from("<5I", data, off)
-                  if name_rva == 0:
-                      break
-                  noff = rva2off(name_rva)
-                  end = data.index(b"\0", noff)
-                  dlls.append(data[noff:end].decode("ascii", "replace"))
-                  off += 20
-          print("Imported DLLs:", dlls)
-          bad = [
-              d for d in dlls
-              if any(tok in d.lower() for tok in ("vcruntime", "msvcp", "concrt", "vcomp"))
-          ]
-          if bad:
-              sys.exit(f"ERROR: unexpected MSVC runtime dynamic import(s): {bad}")
+          for path in sys.argv[1:]:
+              data = open(path, "rb").read()
+              pe = struct.unpack_from("<I", data, 0x3c)[0]
+              nsect = struct.unpack_from("<H", data, pe + 6)[0]
+              optsz = struct.unpack_from("<H", data, pe + 20)[0]
+              opt = pe + 24
+              imp_rva, imp_sz = struct.unpack_from("<II", data, opt + 120)
+              sects = [struct.unpack_from("<8sIIII", data, opt + optsz + i * 40) for i in range(nsect)]
+              def rva2off(r):
+                  for _, vs, va, rs, rp in sects:
+                      if va <= r < va + max(vs, rs):
+                          return rp + (r - va)
+                  raise ValueError(f"unmapped rva {hex(r)}")
+              dlls = []
+              if imp_rva and imp_sz:
+                  off = rva2off(imp_rva)
+                  while True:
+                      orig, ts, fwd, name_rva, ft = struct.unpack_from("<5I", data, off)
+                      if name_rva == 0:
+                          break
+                      noff = rva2off(name_rva)
+                      end = data.index(b"\0", noff)
+                      dlls.append(data[noff:end].decode("ascii", "replace"))
+                      off += 20
+              print(path, "Imported DLLs:", dlls)
+              bad = [
+                  d for d in dlls
+                  if any(tok in d.lower() for tok in ("vcruntime", "msvcp", "concrt", "vcomp"))
+              ]
+              if bad:
+                  sys.exit(f"ERROR: unexpected MSVC runtime dynamic import(s) in {path}: {bad}")
           '
-          python -c $check $exe
+          python -c $check $exe $worker
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dir = "callscope-$($env:TAG)-x86_64-pc-windows-msvc"
           New-Item -ItemType Directory -Force -Path "$dir\scripts" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$dir\sleigh" | Out-Null
           Copy-Item $exe "$dir\callscope.exe"
+          Copy-Item $worker "$dir\callscope-decomp.exe"
+          Copy-Item "target\worker-build\sleigh\*" "$dir\sleigh\" -Recurse -Force
           Copy-Item README.md "$dir\README.md"
           Copy-Item LICENSE "$dir\LICENSE"
           Copy-Item scripts\callmap_sqlite.py "$dir\scripts\callmap_sqlite.py"
@@ -154,10 +168,10 @@ jobs:
           esac
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Install clang and binutils for deterministic Win64 PE32+ fixtures
+      - name: Install clang, binutils, and cmake for fixtures and native decompiler worker
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang binutils
+          sudo apt-get install -y --no-install-recommends clang binutils cmake
 
       - name: Setup pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.101.0
@@ -167,7 +181,15 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Build native C++ callscope-decomp worker (pinned Ghidra 12.2)
+        run: |
+          cmake -S worker -B target/worker-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/worker-build -j "$(nproc)"
+          ./target/worker-build/callscope-decomp --version
+
       - name: Build fixtures & run full verification gate
+        env:
+          CALLSCOPE_REQUIRE_NATIVE_DECOMP: "1"
         run: |
           python3 fixtures/build_fixtures.py
           cargo test --workspace
@@ -183,9 +205,12 @@ jobs:
         run: |
           ./target/release/callscope --version
           ./target/release/callscope info fixtures/build/fixture_v1.dll --json > /dev/null
+          ./target/release/callscope dump fixtures/build/fixture_v1.dll entry_alpha --mode c --json > /dev/null
           DIR="callscope-${TAG}-x86_64-unknown-linux-gnu"
-          mkdir -p "$DIR/scripts"
+          mkdir -p "$DIR/scripts" "$DIR/sleigh"
           cp target/release/callscope "$DIR/callscope"
+          cp target/worker-build/callscope-decomp "$DIR/callscope-decomp"
+          cp -a target/worker-build/sleigh/. "$DIR/sleigh/"
           cp README.md LICENSE "$DIR/"
           cp scripts/callmap_sqlite.py "$DIR/scripts/callmap_sqlite.py"
           tar -czf "${DIR}.tar.gz" "$DIR"

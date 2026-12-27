@@ -13,5 +13,6 @@ pub use cache::{
 pub use map::{
     AddNoteRequest, AnchorRecord, BuildRecord, CarryOverRequest, CarryOverSummary,
     ClaimHistoryRow, EntityDetail, MapConfidence, MapDb, MapEntityKind, MapListEntry, NoteRecord,
-    RollbackSummary, SetNameOutcome, SetNameRequest, MAP_SCHEMA_V1,
+    RollbackSummary, RosettaSeedRequest, RosettaSeedSummary, SetNameOutcome, SetNameRequest,
+    MAP_SCHEMA_V1,
 };

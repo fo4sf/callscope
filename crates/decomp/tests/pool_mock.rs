@@ -11,7 +11,11 @@ use decomp::{
     DecompPool, DecompPoolConfig, DecompStatus, WorkerBinary, PROTOCOL_VERSION,
 };
 use graph::CallGraph;
-use pe64::Pe64;
+use pe64::{
+    Pe64, DOS_MAGIC, IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_FILE_MACHINE_AMD64,
+    IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
+    PE32PLUS_MAGIC, PE_SIGNATURE,
+};
 use rtti::RttiIndex;
 use serde_json::{json, Value};
 
@@ -100,21 +104,127 @@ fn run_mock_worker() {
     }
 }
 
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("crates/")
-        .parent()
-        .expect("workspace root")
-        .to_path_buf()
+fn write_u16(buf: &mut [u8], off: usize, v: u16) {
+    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
 }
 
-fn export_rva(pe: &Pe64, name: &str) -> u32 {
-    pe.exports
-        .iter()
-        .find(|e| e.name.as_deref() == Some(name) && e.forwarder.is_none())
-        .unwrap_or_else(|| panic!("missing export `{name}`"))
-        .rva
+fn write_u32(buf: &mut [u8], off: usize, v: u32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn write_u64(buf: &mut [u8], off: usize, v: u64) {
+    buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Write a valid minimal Win64 PE32+ DLL with 5 `.pdata`-registered functions so `pool_mock`
+/// runs identically on Linux and Windows CI without needing `fixtures/build/`.
+fn write_minimal_mock_pe(path: &std::path::Path) -> [u32; 5] {
+    const IMAGE_BASE: u64 = 0x0001_8000_0000;
+    const TEXT_RVA: u32 = 0x1000;
+    const RDATA_RVA: u32 = 0x2000;
+    const PDATA_RVA: u32 = 0x3000;
+    const TEXT_PTR: usize = 0x400;
+    const RDATA_PTR: usize = 0x600;
+    const PDATA_PTR: usize = 0x800;
+
+    // Distinct body per slot so CallGraph does not fold them into one ICF cluster:
+    // sub rsp, 0x28; mov eax, <i+1>; add rsp, 0x28; ret (14 bytes) spaced at 0x10-byte slots.
+    let mut rvas = [0u32; 5];
+    let mut img = vec![0u8; 0xA00];
+
+    // Minimal UNWIND_INFO (version=1, flags=0, prolog=0, count=0, frame=0) at RDATA_RVA.
+    img[RDATA_PTR..RDATA_PTR + 4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+
+    for (i, slot) in rvas.iter_mut().enumerate() {
+        let fn_stub: [u8; 14] = [
+            0x48,
+            0x83,
+            0xEC,
+            0x28,
+            0xB8,
+            (i + 1) as u8,
+            0x00,
+            0x00,
+            0x00,
+            0x48,
+            0x83,
+            0xC4,
+            0x28,
+            0xC3,
+        ];
+        let off = i * 0x10;
+        let begin = TEXT_RVA + off as u32;
+        let end = begin + fn_stub.len() as u32;
+        *slot = begin;
+        img[TEXT_PTR + off..TEXT_PTR + off + fn_stub.len()].copy_from_slice(&fn_stub);
+        let p = PDATA_PTR + i * 12;
+        write_u32(&mut img, p, begin);
+        write_u32(&mut img, p + 4, end);
+        write_u32(&mut img, p + 8, RDATA_RVA);
+    }
+
+    write_u16(&mut img, 0, DOS_MAGIC);
+    let pe_off = 0x80usize;
+    write_u32(&mut img, 0x3C, pe_off as u32);
+    write_u32(&mut img, pe_off, PE_SIGNATURE);
+
+    let coff = pe_off + 4;
+    write_u16(&mut img, coff, IMAGE_FILE_MACHINE_AMD64);
+    write_u16(&mut img, coff + 2, 3); // .text, .rdata, .pdata
+    write_u16(&mut img, coff + 16, 240);
+    write_u16(&mut img, coff + 18, 0x2022); // DLL | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    let opt = coff + 20;
+    write_u16(&mut img, opt, PE32PLUS_MAGIC);
+    write_u32(&mut img, opt + 16, TEXT_RVA);
+    write_u64(&mut img, opt + 24, IMAGE_BASE);
+    write_u32(&mut img, opt + 32, 0x1000);
+    write_u32(&mut img, opt + 36, 0x200);
+    write_u32(&mut img, opt + 56, 0x4000);
+    write_u32(&mut img, opt + 60, 0x400);
+    write_u32(&mut img, opt + 108, 16);
+
+    let dd = opt + 112;
+    write_u32(&mut img, dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8, PDATA_RVA);
+    write_u32(
+        &mut img,
+        dd + IMAGE_DIRECTORY_ENTRY_EXCEPTION * 8 + 4,
+        (rvas.len() * 12) as u32,
+    );
+
+    let sec = opt + 240;
+    let sections: [(&[u8; 8], u32, u32, u32); 3] = [
+        (
+            b".text\0\0\0",
+            TEXT_RVA,
+            TEXT_PTR as u32,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+        ),
+        (
+            b".rdata\0\0",
+            RDATA_RVA,
+            RDATA_PTR as u32,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        ),
+        (
+            b".pdata\0\0",
+            PDATA_RVA,
+            PDATA_PTR as u32,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        ),
+    ];
+    for (i, (name, va, rp, chars)) in sections.iter().enumerate() {
+        let s = sec + i * 40;
+        img[s..s + 8].copy_from_slice(*name);
+        write_u32(&mut img, s + 8, 0x200);
+        write_u32(&mut img, s + 12, *va);
+        write_u32(&mut img, s + 16, 0x200);
+        write_u32(&mut img, s + 20, *rp);
+        write_u32(&mut img, s + 36, *chars);
+    }
+
+    std::fs::write(path, &img).expect("write synthetic mock PE");
+    rvas
 }
 
 fn make_mock_worker_bin() -> (PathBuf, WorkerBinary) {
@@ -143,17 +253,17 @@ fn main() {
     }
 
     let (tmp, wb) = make_mock_worker_bin();
-    let pe_path = workspace_root().join("fixtures").join("build").join("fixture_v1.dll");
-    let pe = Pe64::open(&pe_path).expect("open fixture_v1.dll");
+    let pe_path = tmp.join("mock_target.dll");
+    let [alpha, dispatch, gamma, clean, cold] = write_minimal_mock_pe(&pe_path);
+    let pe = Pe64::open(&pe_path).expect("open synthetic mock PE");
     let mut graph = CallGraph::build(&pe);
     let rtti = RttiIndex::scan(&pe, &graph);
-    let symbols = pe.symbol_table();
-
-    let alpha = export_rva(&pe, "entry_alpha");
-    let dispatch = export_rva(&pe, "dispatch_all");
-    let gamma = export_rva(&pe, "leaf_gamma");
-    let clean = export_rva(&pe, "hook_clean_frame");
-    let cold = export_rva(&pe, "hook_chained_cold");
+    let mut symbols = pe.symbol_table();
+    symbols.insert(alpha, "entry_alpha");
+    symbols.insert(dispatch, "dispatch_all");
+    symbols.insert(gamma, "leaf_gamma");
+    symbols.insert(clean, "hook_clean_frame");
+    symbols.insert(cold, "hook_chained_cold");
     let targets = [alpha, dispatch, gamma, clean, cold];
 
     // 1. Normal protocol roundtrip.

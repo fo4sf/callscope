@@ -130,7 +130,9 @@ Global options are accepted before or after any subcommand:
 | Option | Description |
 | :--- | :--- |
 | `--symbols <file>` | Load a symbol overlay file (`JSON` address map, `c2scope` `tools/c2builds/*.json`, JSON array, `JSONL`, or `CSV`/`TSV`). Repeatable. |
+| `--map <map.sqlite3>` | Overlay active names and notes from a clean-room `callscope.map.v1` SQLite map onto commands and `dump` output. |
 | `--addrlib <versionlib.bin>` | Load an Address Library v1, v2, or v5 binary to enable `id:<N>` target resolution and overlay naming. |
+| `--include-unreferenced` | Also scan uncovered executable gaps for unreferenced non-`.pdata` leaf functions (skipped by default for speed and cleaner maps). |
 | `--max-ram <budget>` | Cooperative RAM cap: `auto` (default — uses all threads and only stops, with exit code `3`, when the whole system is about to run out of RAM: less than 1/32 of it left, at least 256 MiB and at most 512 MiB), bare GiB (`8`, `16`), suffixed size (`16G`, `4096M`, `1.5GB`), percentage (`75%`), or `unlimited`. Also reads `CALLSCOPE_MAX_RAM`. Explicit caps stay in the `default` profile unless `--low-ram` is set, check live RSS between stages and after every decoded call-graph/feature batch, and abort cleanly with exit code `3` and zero partial output files. |
 | `--max-disk`, `--max-storage <budget>` | Maximum total disk/storage bytes `callscope` may write across all output files (`unlimited` by default; accepts sizes like `500M`, `2G`, or `%` of available disk space like `10%`). Also reads `CALLSCOPE_MAX_DISK` / `CALLSCOPE_MAX_STORAGE`. Aborts cleanly with exit code `3` and deletes any partial file if exceeded. |
 | `--low-ram` | Lower-memory execution profile (smaller `1024`-function decode batches and reduced default thread count; pass `--threads <N>` with `N > 1` to keep parallel decoding). Chunked decoding, compact slice features, staged dual-PE relocation, and streaming JSON export are always on. Also reads `CALLSCOPE_LOW_RAM=1`. |
@@ -148,7 +150,7 @@ Target arguments (`<target>`, `<from>`, `<to>`, `--root`, `--func`, `--hook-targ
 
 ---
 
-## Complete 18-Subcommand CLI Reference
+## Complete 22-Subcommand CLI Reference
 
 ### 0. `sysinfo` — Hardware RAM, Disk Storage, CPU Threads & Active Limits
 ```bash
@@ -324,6 +326,85 @@ callscope export fixtures/build/fixture_v1.dll \
   --dump fixtures/build/fixture_v1.dmp \
   --trace fixtures/build/fixture_v1.trace.jsonl
 ```
+
+### 18. `db` — Pure-Rust `callmap.sqlite.v1` Cache Ingest & Queries
+Flags: `--db <cache.sqlite3>` (no Python required)
+
+Actions:
+- `ingest <bundle.json>` — Ingest a `callmap.v1` JSON bundle into SQLite (or generate directly via `callscope export <pe> --sqlite <out.sqlite3>` to skip the intermediate JSON bundle)
+- `stats` — Show metadata, table counts, EH kinds, and hook verdicts
+- `search <query> [--limit N]` — Search functions, RTTI classes, and string cross-references
+- `callers <target>` — List direct callers, vtable slots, and virtual call sites
+- `callees <target> [--depth N]` — BFS direct callees plus indirect/virtual call sites
+- `class <pattern>` — Show RTTI class hierarchy, constructors/destructors, and vtables
+- `hooks [--verdict Safe|Caution|Unsafe|NotApplicable]` — List audited hook targets
+- `sql "<SELECT ...>"` — Run an authorizer-guarded read-only SQL query
+
+```bash
+callscope export fixtures/build/fixture_v1.dll --sqlite out/fixture_v1.sqlite3
+callscope db stats --db out/fixture_v1.sqlite3
+callscope db search entry_alpha --db out/fixture_v1.sqlite3 --limit 10
+```
+
+### 19. `map` — Version-Portable Clean-Room Annotation Map (`callscope.map.v1`)
+Flags: `--map <game.map.sqlite3>` (WAL mode, confidence tiers `confirmed > carried_over > ai_guess`, audit history, atomic batch rollback)
+
+Actions:
+- `init [--game <id>]` — Create/initialize a WAL-mode map database
+- `register-build <pe> [--label <label>]` — Register a PE build by SHA-256
+- `set-name <pe> <target> <name> [flags]` — Record or upgrade a name claim & anchor
+- `note (<pe> <target> | --entity <id>) <body>` — Attach a clean-room note
+- `list [--pe <pe>] [--min-confidence <c>] [--limit N]` — List active named entities
+- `show (<pe> <target> | --entity <id>)` — Show claim, anchors, notes, and history
+- `history [--entity <id>] [--batch <id>] [--limit N]` — Inspect claim audit history
+- `rollback --batch <id> [--agent <id>]` — Atomically roll back one batch
+- `export-symbols <pe> [--min-confidence <c>]` — Export `{ "0x...": "name" }` JSON overlay
+- `export-jsonl [--clean-room]` — Export deterministic JSONL (`--clean-room` strips anchors/RVAs/build hashes and refuses D-PIP-34 leaks including Ghidra-C idioms)
+
+```bash
+callscope map init --map out/game.map.sqlite3 --game fixture
+callscope map set-name fixtures/build/fixture_v1.dll entry_alpha AlphaEntry --map out/game.map.sqlite3 --confidence confirmed --agent dev --batch seed-1
+callscope map export-jsonl --map out/game.map.sqlite3 --clean-room
+```
+
+### 20. `dump` — Labeled Disassembly & Native C++ Ghidra 12.2 Decompilation
+Flags: `(<target...> | --all | --filter <pat>) [--mode asm|c|both] [--limit <N>] [--raw-bytes] [--max-insns <N>] [--force-packed] [--timeout-ms <ms>] [--workers <N>] [--recycle-after <N>] [--worker <path>] [--sleigh-dir <dir>] [--discover]`
+
+Emits labeled Intel-syntax Win64 disassembly (`iced-x86`) and/or native C++ decompilation via the standalone `callscope-decomp` worker (built from pinned `Ghidra_12.2_build` commit `8ca9077040cc43cd790babcfccf19475622a3e9a`; zero Java, zero Python). Includes cold-chunk headers, call/tail/import/vcall/string/vtable annotations, lazy RTTI C types, exact-ICF deduplication, per-function timeouts, worker recycling, crash recovery, and optional `--map` note overlays. Refuses packed/high-entropy sections unless `--force-packed` is passed.
+
+Building the optional native decompiler worker (Apache-2.0 + bundled zlib only; excludes GPLv3/BFD files such as `loadimage_bfd.cc`, `bfd_arch.cc`, and `codedata.cc`):
+```bash
+# Linux (requires cmake, g++/clang++, git; stages callscope-decomp + sleigh/ specs & Ghidra LICENSE/NOTICE)
+cmake -S worker -B target/worker-build -DCMAKE_BUILD_TYPE=Release
+cmake --build target/worker-build -j $(nproc)
+
+# Windows (Visual Studio Build Tools; links static CRT /MT with zero VCRUNTIME/MSVCP imports)
+cmake -S worker -B target/worker-build -DCMAKE_BUILD_TYPE=Release
+cmake --build target/worker-build --config Release
+```
+The build compiles `x86-64.sla` with a native C++ `sleigh_compiler` (no Java required) and stages `sleigh/` (`x86.ldefs`, `x86-64.sla`, `x86-64.pspec`, `x86-64-win.cspec`, `THIRD_PARTY_GHIDRA_LICENSE.txt`, `THIRD_PARTY_GHIDRA_NOTICE.txt`) beside `callscope-decomp[.exe]`.
+
+```bash
+callscope dump fixtures/build/fixture_v1.dll entry_alpha --mode asm
+callscope dump fixtures/build/fixture_v1.dll entry_alpha dispatch_all --mode both --map out/game.map.sqlite3
+callscope dump fixtures/build/fixture_v1.dll --all --mode c --workers 2 --discover --json
+```
+
+### 21. `rosetta` — Cross-Game "Rosetta Stone" Structural Matcher & Map Seeding
+Flags: `[--source-map <map.sqlite3>] [--source-symbols <file>] [--target-symbols <file>] [--use-exports] [--use-rtti] [--include-unnamed] [--matched-only] [--limit <N>] [--filter <pat>] [--min-score <0..=1>] [--top <N>] [--seed-map <target.sqlite3>] [--seed-min-score <0..=1>] [--seed-min-margin <0..=1>] [--target-label <label>] [--agent <id>] [--batch <id>]`
+
+Matches named functions across divergent compiler/engine builds (for example, Fallout 4 -> Starfield or Fallout 4 -> Creation Kit) where raw instruction bytes differ, using inverted indexes over compiler-resilient anchors: MSVC RTTI vtable slots (exact and shifted), rare string xrefs, RTTI class references, rare bare import names, and 1-hop call-graph neighborhood propagation (bounded candidate sets, skips huge caller/callee hubs, never quadratic all-pairs). Releases the source PE from memory completely before loading the target PE. With `--use-rtti`, auto-labels unnamed vtable methods as `Class::slot_N` (or `Class::sub<off>_slot_N` for secondary subobjects) so `.exe` binaries without PE exports can be compared immediately. With `--seed-map`, writes high-confidence matches strictly as `ai_guess` entries without overwriting existing active anchors, recording only clean-room signal categories and scores in `evidence_ref`.
+
+```bash
+callscope rosetta fixtures/build/fixture_v1.dll fixtures/build/fixture_v2.dll --use-exports
+callscope rosetta OldEngine.exe NewEngine.exe --use-rtti --matched-only --limit 50
+callscope rosetta OldEngine.exe NewEngine.exe --source-map out/old.map.sqlite3 --seed-map out/new.map.sqlite3 --matched-only --json
+```
+
+### 3-Tier D-PIP-34 Clean-Room Boundary
+- **Tier A (local only, never share):** retail game binaries, `callmap.sqlite.v1` caches, `callscope dump` disassembly/decompiled C output, and raw per-build offsets.
+- **Tier B (version-portable maps, no game code):** `callscope.map.v1` SQLite databases and `rosetta` seed evidence — store names, signatures, confidence tiers, clean-room notes, and signal-category provenance only (never game bytes, disassembly, or decompiled C).
+- **Tier C (shareable outputs):** `export --safe-summary-*` and `map export-jsonl --clean-room`, both gated by the D-PIP-34 leak checker (blocking raw addresses, Ghidra names/intrinsics, and C-like decompiler idioms).
 
 ---
 

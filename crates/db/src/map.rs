@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use reloc::{RelocReport, RelocStatus};
+use reloc::{RelocReport, RelocStatus, RosettaReport};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -442,6 +442,32 @@ pub struct CarryOverSummary {
     pub skipped_low_score: usize,
     pub skipped_non_matched: usize,
     pub skipped_unmapped_old: usize,
+}
+
+/// Parameters for [`MapDb::seed_rosetta_guesses`].
+#[derive(Debug, Clone)]
+pub struct RosettaSeedRequest {
+    pub target_pe_sha256: String,
+    pub target_label: String,
+    pub target_image_base: u64,
+    pub target_timestamp: u32,
+    pub target_size_of_image: u32,
+    pub min_score: f64,
+    pub min_margin: f64,
+    pub agent_id: String,
+    pub batch_id: String,
+}
+
+/// Summary returned by [`MapDb::seed_rosetta_guesses`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosettaSeedSummary {
+    pub target_build_id: String,
+    pub batch_id: String,
+    pub seeded: usize,
+    pub skipped_existing: usize,
+    pub skipped_low_score: usize,
+    pub skipped_ambiguous: usize,
+    pub skipped_unnamed: usize,
 }
 
 /// Handle to a clean-room portable `callscope.map.v1` SQLite database.
@@ -1602,6 +1628,170 @@ impl MapDb {
             } else {
                 summary.carried_over += 1;
             }
+        }
+
+        tx.commit()?;
+        Ok(summary)
+    }
+
+    /// Seed high-confidence cross-game Rosetta Stone guesses into `target_pe_sha256` as
+    /// `AiGuess (10)` entities/anchors inside a single `BEGIN IMMEDIATE` transaction.
+    ///
+    /// Never overwrites any existing active anchor on the target build (regardless of confidence),
+    /// and stores a strictly clean-room `evidence_ref` containing only signal categories and score.
+    pub fn seed_rosetta_guesses(
+        &mut self,
+        req: &RosettaSeedRequest,
+        report: &RosettaReport,
+    ) -> Result<RosettaSeedSummary, DbError> {
+        let target_sha = normalize_sha(&req.target_pe_sha256)?;
+        let now = now_utc_iso();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let target_build = Self::upsert_build_in_tx(
+            &tx,
+            &req.target_label,
+            &target_sha,
+            req.target_image_base,
+            req.target_timestamp,
+            req.target_size_of_image,
+        )?;
+
+        let mut summary = RosettaSeedSummary {
+            target_build_id: target_build.build_id.clone(),
+            batch_id: req.batch_id.clone(),
+            ..RosettaSeedSummary::default()
+        };
+
+        for m in &report.matches {
+            let Some(raw_name) = m.source_name.as_deref() else {
+                summary.skipped_unnamed += 1;
+                continue;
+            };
+            let name = raw_name.trim();
+            if name.is_empty() {
+                summary.skipped_unnamed += 1;
+                continue;
+            }
+            let Some(c0) = m.candidates.first() else {
+                summary.skipped_low_score += 1;
+                continue;
+            };
+            if c0.score < req.min_score {
+                summary.skipped_low_score += 1;
+                continue;
+            }
+            if m.margin < req.min_margin {
+                summary.skipped_ambiguous += 1;
+                continue;
+            }
+
+            let exists_active: bool = tx
+                .query_row(
+                    "SELECT 1 FROM build_anchors WHERE build_id = ? AND rva = ? AND status = 'active'",
+                    params![target_build.build_id, c0.target_rva as i64],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if exists_active {
+                summary.skipped_existing += 1;
+                continue;
+            }
+
+            let mut signal_kinds: Vec<&str> = c0
+                .signals
+                .iter()
+                .map(|s| s.split(':').next().unwrap_or("anchor"))
+                .collect();
+            signal_kinds.sort_unstable();
+            signal_kinds.dedup();
+            let kind_summary = if signal_kinds.is_empty() {
+                "none".to_string()
+            } else {
+                signal_kinds.join(",")
+            };
+            let ev = format!("rosetta:score={:.4}:signals={kind_summary}", c0.score);
+
+            tx.execute(
+                "INSERT INTO entities(kind, canonical_key, created_at_utc) VALUES ('function', NULL, ?)",
+                [&now],
+            )?;
+            let entity_id = tx.last_insert_rowid();
+
+            let conf_i = MapConfidence::AiGuess.as_i64();
+            tx.execute(
+                "INSERT INTO entity_claims(
+                    entity_id, name, signature, confidence, status, agent_id, batch_id, evidence_ref, updated_at_utc
+                ) VALUES (?, ?, NULL, ?, 'active', ?, ?, ?, ?)",
+                params![
+                    entity_id,
+                    name,
+                    conf_i,
+                    req.agent_id,
+                    req.batch_id,
+                    ev,
+                    now
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO claim_history(
+                    entity_id, prev_name, new_name, prev_signature, new_signature,
+                    prev_confidence, new_confidence, prev_status, new_status,
+                    action, agent_id, batch_id, evidence_ref, recorded_at_utc
+                ) VALUES (?, NULL, ?, NULL, NULL, NULL, ?, NULL, 'active', 'rosetta_seed', ?, ?, ?, ?)",
+                params![
+                    entity_id,
+                    name,
+                    conf_i,
+                    req.agent_id,
+                    req.batch_id,
+                    ev,
+                    now
+                ],
+            )?;
+
+            tx.execute(
+                "INSERT INTO build_anchors(
+                    build_id, rva, entity_id, confidence, status, agent_id, batch_id, evidence_ref, updated_at_utc
+                ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                 ON CONFLICT(build_id, rva) DO UPDATE SET
+                    entity_id = excluded.entity_id,
+                    confidence = excluded.confidence,
+                    status = 'active',
+                    agent_id = excluded.agent_id,
+                    batch_id = excluded.batch_id,
+                    evidence_ref = excluded.evidence_ref,
+                    updated_at_utc = excluded.updated_at_utc",
+                params![
+                    target_build.build_id,
+                    c0.target_rva as i64,
+                    entity_id,
+                    conf_i,
+                    req.agent_id,
+                    req.batch_id,
+                    ev,
+                    now
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO anchor_history(
+                    build_id, rva, entity_id, prev_entity_id, prev_confidence, new_confidence,
+                    prev_status, new_status, action, agent_id, batch_id, evidence_ref, recorded_at_utc
+                ) VALUES (?, ?, ?, NULL, NULL, ?, NULL, 'active', 'rosetta_seed', ?, ?, ?, ?)",
+                params![
+                    target_build.build_id,
+                    c0.target_rva as i64,
+                    entity_id,
+                    conf_i,
+                    req.agent_id,
+                    req.batch_id,
+                    ev,
+                    now
+                ],
+            )?;
+
+            summary.seeded += 1;
         }
 
         tx.commit()?;

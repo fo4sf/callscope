@@ -12,13 +12,13 @@
 ## 0. Clean-Room & Safety Rules (Mandatory)
 
 Before sharing or posting any test output publicly:
-1. **Never upload or paste** copyrighted executables/DLLs, `.dmp` minidumps, full raw `callmap.v1` bundles, raw hex addresses (`0x1400...`, `140001250`), byte signatures, or disassembly.
-2. **Only share** version/tag tested, OS/CPU/RAM specs, wall-clock timings, peak memory, exit codes, aggregate counts, synthetic test reproductions, error text, or `--safe-summary-md` output (which enforces zero-leak policy `D-PIP-34`).
+1. **Never upload or paste** copyrighted executables/DLLs, `.dmp` minidumps, full raw `callmap.v1` bundles, raw hex addresses (`0x1400...`, `140001250`), byte signatures, disassembly, or decompiled C output (including Ghidra C idioms such as `FUN_`, `param_`, `local_`, `iVar`, `CONCAT*`, or pointer-cast derefs).
+2. **Only share** version/tag tested, OS/CPU/RAM specs, wall-clock timings, peak memory, exit codes, aggregate counts, synthetic test reproductions, error text, or `--safe-summary-md` / `--clean-room` output (which enforces zero-leak policy `D-PIP-34`).
 3. **`callscope` is read-only** with respect to target PE binaries — it never patches or modifies executables.
 
 ---
 
-## 1. Current Release Focus Areas (`v0.1.10`)
+## 1. Current Release Focus Areas (`v0.1.10` + post-`v0.1.10` `main` additions)
 
 When testing `v0.1.10`, specifically verify these fixes, performance improvements, and hardening changes:
 
@@ -29,6 +29,7 @@ When testing `v0.1.10`, specifically verify these fixes, performance improvement
 | **`code_changed` reporting & `update-check` honesty** | `RelocReport` now flags matched functions whose masked bytes, size, instruction count, imports, strings, constants, or same-layout same-RVA unmasked bytes changed (`code_changed`, `code_changed_count`), surfaced in `reloc`, `SafeRelocSummary`, and `update-check`. Unscoped `update-check` now returns `INCONCLUSIVE` (exit `2`) when `code_changed_count > 0`, while a 1-bit PE timestamp flip stays `code_changed_count == 0` (`SAFE`, exit `0`). | Editing a non-prologue code byte reports `code_changed_count >= 1` and `INCONCLUSIVE` (exit `2`) with `code_changed_functions` populated; timestamp-only flips remain `SAFE` (exit `0`). |
 | **Bracketed disambiguation & tighter `InlinedIntoCallers`** | Added `post_wave3_bracketed_exact_tiebreaker` for unique masked-code matches inside small address-ordered brackets between matched neighbors. Skipped `InlinedIntoCallers` when a strong standalone candidate (`>= 0.85`) exists, filtered `absorbed_constants` to IDF weight `>= 2.0`, and tightened no-growth inlining acceptance. | Separated identical twins between matched anchors relocate cleanly while side-by-side twins stay `Ambiguous`; functions still present standalone are not falsely flagged `InlinedIntoCallers`. |
 | **PR submission prompts & author credit** | Strengthened AI-agent contributor prompts in `README.md` and `TESTING.md` to explicitly run `gh pr create` instead of stopping at a fork push, and credited `mauselol` for PR #2 and `improve/vcall-accuracy-and-speed`. | All Rust workspace tests, Clippy, and Python `scripts/test_scripts.py` tests pass; release binary reports `callscope 0.1.10`. |
+| **Post-`v0.1.10` SQLite, map, native decompiler & Rosetta (unreleased)** | Added `export --sqlite`, `callscope db`, version-portable WAL `callscope map` + `reloc --carry-over`, `callscope dump --mode asm\|c\|both` backed by native C++ `callscope-decomp` (`Ghidra_12.2_build`, zero Java/Python/GPL), Ghidra-C D-PIP-34 leak rules, and cross-game `callscope rosetta`. | Build `worker/` with CMake (`cmake -S worker -B target/worker-build -DCMAKE_BUILD_TYPE=Release && cmake --build target/worker-build`), run `CALLSCOPE_REQUIRE_NATIVE_DECOMP=1 cargo test --workspace`, and test `dump --mode c` + `rosetta` on your own builds (never post raw dumps). |
 
 ---
 

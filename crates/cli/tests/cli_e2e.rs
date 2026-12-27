@@ -3098,6 +3098,216 @@ fn milestone_2a_native_dump_c_and_both() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn milestone_2b_rosetta_and_seed_map() {
+    let dir = temp_dir("milestone_2b");
+    let v1 = fixture("fixture_v1.dll");
+    let v2 = fixture("fixture_v2.dll");
+    let v1_s = v1.to_str().unwrap();
+    let v2_s = v2.to_str().unwrap();
+    let src_map = dir.join("src.map.sqlite3");
+    let tgt_map = dir.join("tgt.map.sqlite3");
+    let src_map_s = src_map.to_str().unwrap();
+    let tgt_map_s = tgt_map.to_str().unwrap();
+
+    let manifest_str =
+        fs::read_to_string(fixture("fixture_manifest.json")).expect("read fixture_manifest.json");
+    let manifest: Value = serde_json::from_str(&manifest_str).expect("parse manifest");
+    let base_tick_v1 = format!(
+        "0x{:x}",
+        manifest["v1"]["internal_symbols"]["BaseA::tick"]
+            .as_u64()
+            .unwrap()
+    );
+    let derived_tick_v1 = format!(
+        "0x{:x}",
+        manifest["v1"]["internal_symbols"]["Derived::tick"]
+            .as_u64()
+            .unwrap()
+    );
+
+    // 1. Seed source map with compiler-resilient exact vtable slot anchors on v1.
+    assert_json_ok(
+        &run_cli([
+            "map",
+            "set-name",
+            v1_s,
+            &base_tick_v1,
+            "RosettaBaseTick",
+            "--map",
+            src_map_s,
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "tester",
+            "--batch",
+            "src-seed",
+            "--json",
+        ]),
+        "m2b src set-name BaseA::tick",
+    );
+    assert_json_ok(
+        &run_cli([
+            "map",
+            "set-name",
+            v1_s,
+            &derived_tick_v1,
+            "RosettaDerivedTick",
+            "--map",
+            src_map_s,
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "tester",
+            "--batch",
+            "src-seed",
+            "--json",
+        ]),
+        "m2b src set-name Derived::tick",
+    );
+
+    // 2. Run rosetta v1 -> v2 seeding high-confidence matches into target map as ai_guess.
+    let rosetta_j = assert_json_ok(
+        &run_cli([
+            "rosetta",
+            v1_s,
+            v2_s,
+            "--source-map",
+            src_map_s,
+            "--seed-map",
+            tgt_map_s,
+            "--json",
+        ]),
+        "rosetta --source-map --seed-map",
+    );
+    assert!(
+        rosetta_j["rosetta"]["summary"]["source_evaluated"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 2
+    );
+    assert!(
+        rosetta_j["seed"]["seeded"].as_u64().unwrap_or(0) >= 1,
+        "expected >=1 seeded match, got: {}",
+        rosetta_j["seed"]
+    );
+    assert_eq!(rosetta_j["seed"]["batch_id"].as_str(), Some("rosetta-seed"));
+
+    // 3. Verify target map contains ai_guess anchors.
+    let tgt_list = assert_json_ok(
+        &run_cli(["map", "list", "--map", tgt_map_s, "--pe", v2_s, "--json"]),
+        "map list seeded target",
+    );
+    let entries = tgt_list.as_array().expect("map list array");
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["effective_confidence"].as_str() == Some("ai_guess")),
+        "expected ai_guess entry in target map, got: {tgt_list}"
+    );
+    let seeded_name = entries[0]["name"].as_str().unwrap().to_string();
+
+    // 4. Clean-room export must pass fail-closed D-PIP-34 leak checker (verifies rosetta-seed batch_id & evidence_ref).
+    let clean_jsonl = assert_ok(
+        &run_cli(["map", "export-jsonl", "--map", tgt_map_s, "--clean-room"]),
+        "map export-jsonl --clean-room on rosetta-seeded map",
+    );
+    assert!(clean_jsonl.contains(&seeded_name));
+    assert!(clean_jsonl.contains("rosetta-seed"));
+    assert!(!clean_jsonl.contains("anchors"));
+
+    // 5. If native decompiler worker is built (or required), verify `dump --mode c --map <tgt_map>` resolves the seeded name.
+    let required = std::env::var("CALLSCOPE_REQUIRE_NATIVE_DECOMP").as_deref() == Ok("1");
+    let worker_exe = if cfg!(windows) {
+        "callscope-decomp.exe"
+    } else {
+        "callscope-decomp"
+    };
+    let wb_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("target")
+        .join("worker-build");
+    let worker_candidates = [
+        wb_dir.join(worker_exe),
+        wb_dir.join("Release").join(worker_exe),
+    ];
+    if worker_candidates.iter().any(|p| p.is_file()) {
+        let dump_j = assert_json_ok(
+            &run_cli([
+                "dump",
+                v2_s,
+                &seeded_name,
+                "--mode",
+                "c",
+                "--map",
+                tgt_map_s,
+                "--json",
+            ]),
+            "dump --mode c with rosetta-seeded map",
+        );
+        assert_eq!(dump_j["summary"]["succeeded"].as_u64(), Some(1));
+        assert_eq!(
+            dump_j["functions"][0]["name"].as_str(),
+            Some(seeded_name.as_str())
+        );
+        assert!(dump_j["functions"][0]["c_code"]
+            .as_str()
+            .unwrap_or("")
+            .contains('{'));
+    } else if required {
+        panic!(
+            "CALLSCOPE_REQUIRE_NATIVE_DECOMP=1 but {} missing under {}",
+            worker_exe,
+            wb_dir.display()
+        );
+    } else {
+        eprintln!("[cli_e2e] skipping milestone_2b native dump check (worker not built)");
+    }
+
+    // 6. Verify `--use-rtti --matched-only --limit 5 --seed-map` works without exports/source map
+    // and passes D-PIP-34 clean-room export checks.
+    let rtti_map = dir.join("rtti.map.sqlite3");
+    let rtti_map_s = rtti_map.to_str().unwrap();
+    let rtti_j = assert_json_ok(
+        &run_cli([
+            "rosetta",
+            v1_s,
+            v2_s,
+            "--use-rtti",
+            "--matched-only",
+            "--limit",
+            "5",
+            "--seed-map",
+            rtti_map_s,
+            "--json",
+        ]),
+        "rosetta --use-rtti --matched-only --limit 5 --seed-map",
+    );
+    let rtti_matches = rtti_j["rosetta"]["matches"].as_array().expect("matches array");
+    assert!(rtti_matches.len() <= 5);
+    assert!(!rtti_matches.is_empty());
+    assert!(rtti_matches
+        .iter()
+        .all(|m| !m["candidates"].as_array().unwrap().is_empty()));
+    assert!(
+        rtti_j["seed"]["seeded"].as_u64().unwrap_or(0) >= 1,
+        "expected >=1 RTTI-seeded match, got: {}",
+        rtti_j["seed"]
+    );
+    let rtti_clean = assert_ok(
+        &run_cli(["map", "export-jsonl", "--map", rtti_map_s, "--clean-room"]),
+        "map export-jsonl --clean-room on --use-rtti map",
+    );
+    assert!(rtti_clean.contains("slot_"));
+    assert!(!rtti_clean.contains("anchors"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
 
 
 

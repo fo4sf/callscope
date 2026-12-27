@@ -21,10 +21,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install clang and binutils for deterministic Win64 PE32+ fixtures
+      - name: Install clang, binutils, and cmake for fixtures and native decompiler worker
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang binutils
+          sudo apt-get install -y --no-install-recommends clang binutils cmake
 
       - name: Setup pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.101.0
@@ -37,7 +37,15 @@ jobs:
       - name: Build deterministic Win64 PE32+ test fixtures
         run: python3 fixtures/build_fixtures.py
 
-      - name: Run Rust workspace tests
+      - name: Build native C++ callscope-decomp worker (pinned Ghidra 12.2)
+        run: |
+          cmake -S worker -B target/worker-build -DCMAKE_BUILD_TYPE=Release
+          cmake --build target/worker-build -j "$(nproc)"
+          ./target/worker-build/callscope-decomp --version
+
+      - name: Run Rust workspace tests (requiring native worker)
+        env:
+          CALLSCOPE_REQUIRE_NATIVE_DECOMP: "1"
         run: cargo test --workspace
 
       - name: Run Clippy with -D warnings
@@ -49,10 +57,11 @@ jobs:
       - name: Build release binary
         run: cargo build --release --bin callscope
 
-      - name: Smoke test release binary
+      - name: Smoke test release binary and native decompiler
         run: |
           ./target/release/callscope --version
           ./target/release/callscope info fixtures/build/fixture_v1.dll --json > /dev/null
+          ./target/release/callscope dump fixtures/build/fixture_v1.dll entry_alpha --mode c --json > /dev/null
 
   verify-windows:
     name: Build, unit tests, clippy & scripts (Windows)
@@ -75,8 +84,58 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Rust workspace unit tests
-        run: cargo test --workspace --lib
+      - name: Build native C++ callscope-decomp worker (MSVC /MT static CRT)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S worker -B target/worker-build
+          cmake --build target/worker-build --config Release --parallel
+          .\target\worker-build\Release\callscope-decomp.exe --version
+
+      - name: Verify zero MSVC dynamic runtime imports on callscope-decomp.exe
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $check = '
+          import struct, sys
+          data = open(sys.argv[1], "rb").read()
+          pe = struct.unpack_from("<I", data, 0x3c)[0]
+          nsect = struct.unpack_from("<H", data, pe + 6)[0]
+          optsz = struct.unpack_from("<H", data, pe + 20)[0]
+          opt = pe + 24
+          imp_rva, imp_sz = struct.unpack_from("<II", data, opt + 120)
+          sects = [struct.unpack_from("<8sIIII", data, opt + optsz + i * 40) for i in range(nsect)]
+          def rva2off(r):
+              for _, vs, va, rs, rp in sects:
+                  if va <= r < va + max(vs, rs):
+                      return rp + (r - va)
+              raise ValueError(f"unmapped rva {hex(r)}")
+          dlls = []
+          if imp_rva and imp_sz:
+              off = rva2off(imp_rva)
+              while True:
+                  orig, ts, fwd, name_rva, ft = struct.unpack_from("<5I", data, off)
+                  if name_rva == 0:
+                      break
+                  noff = rva2off(name_rva)
+                  end = data.index(b"\0", noff)
+                  dlls.append(data[noff:end].decode("ascii", "replace"))
+                  off += 20
+          print(sys.argv[1], "imported DLLs:", dlls)
+          bad = [
+              d for d in dlls
+              if any(tok in d.lower() for tok in ("vcruntime", "msvcp", "concrt", "vcomp"))
+          ]
+          if bad:
+              sys.exit(f"ERROR: unexpected MSVC runtime dynamic import(s) in {sys.argv[1]}: {bad}")
+          '
+          python -c $check target\worker-build\Release\callscope-decomp.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Rust workspace unit tests and pool_mock
+        run: |
+          cargo test --workspace --lib
+          cargo test -p decomp --test pool_mock
 
       - name: Run Clippy with -D warnings
         run: cargo clippy --workspace --all-targets -- -D warnings

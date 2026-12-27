@@ -6,13 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use db::{
-    AddNoteRequest, CarryOverRequest, MapConfidence, MapDb, MapEntityKind, SetNameRequest,
-    MAP_SCHEMA_V1,
+    AddNoteRequest, CarryOverRequest, MapConfidence, MapDb, MapEntityKind, RosettaSeedRequest,
+    SetNameRequest, MAP_SCHEMA_V1,
 };
 use export::check_clean_room_leaks;
 use graph::CallGraph;
 use pe64::Pe64;
-use reloc::{relocate_binaries, RelocOptions, RelocStatus};
+use reloc::{
+    relocate_binaries, rosetta_match_prepared, PreparedRosettaBinary, RelocOptions, RelocStatus,
+    RosettaOptions,
+};
 use rtti::RttiIndex;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -528,3 +531,135 @@ fn eight_thread_concurrent_wal_stress() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn seed_rosetta_guesses_clean_room_and_rollback() {
+    let dir = temp_dir("rosetta_seed");
+    let map_path = dir.join("rosetta.map.sqlite3");
+
+    let v1 = Pe64::open(fixture("fixture_v1.dll")).expect("open v1");
+    let g1 = CallGraph::build(&v1);
+    let r1 = RttiIndex::scan(&v1, &g1);
+    let v2 = Pe64::open(fixture("fixture_v2.dll")).expect("open v2");
+    let g2 = CallGraph::build(&v2);
+    let r2 = RttiIndex::scan(&v2, &g2);
+
+    let v1_sha = v1.sha256_hex();
+    let v2_sha = v2.sha256_hex();
+
+    let manifest_str =
+        fs::read_to_string(fixture("fixture_manifest.json")).expect("read fixture_manifest.json");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest_str).expect("parse fixture_manifest.json");
+    let v1_base_tick = manifest["v1"]["internal_symbols"]["BaseA::tick"]
+        .as_u64()
+        .unwrap() as u32;
+    let v2_base_tick = manifest["v2"]["internal_symbols"]["BaseA::tick"]
+        .as_u64()
+        .unwrap() as u32;
+    let v1_derived_tick = manifest["v1"]["internal_symbols"]["Derived::tick"]
+        .as_u64()
+        .unwrap() as u32;
+    let v2_derived_tick = manifest["v2"]["internal_symbols"]["Derived::tick"]
+        .as_u64()
+        .unwrap() as u32;
+
+    let mut s1 = pe64::SymbolTable::new(v1.image_base);
+    s1.insert(v1_base_tick, "BaseTickName");
+    s1.insert(v1_derived_tick, "DerivedTickName");
+    let s2 = pe64::SymbolTable::new(v2.image_base);
+
+    let src = PreparedRosettaBinary::extract(&v1, &g1, &r1, &s1, false);
+    let tgt = PreparedRosettaBinary::extract(&v2, &g2, &r2, &s2, false);
+    let report = rosetta_match_prepared(&src, &tgt, &RosettaOptions::default());
+
+    let mut db = MapDb::init(&map_path, Some("fixture")).expect("init map");
+    // Pre-confirm BaseA::tick on v2 so seed_rosetta_guesses must leave it untouched.
+    db.set_name(&SetNameRequest {
+        pe_sha256: v2_sha.clone(),
+        build_label: Some("v2".to_string()),
+        image_base: v2.image_base,
+        timestamp: v2.timestamp,
+        size_of_image: v2.size_of_image,
+        rva: v2_base_tick,
+        kind: MapEntityKind::Function,
+        name: "ExistingConfirmedBaseTick".to_string(),
+        signature: None,
+        confidence: MapConfidence::Confirmed,
+        agent_id: "human".to_string(),
+        batch_id: "pre-existing".to_string(),
+        evidence_ref: "verified".to_string(),
+        force: false,
+    })
+    .expect("seed existing confirmed");
+
+    let summary = db
+        .seed_rosetta_guesses(
+            &RosettaSeedRequest {
+                target_pe_sha256: v2_sha.clone(),
+                target_label: "v2".to_string(),
+                target_image_base: v2.image_base,
+                target_timestamp: v2.timestamp,
+                target_size_of_image: v2.size_of_image,
+                min_score: 0.65,
+                min_margin: 0.10,
+                agent_id: "callscope-rosetta".to_string(),
+                batch_id: "rosetta-seed".to_string(),
+            },
+            &report,
+        )
+        .expect("seed rosetta guesses");
+
+    assert!(
+        summary.seeded >= 1,
+        "expected >=1 seeded rosetta guess, got {summary:?}"
+    );
+    assert!(
+        summary.skipped_existing >= 1,
+        "expected pre-existing confirmed anchor to be skipped, got {summary:?}"
+    );
+
+    let v2_syms = db
+        .symbols_for_build(&v2_sha, MapConfidence::AiGuess)
+        .expect("symbols for v2");
+    assert!(
+        v2_syms
+            .iter()
+            .any(|(r, n, c)| *r == v2_base_tick && n == "ExistingConfirmedBaseTick" && *c == MapConfidence::Confirmed),
+        "pre-existing Confirmed anchor must remain untouched: {v2_syms:?}"
+    );
+    assert!(
+        v2_syms
+            .iter()
+            .any(|(r, n, c)| *r == v2_derived_tick && n == "DerivedTickName" && *c == MapConfidence::AiGuess),
+        "expected DerivedTickName seeded as AiGuess at 0x{v2_derived_tick:x}: {v2_syms:?}"
+    );
+
+    // Clean-room export must omit anchors/build_ids/RVAs/hashes and pass D-PIP-34 leak check.
+    let clean_jsonl = db.export_jsonl(true).expect("clean-room jsonl");
+    assert!(!clean_jsonl.contains("\"anchors\""));
+    assert!(!clean_jsonl.contains("\"build_id\""));
+    assert!(!clean_jsonl.contains("\"rva\""));
+    assert!(!clean_jsonl.contains("\"rva_hex\""));
+    assert!(!clean_jsonl.contains(&v1_sha));
+    assert!(!clean_jsonl.contains(&v2_sha));
+    assert_eq!(check_clean_room_leaks(&clean_jsonl), Vec::<String>::new());
+
+    // Roll back rosetta-seed batch: removes seeded AiGuess entries, leaves pre-existing intact.
+    let rb = db
+        .rollback_batch("rosetta-seed", "undo")
+        .expect("rollback rosetta-seed");
+    assert_eq!(rb.claims_reverted, summary.seeded);
+    assert_eq!(rb.anchors_reverted, summary.seeded);
+
+    let after = db
+        .symbols_for_build(&v2_sha, MapConfidence::AiGuess)
+        .expect("symbols after rollback");
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].0, v2_base_tick);
+    assert_eq!(after[0].1, "ExistingConfirmedBaseTick");
+    assert_eq!(after[0].2, MapConfidence::Confirmed);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

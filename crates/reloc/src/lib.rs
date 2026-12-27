@@ -4,6 +4,7 @@
 pub mod features;
 pub mod hook_reloc;
 pub mod matcher;
+pub mod rosetta;
 pub mod vtable;
 
 pub use hook_reloc::{
@@ -14,6 +15,10 @@ pub use hook_reloc::{
 pub use matcher::{
     relocate_binaries, relocate_prepared, AmbiguousCandidate, AnchorKind, FunctionMatch, MatchWave,
     PreparedRelocBinary, RelocOptions, RelocReport, RelocStatus, RelocSummary,
+};
+pub use rosetta::{
+    rosetta_match_prepared, PreparedRosettaBinary, PreparedRosettaFunc, RosettaCandidate,
+    RosettaMatch, RosettaOptions, RosettaReport, RosettaSummary,
 };
 pub use vtable::{VtableDiff, VtableSlotDiff, VtableSlotStatus};
 
