@@ -463,10 +463,24 @@ pub(crate) fn resolve_chunk_bounds(
         }
         return (Some(pf.primary_rva), pf.primary_end);
     }
-    let sec_end = pe
+    let mut sec_end = pe
         .section_of_rva(target_rva)
         .map(|s| s.virtual_address.saturating_add(s.file_backed_size()))
         .unwrap_or(target_rva);
+    for gf in &graph.functions {
+        for ch in &gf.chunks {
+            if ch.start > target_rva && ch.start < sec_end {
+                sec_end = ch.start;
+            }
+        }
+    }
+    for pf in &pe.functions {
+        for ch in &pf.chunks {
+            if ch.start > target_rva && ch.start < sec_end {
+                sec_end = ch.start;
+            }
+        }
+    }
     (None, sec_end)
 }
 
@@ -615,9 +629,17 @@ pub fn check_cave_feasibility(
             }
         }
 
-        // 2. Check executable section 4 KiB page-tail slack (`[va + mapped_size, align_up(4096))`).
+        // 2. Check executable section 4 KiB page-tail slack (`[va + mapped_size, align_up(4096))`),
+        //    clamped to the next section start and `pe.size_of_image`.
         let mapped_end = sec.rva_end();
-        let page_aligned_end = (mapped_end.saturating_add(0xFFF)) & !0xFFF;
+        let next_sec_rva = pe
+            .sections
+            .iter()
+            .filter_map(|s| (s.virtual_address >= mapped_end).then_some(s.virtual_address))
+            .min()
+            .unwrap_or(pe.size_of_image);
+        let limit_end = pe.size_of_image.min(next_sec_rva);
+        let page_aligned_end = ((mapped_end.saturating_add(0xFFF)) & !0xFFF).min(limit_end);
         let tail_slack = page_aligned_end.saturating_sub(mapped_end);
         if tail_slack >= min_bytes {
             let dist = (mapped_end as i64) - origin;
@@ -943,7 +965,13 @@ pub fn audit_entry_liveness(pe: &Pe64, graph: &CallGraph, target_rva: u32) -> Li
         let off = (insn.ip() - base_va) as usize;
         offset_to_idx.insert(off, insns.len());
         insns.push((off, insn));
-        if insn.is_invalid() || insn.code() == Code::Int3 {
+        if insn.is_invalid()
+            || insn.code() == Code::Int3
+            || matches!(
+                insn.mnemonic(),
+                Mnemonic::Int | Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 | Mnemonic::Hlt
+            )
+        {
             break;
         }
     }
@@ -974,7 +1002,10 @@ pub fn audit_entry_liveness(pe: &Pe64, graph: &CallGraph, target_rva: u32) -> Li
             let (off, insn) = insns[idx];
             if insn.is_invalid()
                 || insn.code() == Code::Int3
-                || insn.mnemonic() == Mnemonic::Ud2
+                || matches!(
+                    insn.mnemonic(),
+                    Mnemonic::Int | Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 | Mnemonic::Hlt
+                )
             {
                 break;
             }
@@ -1302,6 +1333,7 @@ pub fn audit_detour(
     let mut steal_len = 0usize;
     let mut too_short = false;
     let mut saw_fatal_cf = false;
+    let mut max_fwd_target_rva = 0u32;
 
     while steal_len < patch_size {
         if !decoder.can_decode() {
@@ -1356,7 +1388,12 @@ pub fn audit_detour(
             });
             break;
         }
-        if insn.code() == Code::Int3 || insn.mnemonic() == Mnemonic::Ud2 {
+        if insn.code() == Code::Int3
+            || matches!(
+                insn.mnemonic(),
+                Mnemonic::Int | Mnemonic::Ud0 | Mnemonic::Ud1 | Mnemonic::Ud2 | Mnemonic::Hlt
+            )
+        {
             saw_fatal_cf = true;
             control_flow_hazards.push(ControlFlowHazard {
                 offset,
@@ -1397,6 +1434,7 @@ pub fn audit_detour(
         }
 
         // 3. Control-flow & near-branch checks.
+        let next_rva = target_rva.saturating_add(steal_len as u32);
         match fc {
             FlowControl::Return => {
                 let stealing_past = steal_len < patch_size;
@@ -1416,8 +1454,7 @@ pub fn audit_detour(
                         format!("`{text}` at +{offset} ends stolen instruction window")
                     },
                 });
-                // If the function chunk ends right after `ret` before `patch_size`, flag `too_short`.
-                if stealing_past && steal_len >= available_bytes {
+                if stealing_past && next_rva >= max_fwd_target_rva {
                     too_short = true;
                     break;
                 }
@@ -1425,6 +1462,9 @@ pub fn audit_detour(
             FlowControl::UnconditionalBranch => {
                 let br_va = insn.near_branch_target();
                 let br_rva = pe.va_to_rva(br_va).unwrap_or(0);
+                if br_rva > insn_rva && br_rva > max_fwd_target_rva {
+                    max_fwd_target_rva = br_rva;
+                }
                 let is_short = offsets.immediate_size() == 1;
                 let (rkind, complexity) = if is_short {
                     (RelocKind::ShortJumpRel8, RelocComplexity::RequiresExpansion)
@@ -1466,11 +1506,18 @@ pub fn audit_detour(
                             "unconditional jump `{text}` at +{offset} ends control flow before {patch_size}B patch window completes"
                         ),
                     });
+                    if next_rva >= max_fwd_target_rva {
+                        too_short = true;
+                        break;
+                    }
                 }
             }
             FlowControl::ConditionalBranch => {
                 let br_va = insn.near_branch_target();
                 let br_rva = pe.va_to_rva(br_va).unwrap_or(0);
+                if br_rva > insn_rva && br_rva > max_fwd_target_rva {
+                    max_fwd_target_rva = br_rva;
+                }
                 let is_short = offsets.immediate_size() <= 1;
                 let (rkind, complexity) = if is_short {
                     (
@@ -1507,6 +1554,26 @@ pub fn audit_detour(
                         ),
                     });
                 }
+            }
+            FlowControl::XbeginXabortXend if offsets.immediate_size() >= 4 => {
+                let br_va = insn.near_branch_target();
+                let br_rva = pe.va_to_rva(br_va).unwrap_or(0);
+                if br_rva > insn_rva && br_rva > max_fwd_target_rva {
+                    max_fwd_target_rva = br_rva;
+                }
+                reloc_patches.push(RelocPatch {
+                    offset,
+                    insn_len: len,
+                    kind: RelocKind::NearCondBranchRel32,
+                    target_rva: br_rva,
+                    target_va: br_va,
+                    mnemonic: mnem.clone(),
+                    text: text.clone(),
+                    disp_offset: offsets.immediate_offset(),
+                    disp_size: offsets.immediate_size(),
+                    complexity: RelocComplexity::SimpleRel32,
+                    targets_stolen_range: false,
+                });
             }
             FlowControl::Call => {
                 let br_va = insn.near_branch_target();
@@ -1596,6 +1663,36 @@ pub fn audit_detour(
     } else {
         Vec::new()
     };
+    let mut interior_reasons: Vec<String> = Vec::new();
+    for interior_rva in target_rva.saturating_add(1)..steal_end_rva {
+        let off = (interior_rva - target_rva) as usize;
+        if graph.func(interior_rva).is_some() || pe.func_by_primary(interior_rva).is_some() {
+            interior_reasons.push(format!(
+                "function entry at 0x{interior_rva:x} lies inside stolen bytes at +{off}"
+            ));
+        }
+        for dp in graph.data_ptrs_to(interior_rva) {
+            branch_hazards.push(BranchHazard {
+                from_func_rva: 0,
+                site_rva: dp.ptr_rva,
+                target_rva: interior_rva,
+                target_offset: off,
+                kind: CodeRefKind::ExternalCodeAddrTaken,
+            });
+        }
+        let exps = pe.export_names_at(interior_rva);
+        if !exps.is_empty() {
+            interior_reasons.push(format!(
+                "exported entry `{}` at 0x{interior_rva:x} lies inside stolen bytes at +{off}",
+                exps[0]
+            ));
+        }
+        if pe.entry_point_rva == interior_rva && interior_rva != 0 {
+            interior_reasons.push(format!(
+                "PE entry point 0x{interior_rva:x} lies inside stolen bytes at +{off}"
+            ));
+        }
+    }
     for patch in &reloc_patches {
         if patch.targets_stolen_range && patch.target_rva > target_rva {
             let kind = match patch.kind {
@@ -1648,6 +1745,10 @@ pub fn audit_detour(
         for hz in control_flow_hazards.iter().filter(|h| h.fatal && h.kind != ControlFlowHazardKind::TooShort) {
             reasons.push(hz.detail.clone());
         }
+    }
+    if !interior_reasons.is_empty() {
+        verdict = verdict.worst(Verdict::Unsafe);
+        reasons.extend(interior_reasons);
     }
     if !branch_hazards.is_empty() {
         verdict = verdict.worst(Verdict::Unsafe);

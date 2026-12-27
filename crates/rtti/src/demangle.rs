@@ -46,6 +46,13 @@ pub fn demangle_rtti_name(mangled: &str) -> String {
 /// its [`TypeKind`], preserving the raw mangled string.
 pub fn demangle_rtti_type(mangled: &str) -> DemangledType {
     let raw = mangled.trim_end_matches('\0').to_string();
+    if !raw.is_ascii() {
+        return DemangledType {
+            name: raw.clone(),
+            raw,
+            kind: TypeKind::Unknown,
+        };
+    }
     let Some(rest) = raw.strip_prefix(".?") else {
         return DemangledType {
             name: raw.clone(),

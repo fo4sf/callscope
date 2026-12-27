@@ -82,6 +82,7 @@ impl From<MemoryLimitExceeded> for CommandError {
 pub struct CommandOutcome {
     pub output: String,
     pub exit_code: u8,
+    pub already_written_to_out: bool,
 }
 
 impl CommandOutcome {
@@ -89,11 +90,24 @@ impl CommandOutcome {
         Self {
             output,
             exit_code: 0,
+            already_written_to_out: false,
         }
     }
 
     fn with_code(output: String, exit_code: u8) -> Self {
-        Self { output, exit_code }
+        Self {
+            output,
+            exit_code,
+            already_written_to_out: false,
+        }
+    }
+
+    fn already_written(exit_code: u8) -> Self {
+        Self {
+            output: String::new(),
+            exit_code,
+            already_written_to_out: true,
+        }
     }
 }
 
@@ -140,11 +154,13 @@ impl AnalysisContext {
         profile_override: Option<MemoryProfile>,
     ) -> Result<Self, CommandError> {
         let profile = profile_override.unwrap_or_else(|| guard.select_profile());
+        let decode_seq = guard.decode_sequential();
         guard.check(&format!("before loading PE `{}`", pe_path.display()))?;
         if profile_override.is_none() && profile == MemoryProfile::LowRam {
             eprintln!(
-                "[memory] using `low-ram` profile for `{}` (1024-fn sequential decode batches)",
-                pe_path.display()
+                "[memory] using `low-ram` profile for `{}` (1024-fn {} decode batches)",
+                pe_path.display(),
+                if decode_seq { "sequential" } else { "parallel" }
             );
         }
 
@@ -152,8 +168,9 @@ impl AnalysisContext {
             .map_err(|e| format!("failed to load PE `{}`: {e}", pe_path.display()))?;
         guard.check(&format!("after loading PE `{}`", pe_path.display()))?;
 
-        let graph =
-            CallGraph::build_checked(&pe, &GraphBuildOptions::for_profile(profile), Some(guard))?;
+        let mut graph_opts = GraphBuildOptions::for_profile(profile);
+        graph_opts.sequential = decode_seq;
+        let graph = CallGraph::build_checked(&pe, &graph_opts, Some(guard))?;
         guard.check(&format!(
             "after building call graph for `{}`",
             pe_path.display()
@@ -758,19 +775,34 @@ struct SysinfoOutput {
     memory: MemoryBudgetSnapshot,
 }
 
-fn guard_cf_vcall_warning(pe: &Pe64, graph_sum: &CallGraphSummary) -> Option<String> {
-    if !pe.has_guard_cf() {
-        return None;
+fn guard_cf_vcall_warning(pe: &Pe64, graph: &CallGraph) -> Option<String> {
+    if pe.has_guard_cf() {
+        let graph_sum = graph.summary();
+        let non_vtable = graph_sum
+            .indirect_call_count
+            .saturating_sub(graph_sum.vtable_slot_call_count);
+        if non_vtable == 0 {
+            return None;
+        }
+        return Some(format!(
+            "Control Flow Guard (IMAGE_DLLCHARACTERISTICS_GUARD_CF) is enabled: {} indirect call(s) remain non-vtable ({} vtable slot call(s) recovered); CFG dispatch indirections beyond intra-block slot loads may undercount virtual calls",
+            non_vtable, graph_sum.vtable_slot_call_count
+        ));
     }
-    let non_vtable = graph_sum
-        .indirect_call_count
-        .saturating_sub(graph_sum.vtable_slot_call_count);
-    if non_vtable == 0 {
+    let cfg_sites = graph
+        .indirect_calls
+        .iter()
+        .filter(|ic| {
+            ic.rip_target.is_some()
+                && (ic.rip_target == pe.guard_cf_dispatch_fptr_rva
+                    || ic.rip_target == pe.guard_cf_check_fptr_rva)
+        })
+        .count();
+    if cfg_sites == 0 {
         return None;
     }
     Some(format!(
-        "Control Flow Guard (IMAGE_DLLCHARACTERISTICS_GUARD_CF) is enabled: {} indirect call(s) remain non-vtable ({} vtable slot call(s) recovered); CFG dispatch indirections beyond intra-block slot loads may undercount virtual calls",
-        non_vtable, graph_sum.vtable_slot_call_count
+        "Control Flow Guard flag is not set in DllCharacteristics, but {cfg_sites} indirect call(s) reference LoadConfig CFG check/dispatch pointers; partial CFG indirections beyond intra-block slot loads may undercount virtual calls"
     ))
 }
 
@@ -972,7 +1004,7 @@ fn cmd_info(
 
     let max_exec_entropy = ctx.pe.max_exec_entropy();
     let mut warnings = ctx.pe.detect_packing_warnings();
-    if let Some(cfg_warn) = guard_cf_vcall_warning(&ctx.pe, &graph_sum) {
+    if let Some(cfg_warn) = guard_cf_vcall_warning(&ctx.pe, &ctx.graph) {
         warnings.push(cfg_warn);
     }
     let total_call_sites = graph_sum
@@ -2805,7 +2837,7 @@ fn cmd_vcall(
     }
 
     let mut warnings = Vec::new();
-    if let Some(w) = guard_cf_vcall_warning(&ctx.pe, &ctx.graph.summary()) {
+    if let Some(w) = guard_cf_vcall_warning(&ctx.pe, &ctx.graph) {
         eprintln!("warning: {w}");
         warnings.push(w);
     }
@@ -3642,17 +3674,31 @@ fn cmd_reloc(
         t_new.elapsed().as_secs_f64()
     );
 
+    let new_symbol_hints = collect_overlay_hints(&new_ctx.symbols);
+    let AnalysisContext {
+        pe: new_pe,
+        graph: new_graph,
+        rtti: new_rtti,
+        symbols: new_symbols,
+        addrlib: new_addrlib,
+    } = new_ctx;
+    let new_rtti_for_hooks = if hook_specs.is_some() {
+        Some(new_rtti.clone())
+    } else {
+        None
+    };
+
     let new_prepared = PreparedRelocBinary::extract_checked(
-        &new_ctx.pe,
-        &new_ctx.graph,
-        new_ctx.rtti.clone(),
+        &new_pe,
+        &new_graph,
+        new_rtti,
         profile.decode_batch_size(),
         Some(guard),
     )?;
     let opts = RelocOptions {
         use_export_names: args.use_exports,
         old_symbol_hints,
-        new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
+        new_symbol_hints,
         progress: true,
         low_ram: profile == MemoryProfile::LowRam,
         ..RelocOptions::default()
@@ -3661,17 +3707,53 @@ fn cmd_reloc(
     drop(new_prepared);
     guard.check("after relocation")?;
 
-    let hook_portfolio = hook_specs.as_ref().map(|specs| {
-        relocate_hooks_with_precomputed_old(
+    let hook_portfolio = match (&hook_specs, &new_rtti_for_hooks) {
+        (Some(specs), Some(nr)) => Some(relocate_hooks_with_precomputed_old(
             old_prepared.rtti(),
             &pre_hooks,
-            &new_ctx.pe,
-            &new_ctx.graph,
-            &new_ctx.rtti,
+            &new_pe,
+            &new_graph,
+            nr,
             &reloc_report,
             specs,
-        )
-    });
+        )),
+        _ => None,
+    };
+
+    // Precompute any inlined caller display labels needed for text mode before dropping new PE.
+    let mut inlined_caller_labels: std::collections::HashMap<u32, String> =
+        std::collections::HashMap::new();
+    if !global.json {
+        let label_new = |rva: u32| -> String {
+            if let Some(s) = new_symbols.name_at(rva) {
+                return s.to_string();
+            }
+            if let Some(nr) = new_rtti_for_hooks.as_ref() {
+                if let Some(vt) = nr.vtable_at(rva) {
+                    return format!("vtable_{}", vt.class_name);
+                }
+            }
+            if let Some(imp) = new_pe.import_at_iat(rva) {
+                return imp.display_name();
+            }
+            format!("sub_{rva:x}")
+        };
+        for m in &reloc_report.matches {
+            if let RelocStatus::InlinedIntoCallers { callers_in_new } = &m.status {
+                for &r in callers_in_new {
+                    inlined_caller_labels.entry(r).or_insert_with(|| label_new(r));
+                }
+            }
+        }
+    }
+
+    // Release staged snapshots and full new PE before building output buffers.
+    drop(old_prepared);
+    drop(new_rtti_for_hooks);
+    drop(new_addrlib);
+    drop(new_symbols);
+    drop(new_graph);
+    drop(new_pe);
 
     let payload = RelocCommandOutput {
         reloc: reloc_report,
@@ -3679,6 +3761,36 @@ fn cmd_reloc(
     };
 
     if global.json {
+        if let Some(out_path) = &global.out {
+            let mut writer = guard.create_limited_writer(out_path).map_err(|e| match e {
+                ResourceWriteError::Limit(lim) => CommandError::MemoryLimit(lim),
+                ResourceWriteError::Io { path, source } => CommandError::Message(format!(
+                    "failed to open output `{}`: {source}",
+                    path.display()
+                )),
+            })?;
+            let write_res = serde_json::to_writer_pretty(&mut writer, &payload).and_then(|()| {
+                use std::io::Write as _;
+                writer.write_all(b"\n").map_err(serde_json::Error::io)
+            });
+            if let Err(err) = write_res {
+                if let Some(limit) = writer.take_limit_error() {
+                    return Err(CommandError::MemoryLimit(limit));
+                }
+                return Err(CommandError::Message(format!(
+                    "failed to write reloc JSON to `{}`: {err}",
+                    out_path.display()
+                )));
+            }
+            writer.commit().map_err(|e| match e {
+                ResourceWriteError::Limit(lim) => CommandError::MemoryLimit(lim),
+                ResourceWriteError::Io { path, source } => CommandError::Message(format!(
+                    "failed to finalize output `{}`: {source}",
+                    path.display()
+                )),
+            })?;
+            return Ok(CommandOutcome::already_written(0));
+        }
         return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
     }
 
@@ -3742,6 +3854,15 @@ fn cmd_reloc(
         &mut out,
         &format!("Function Relocation Matches ({})", payload.reloc.matches.len()),
     );
+    let truncate_cell = |text: &str, max_chars: usize| -> String {
+        if text.chars().count() <= max_chars {
+            return text.to_string();
+        }
+        let keep = max_chars.saturating_sub(3);
+        let mut s: String = text.chars().take(keep).collect();
+        s.push_str("...");
+        s
+    };
     let mut ftbl = Table::new(&[
         ("Old RVA", Align::Right),
         ("Old Name", Align::Left),
@@ -3759,7 +3880,13 @@ fn cmd_reloc(
             RelocStatus::InlinedIntoCallers { callers_in_new } => {
                 let cs: Vec<String> = callers_in_new
                     .iter()
-                    .map(|&r| format!("{}({})", new_ctx.label(r), fmt_rva(r)))
+                    .map(|&r| {
+                        let lbl = inlined_caller_labels
+                            .get(&r)
+                            .map(String::as_str)
+                            .unwrap_or("sub");
+                        format!("{lbl}({})", fmt_rva(r))
+                    })
                     .collect();
                 format!("INLINED -> [{}]", cs.join(", "))
             }
@@ -3778,13 +3905,18 @@ fn cmd_reloc(
         };
         let old_label = old_labels
             .get(&m.old_rva)
-            .cloned()
-            .unwrap_or_else(|| format!("sub_{:x}", m.old_rva));
+            .map(String::as_str)
+            .unwrap_or("");
+        let old_name_cell = if old_label.is_empty() {
+            format!("sub_{:x}", m.old_rva)
+        } else {
+            truncate_cell(old_label, 64)
+        };
         ftbl.push_row([
             fmt_rva(m.old_rva),
-            old_label,
+            old_name_cell,
             fmt_opt_rva(m.new_rva),
-            status_str,
+            truncate_cell(&status_str, 72),
             format!("{:.2}", m.confidence),
             sz,
         ]);
@@ -5291,11 +5423,6 @@ fn cmd_update_check(
         .iter()
         .map(|m| (m.old_rva, m))
         .collect();
-    let vdiff_by_class_off: BTreeMap<(String, u32), &VtableDiff> = reloc_report
-        .vtable_diffs
-        .iter()
-        .map(|vd| ((vd.class_name.clone(), vd.subobject_offset), vd))
-        .collect();
     let hook_by_old_rva: BTreeMap<u32, &reloc::HookRelocEntry> = hook_portfolio
         .as_ref()
         .map(|hp| hp.entries.iter().map(|e| (e.old_rva, e)).collect())
@@ -5330,6 +5457,7 @@ fn cmd_update_check(
     let mut function_impacts = Vec::new();
     let mut class_impacts = Vec::new();
     let mut breaking_reasons: Vec<String> = Vec::new();
+    let mut unverified_reasons: Vec<String> = Vec::new();
 
     if let Some(manifest) = &manifest_opt {
         for (idx, fc) in manifest.functions.iter().enumerate() {
@@ -5363,7 +5491,12 @@ fn cmd_update_check(
                 &new_ctx,
             );
             if !safe {
-                breaking_reasons.push(format!("fn `{}`: {} ({})", fc.label, status, detail));
+                let msg = format!("fn `{}`: {} ({})", fc.label, status, detail);
+                if status == "Unverified" || status == "Unresolved" {
+                    unverified_reasons.push(msg);
+                } else {
+                    breaking_reasons.push(msg);
+                }
             }
             function_impacts.push(FunctionUpdateImpact {
                 label: fc.label.clone(),
@@ -5382,9 +5515,7 @@ fn cmd_update_check(
             let new_cr = new_contracts
                 .as_ref()
                 .and_then(|cr| cr.class_result(&cc.class_name, cc.subobject_offset));
-            let vd = vdiff_by_class_off
-                .get(&(cc.class_name.clone(), cc.subobject_offset))
-                .copied();
+            let vd = reloc_report.vtable_diff(&cc.class_name, cc.subobject_offset);
 
             let mut shifted_slots = Vec::new();
             let mut removed_slots = Vec::new();
@@ -5437,6 +5568,16 @@ fn cmd_update_check(
                         .map(|c| c.detail.clone())
                         .unwrap_or_else(|| ref_str.clone());
                     ("ContractRefused".to_string(), false, format!("{ref_str}: {msg}"))
+                } else if vd.is_some_and(|v| v.subobject_offset != v.new_subobject_offset) {
+                    let vdiff = vd.unwrap();
+                    (
+                        "SubobjectOffsetShifted".to_string(),
+                        false,
+                        format!(
+                            "subobject offset shifted +0x{:x} -> +0x{:x}",
+                            vdiff.subobject_offset, vdiff.new_subobject_offset
+                        ),
+                    )
                 } else if !shifted_slots.is_empty() || !removed_slots.is_empty() {
                     (
                         "VtableSlotShifted".to_string(),
@@ -5444,6 +5585,17 @@ fn cmd_update_check(
                         format!(
                             "vtable slots shifted/removed: shifted=[{}], removed={removed_slots:?}",
                             shifted_slots.join(", ")
+                        ),
+                    )
+                } else if vd.is_some_and(|v| cc.min_slots > 0 && v.new_slot_count < cc.min_slots) {
+                    let vdiff = vd.unwrap();
+                    (
+                        "VtableShrunk".to_string(),
+                        false,
+                        format!(
+                            "new vtable has {} slot(s), fewer than required {}",
+                            vdiff.new_slot_count,
+                            cc.min_slots
                         ),
                     )
                 } else if !inserted_slots.is_empty() {
@@ -5459,7 +5611,16 @@ fn cmd_update_check(
                     ("Safe".to_string(), true, "vtable layout & contracts intact".to_string())
                 }
             } else if let Some(vdiff) = vd {
-                if !shifted_slots.is_empty() || !removed_slots.is_empty() {
+                if vdiff.subobject_offset != vdiff.new_subobject_offset {
+                    (
+                        "SubobjectOffsetShifted".to_string(),
+                        false,
+                        format!(
+                            "subobject offset shifted +0x{:x} -> +0x{:x}",
+                            vdiff.subobject_offset, vdiff.new_subobject_offset
+                        ),
+                    )
+                } else if !shifted_slots.is_empty() || !removed_slots.is_empty() {
                     (
                         "VtableSlotShifted".to_string(),
                         false,
@@ -5468,6 +5629,16 @@ fn cmd_update_check(
                             vdiff.old_slot_count,
                             vdiff.new_slot_count,
                             shifted_slots.join(", ")
+                        ),
+                    )
+                } else if cc.min_slots > 0 && vdiff.new_slot_count < cc.min_slots {
+                    (
+                        "VtableShrunk".to_string(),
+                        false,
+                        format!(
+                            "new vtable has {} slot(s), fewer than required {}",
+                            vdiff.new_slot_count,
+                            cc.min_slots
                         ),
                     )
                 } else if !target_changed_slots.is_empty() {
@@ -5499,21 +5670,60 @@ fn cmd_update_check(
                         format!("vtable unchanged ({} slots)", vdiff.new_slot_count),
                     )
                 }
-            } else if new_ctx.rtti.class_by_name(&cc.class_name).is_none() {
+            } else if let Some(new_cls) = new_ctx.rtti.class_by_name(&cc.class_name) {
+                let matching_vt = new_cls
+                    .vtables
+                    .iter()
+                    .find(|v| v.subobject_offset == cc.subobject_offset);
+                if let Some(vt) = matching_vt {
+                    if cc.min_slots > 0 && vt.slots.len() < cc.min_slots {
+                        (
+                            "VtableShrunk".to_string(),
+                            false,
+                            format!(
+                                "new vtable has {} slot(s), fewer than required {}",
+                                vt.slots.len(),
+                                cc.min_slots
+                            ),
+                        )
+                    } else if cc.vtable_id.is_some() && new_ctx.addrlib.is_none() {
+                        (
+                            "Unverified".to_string(),
+                            false,
+                            "RTTI vtable present, but vtable ID requires --new-addrlib to verify"
+                                .to_string(),
+                        )
+                    } else {
+                        ("Safe".to_string(), true, "RTTI class and vtable present".to_string())
+                    }
+                } else {
+                    (
+                        "VtableMissing".to_string(),
+                        false,
+                        format!(
+                            "RTTI class `{}` has no vtable at +0x{:x} in new binary",
+                            cc.class_name, cc.subobject_offset
+                        ),
+                    )
+                }
+            } else {
                 (
                     "RttiClassMissing".to_string(),
                     false,
                     format!("RTTI class `{}` not found in new binary", cc.class_name),
                 )
-            } else {
-                ("Safe".to_string(), true, "RTTI class present".to_string())
             };
 
             if !safe {
-                breaking_reasons.push(format!(
+                let msg = format!(
                     "class `{}[+0x{:x}]`: {} ({})",
                     cc.class_name, cc.subobject_offset, status, detail
-                ));
+                );
+                if status == "Unverified" {
+                    unverified_reasons.push(msg);
+                } else {
+                    breaking_reasons.push(msg);
+                }
             }
             class_impacts.push(ClassUpdateImpact {
                 class_name: cc.class_name.clone(),
@@ -5570,10 +5780,11 @@ fn cmd_update_check(
     let mut plugin_impacts = Vec::new();
     if let Some(sr) = &scan_report {
         for p in &sr.plugins {
-            let mut issues = Vec::new();
+            let mut breaking_issues = Vec::new();
+            let mut unverified_issues = Vec::new();
             let mut checked = 0usize;
             for vm in version_pin_mismatches.iter().filter(|m| m.plugin == p.plugin) {
-                issues.push(format!(
+                breaking_issues.push(format!(
                     "version pin {} != {} ({}:{})",
                     vm.pinned_version, vm.target_version, vm.file, vm.line
                 ));
@@ -5584,7 +5795,12 @@ fn cmd_update_check(
             {
                 checked += 1;
                 if !fi.safe {
-                    issues.push(format!("fn {}: {} ({})", fi.label, fi.status, fi.detail));
+                    let item = format!("fn {}: {} ({})", fi.label, fi.status, fi.detail);
+                    if fi.status == "Unverified" || fi.status == "Unresolved" {
+                        unverified_issues.push(item);
+                    } else {
+                        breaking_issues.push(item);
+                    }
                 }
             }
             for ci in class_impacts
@@ -5593,16 +5809,39 @@ fn cmd_update_check(
             {
                 checked += 1;
                 if !ci.safe {
-                    issues.push(format!(
+                    let item = format!(
                         "class {}[+0x{:x}]: {} ({})",
                         ci.class_name, ci.subobject_offset, ci.status, ci.detail
-                    ));
+                    );
+                    if ci.status == "Unverified" {
+                        unverified_issues.push(item);
+                    } else {
+                        breaking_issues.push(item);
+                    }
                 }
             }
-            let safe = issues.is_empty();
+            let (status, safe, mut issues) = if !breaking_issues.is_empty() {
+                breaking_issues.extend(unverified_issues);
+                ("ACTION_REQUIRED".to_string(), false, breaking_issues)
+            } else if checked == 0 {
+                unverified_reasons.push(format!(
+                    "plugin `{}`: 0 contracts found to verify",
+                    p.plugin
+                ));
+                (
+                    "INCONCLUSIVE".to_string(),
+                    false,
+                    vec!["0 contracts checked for this plugin".to_string()],
+                )
+            } else if !unverified_issues.is_empty() {
+                ("INCONCLUSIVE".to_string(), false, unverified_issues)
+            } else {
+                ("SAFE".to_string(), true, Vec::new())
+            };
+            issues.shrink_to_fit();
             plugin_impacts.push(PluginUpdateStatus {
                 plugin: p.plugin.clone(),
-                status: if safe { "SAFE" } else { "ACTION_REQUIRED" }.to_string(),
+                status,
                 safe,
                 checked_contracts: checked,
                 issues,
@@ -5612,20 +5851,10 @@ fn cmd_update_check(
 
     // 10. Clean 3-state verdict: SAFE / INCONCLUSIVE / ACTION_REQUIRED.
     let hook_count = hook_portfolio.as_ref().map(|h| h.summary.total).unwrap_or(0);
-    let version_pins_checked = if new_ctx.addrlib.is_some() {
-        scan_report
-            .as_ref()
-            .map(|sr| sr.version_pins.len())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let checked_contracts =
-        function_impacts.len() + class_impacts.len() + hook_count + version_pins_checked;
+    let checked_contracts = function_impacts.len() + class_impacts.len() + hook_count;
     let scoped = manifest_opt.is_some() || args.hooks.is_some();
 
     if !scoped {
-        // Whole-binary check: fail on detected inlined functions or shifted/removed vtable slots.
         if reloc_report.summary.inlined_count > 0 {
             breaking_reasons.push(format!(
                 "{} function(s) were inlined into callers on the new build",
@@ -5642,34 +5871,27 @@ fn cmd_update_check(
                 reloc_report.summary.vtable_diff_count
             ));
         }
-    }
-
-    let mut inconclusive = false;
-    if breaking_reasons.is_empty() {
-        if scoped && checked_contracts == 0 {
-            inconclusive = true;
-            breaking_reasons.push(
-                "0 plugin contracts, hooks, or runtime version pins were found to check; cannot certify update safe"
-                    .to_string(),
+        if reloc_report.summary.old_function_count == 0 {
+            unverified_reasons.push(
+                "0 functions discovered in old binary; cannot certify update safe".to_string(),
             );
-        } else if !scoped
-            && reloc_report.summary.old_function_count > 0
-            && reloc_report
-                .summary
-                .matched_count
-                .saturating_mul(100)
-                / reloc_report.summary.old_function_count
-                < 25
-        {
-            inconclusive = true;
-            let pct = (reloc_report.summary.matched_count as f64
-                / reloc_report.summary.old_function_count as f64)
-                * 100.0;
-            breaking_reasons.push(format!(
-                "only {}/{} old functions ({pct:.1}%) matched; binaries appear unrelated or too diverged to certify safe",
-                reloc_report.summary.matched_count, reloc_report.summary.old_function_count
+        }
+        let unm_or_ambig = reloc_report
+            .summary
+            .unmatched_old_count
+            .saturating_add(reloc_report.summary.ambiguous_count);
+        if unm_or_ambig > 0 {
+            unverified_reasons.push(format!(
+                "{unm_or_ambig} old function(s) remain unmatched ({}) or ambiguous ({}); cannot certify whole-binary update safe",
+                reloc_report.summary.unmatched_old_count,
+                reloc_report.summary.ambiguous_count
             ));
         }
+    } else if checked_contracts == 0 {
+        unverified_reasons.push(
+            "0 plugin contracts or hooks were found to check; cannot certify update safe"
+                .to_string(),
+        );
     }
 
     let changed_vtable_diffs: Vec<VtableDiff> = reloc_report
@@ -5679,15 +5901,14 @@ fn cmd_update_check(
         .cloned()
         .collect();
 
-    let passed = breaking_reasons.is_empty();
-    let verdict = if passed {
-        "SAFE"
-    } else if inconclusive {
-        "INCONCLUSIVE"
+    let (verdict, passed, exit_code) = if !breaking_reasons.is_empty() {
+        ("ACTION_REQUIRED", false, 2)
+    } else if !unverified_reasons.is_empty() {
+        breaking_reasons = unverified_reasons;
+        ("INCONCLUSIVE", false, 2)
     } else {
-        "ACTION_REQUIRED"
+        ("SAFE", true, 0)
     };
-    let exit_code = if passed { 0 } else { 2 };
 
     let plain_english_summary = build_update_plain_english(
         verdict,
@@ -6062,9 +6283,9 @@ fn classify_function_impact(
 
     if old_rva.is_some() && !fc.require_function_entry {
         return (
-            "Safe".to_string(),
-            true,
-            "data/RTTI entry present in old build (provide --new-addrlib to verify on new build)"
+            "Unverified".to_string(),
+            false,
+            "data/RTTI entry present in old build but unverified on new build (provide --new-addrlib)"
                 .to_string(),
         );
     }
@@ -6275,11 +6496,9 @@ fn cmd_export(
         ))?;
         let new_pe = Pe64::open(new_pe_path)
             .map_err(|e| format!("failed to load new PE `{}`: {e}", new_pe_path.display()))?;
-        let new_graph = CallGraph::build_checked(
-            &new_pe,
-            &GraphBuildOptions::for_profile(reloc_profile),
-            Some(guard),
-        )?;
+        let mut reloc_graph_opts = GraphBuildOptions::for_profile(reloc_profile);
+        reloc_graph_opts.sequential = guard.decode_sequential();
+        let new_graph = CallGraph::build_checked(&new_pe, &reloc_graph_opts, Some(guard))?;
         let new_rtti = RttiIndex::scan_checked(
             &new_pe,
             &new_graph,

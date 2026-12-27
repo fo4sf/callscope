@@ -444,19 +444,25 @@ impl MemoryGuard {
     }
 
     /// Select execution profile without speculative file-size heuristics:
-    /// - `LowRam` if `--low-ram` was requested, or explicit `--max-ram < 1 GiB`, or host RAM `< 4 GiB`.
-    /// - `Default` otherwise (already uses chunked 4096-fn decoding and staged dual-PE unloading).
+    /// - `LowRam` only if `--low-ram` was requested, or `--max-ram auto` on host RAM `< 4 GiB`.
+    /// - `Default` otherwise (already uses bounded 4096-fn decoding and staged dual-PE unloading).
     pub fn select_profile(&self) -> MemoryProfile {
         if self.low_ram {
             return MemoryProfile::LowRam;
         }
-        if self.spec.is_explicit_cap() && self.limit_bytes.is_some_and(|b| b < GIB) {
-            return MemoryProfile::LowRam;
-        }
-        if self.system.as_ref().is_some_and(|s| s.total_bytes < 4 * GIB) {
+        if matches!(self.spec, MemoryLimitSpec::Auto)
+            && self.system.as_ref().is_some_and(|s| s.total_bytes < 4 * GIB)
+        {
             return MemoryProfile::LowRam;
         }
         MemoryProfile::Default
+    }
+
+    /// True if call-graph decoding should run sequentially instead of in parallel batches.
+    /// Respects explicit `--threads N` (`N > 1`) even under `--low-ram`.
+    pub fn decode_sequential(&self) -> bool {
+        self.select_profile() == MemoryProfile::LowRam
+            && self.requested_threads.is_none_or(|t| t <= 1)
     }
 
     /// True if live RSS checks should stop execution with [`MemoryLimitExceeded`].
@@ -490,12 +496,16 @@ impl MemoryGuard {
         path: &Path,
     ) -> (Option<u64>, Option<StorageSpaceInfo>) {
         let info = detect_storage_space(path);
+        let written = self.disk_bytes_written();
         let lim = match self.storage_spec {
             StorageLimitSpec::Unlimited => None,
             StorageLimitSpec::Bytes(b) => Some(b),
             StorageLimitSpec::Percent(pct) => info
                 .as_ref()
-                .map(|s| ((s.available_bytes as u128 * pct as u128) / 100) as u64)
+                .map(|s| {
+                    let baseline = s.available_bytes.saturating_add(written);
+                    ((baseline as u128 * pct as u128) / 100) as u64
+                })
                 .map(|b| b.max(1)),
         };
         (lim, info)
@@ -550,16 +560,17 @@ impl MemoryGuard {
 
     /// Cooperative live RSS check at `stage`.
     ///
-    /// Under default `--max-ram auto`, returns `Ok(rss)` without refusing work. Under an explicit
-    /// `--max-ram <size|%>`, returns `Err(MemoryLimitExceeded)` as soon as RSS exceeds the cap.
+    /// Under default `--max-ram auto`, returns `Ok(None)` without polling RSS or refusing work.
+    /// Under an explicit `--max-ram <size|%>`, returns `Err(MemoryLimitExceeded)` as soon as RSS
+    /// exceeds the cap.
     pub fn check(&self, stage: &str) -> Result<Option<u64>, MemoryLimitExceeded> {
-        let (rss_opt, _) = current_process_memory_bytes();
         if !self.enforces_live_cap() {
-            return Ok(rss_opt);
+            return Ok(None);
         }
         let Some(limit) = self.limit_bytes else {
-            return Ok(rss_opt);
+            return Ok(None);
         };
+        let (rss_opt, _) = current_process_memory_bytes();
         if let Some(rss) = rss_opt {
             if rss > limit {
                 return Err(MemoryLimitExceeded {
@@ -659,7 +670,9 @@ impl MemoryGuard {
             limit_bytes,
             storage_info,
             limit_error: None,
+            file_bytes: 0,
             committed: false,
+            cleaned_up: false,
         })
     }
 }
@@ -749,7 +762,9 @@ pub struct LimitedFileWriter<'a> {
     limit_bytes: Option<u64>,
     storage_info: Option<StorageSpaceInfo>,
     limit_error: Option<MemoryLimitExceeded>,
+    file_bytes: u64,
     committed: bool,
+    cleaned_up: bool,
 }
 
 impl<'a> LimitedFileWriter<'a> {
@@ -785,6 +800,10 @@ impl<'a> LimitedFileWriter<'a> {
     }
 
     fn cleanup_partial(&mut self) {
+        if self.cleaned_up {
+            return;
+        }
+        self.cleaned_up = true;
         // Discard buffered bytes instead of flushing them into a file about to be removed.
         if let Some(w) = self.writer.take() {
             drop(w.into_parts());
@@ -792,9 +811,29 @@ impl<'a> LimitedFileWriter<'a> {
         match &self.destination {
             OutputDestination::New => {
                 let _ = fs::remove_file(&self.path);
+                if self.file_bytes > 0 {
+                    let prev = self.file_bytes;
+                    self.file_bytes = 0;
+                    self.guard
+                        .bytes_written
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                            Some(cur.saturating_sub(prev))
+                        })
+                        .ok();
+                }
             }
             OutputDestination::Replace { temp, .. } => {
                 let _ = fs::remove_file(temp);
+                if self.file_bytes > 0 {
+                    let prev = self.file_bytes;
+                    self.file_bytes = 0;
+                    self.guard
+                        .bytes_written
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                            Some(cur.saturating_sub(prev))
+                        })
+                        .ok();
+                }
             }
             OutputDestination::Special => {}
         }
@@ -827,9 +866,11 @@ impl Write for LimitedFileWriter<'_> {
             return Err(io::Error::other("writer already closed"));
         };
         let n = w.write(buf)?;
+        let added = n as u64;
+        self.file_bytes = self.file_bytes.saturating_add(added);
         self.guard
             .bytes_written
-            .fetch_add(n as u64, Ordering::Relaxed);
+            .fetch_add(added, Ordering::Relaxed);
         Ok(n)
     }
 
@@ -959,7 +1000,7 @@ pub fn detect_storage_space(path: &Path) -> Option<StorageSpaceInfo> {
     } else {
         path.to_path_buf()
     };
-    while !probe.exists() {
+    while !probe.is_dir() {
         match probe.parent() {
             Some(p) if !p.as_os_str().is_empty() => probe = p.to_path_buf(),
             _ => {
@@ -1018,6 +1059,47 @@ fn read_linux_proc_meminfo() -> Option<(u64, u64)> {
 
 #[cfg(target_os = "linux")]
 fn read_linux_cgroup_memory() -> (Option<u64>, Option<u64>) {
+    // Walk cgroup v2 hierarchy from `/proc/self/cgroup` (`0::<slice>`) up to `/sys/fs/cgroup`.
+    if let Ok(cg_text) = fs::read_to_string("/proc/self/cgroup") {
+        if let Some(rel) = cg_text
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .map(str::trim)
+        {
+            let root = Path::new("/sys/fs/cgroup");
+            let mut cur = if rel.is_empty() || rel == "/" {
+                root.to_path_buf()
+            } else {
+                root.join(rel.trim_start_matches('/'))
+            };
+            let mut best: Option<(u64, Option<u64>)> = None;
+            loop {
+                if let Ok(raw_max) = fs::read_to_string(cur.join("memory.max")) {
+                    let t = raw_max.trim();
+                    if t != "max" {
+                        if let Ok(limit) = t.parse::<u64>() {
+                            let current = fs::read_to_string(cur.join("memory.current"))
+                                .ok()
+                                .and_then(|s| s.trim().parse::<u64>().ok());
+                            if best.is_none_or(|(b, _)| limit < b) {
+                                best = Some((limit, current));
+                            }
+                        }
+                    }
+                }
+                if cur == root {
+                    break;
+                }
+                match cur.parent() {
+                    Some(p) if p.starts_with(root) => cur = p.to_path_buf(),
+                    _ => break,
+                }
+            }
+            if let Some(found) = best {
+                return (Some(found.0), found.1);
+            }
+        }
+    }
     if let Ok(raw_max) = fs::read_to_string("/sys/fs/cgroup/memory.max") {
         let t = raw_max.trim();
         if t != "max" {
@@ -1098,7 +1180,7 @@ fn read_linux_statvfs(path: &Path) -> Option<(u64, u64)> {
         _rest: [0; 11],
     };
     let rc = unsafe { statvfs(cpath.as_ptr(), &mut st) };
-    if rc != 0 {
+    if rc != 0 || st.f_blocks == 0 {
         return None;
     }
     let unit = if st.f_frsize > 0 {
@@ -1216,11 +1298,14 @@ fn read_windows_process_memory() -> (Option<u64>, Option<u64>) {
 #[cfg(windows)]
 fn read_windows_disk_space(path: &Path) -> Option<(u64, u64)> {
     use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    // UNC share roots (`\\server\share`) require a trailing backslash for GetDiskFreeSpaceExW.
+    if wide.starts_with(&[b'\\' as u16, b'\\' as u16])
+        && !matches!(wide.last().copied(), Some(b) if b == b'\\' as u16 || b == b'/' as u16)
+    {
+        wide.push(b'\\' as u16);
+    }
+    wide.push(0);
     let mut avail: u64 = 0;
     let mut total: u64 = 0;
     let mut total_free: u64 = 0;
@@ -1444,6 +1529,51 @@ mod tests {
         assert_eq!(fs::read(&exe).unwrap(), b"MZ fake image");
         assert_eq!(entries(), 2);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn max_ram_900m_stays_default_low_ram_threads_parallel_and_storage_on_file() {
+        let g_900 = MemoryGuard::from_options(
+            MemoryLimitSpec::Bytes(900 * 1024 * 1024),
+            StorageLimitSpec::Unlimited,
+            None,
+            false,
+        );
+        assert_eq!(g_900.select_profile(), MemoryProfile::Default);
+
+        let g_lr_seq = MemoryGuard::from_options(
+            MemoryLimitSpec::Auto,
+            StorageLimitSpec::Unlimited,
+            None,
+            true,
+        );
+        assert!(g_lr_seq.decode_sequential());
+        let g_lr_one = MemoryGuard::from_options(
+            MemoryLimitSpec::Auto,
+            StorageLimitSpec::Unlimited,
+            Some(1),
+            true,
+        );
+        assert!(g_lr_one.decode_sequential());
+        let g_lr_par = MemoryGuard::from_options(
+            MemoryLimitSpec::Auto,
+            StorageLimitSpec::Unlimited,
+            Some(4),
+            true,
+        );
+        assert_eq!(g_lr_par.select_profile(), MemoryProfile::LowRam);
+        assert!(!g_lr_par.decode_sequential());
+
+        let dir = std::env::temp_dir().join(format!(
+            "callscope_storage_file_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("existing.json");
+        fs::write(&file, b"{}").unwrap();
+        let info = detect_storage_space(&file).expect("storage space info for existing file");
+        assert!(info.total_bytes > 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -102,17 +102,21 @@ jobs:
                   dlls.append(data[noff:end].decode("ascii", "replace"))
                   off += 20
           print("Imported DLLs:", dlls)
-          bad = [d for d in dlls if "vcruntime" in d.lower()]
+          bad = [
+              d for d in dlls
+              if any(tok in d.lower() for tok in ("vcruntime", "msvcp", "concrt", "vcomp"))
+          ]
           if bad:
-              sys.exit(f"ERROR: unexpected VCRUNTIME dynamic import(s): {bad}")
+              sys.exit(f"ERROR: unexpected MSVC runtime dynamic import(s): {bad}")
           '
           python -c $check $exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dir = "callscope-$($env:TAG)-x86_64-pc-windows-msvc"
-          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          New-Item -ItemType Directory -Force -Path "$dir\scripts" | Out-Null
           Copy-Item $exe "$dir\callscope.exe"
           Copy-Item README.md "$dir\README.md"
           Copy-Item LICENSE "$dir\LICENSE"
+          Copy-Item scripts\callmap_sqlite.py "$dir\scripts\callmap_sqlite.py"
           Compress-Archive -Path "$dir\*" -DestinationPath "$dir.zip" -Force
 
       - name: Upload Windows release archive artifact
@@ -180,9 +184,10 @@ jobs:
           ./target/release/callscope --version
           ./target/release/callscope info fixtures/build/fixture_v1.dll --json > /dev/null
           DIR="callscope-${TAG}-x86_64-unknown-linux-gnu"
-          mkdir -p "$DIR"
+          mkdir -p "$DIR/scripts"
           cp target/release/callscope "$DIR/callscope"
           cp README.md LICENSE "$DIR/"
+          cp scripts/callmap_sqlite.py "$DIR/scripts/callmap_sqlite.py"
           tar -czf "${DIR}.tar.gz" "$DIR"
 
       - name: Upload Linux release archive artifact

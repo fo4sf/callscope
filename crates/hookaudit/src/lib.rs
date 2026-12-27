@@ -607,4 +607,53 @@ mod tests {
         assert_eq!(pat.wildcard_count(), 6);
         assert_eq!(pat.format_ida(), "? ? 48 8D 05 ? ? ? ?");
     }
+
+    #[test]
+    fn interior_data_ptr_and_xbegin_signature_masking() {
+        let mut text = vec![0xCCu8; 0x100];
+        // Func 1 @ +0x00 (16B): starts with `xbegin +0x06` (`C7 F8 06 00 00 00`), followed by body.
+        //   0x00: C7 F8 06 00 00 00    xbegin +6
+        //   0x06: 48 89 5C 24 08       mov [rsp+8], rbx
+        //   0x0B: 48 83 EC 20          sub rsp, 0x20
+        //   0x0F: C3                   ret
+        let f_xbegin: &[u8] = &[
+            0xC7, 0xF8, 0x06, 0x00, 0x00, 0x00, 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x83, 0xEC,
+            0x20, 0xC3,
+        ];
+        text[0x00..f_xbegin.len()].copy_from_slice(f_xbegin);
+
+        // DIR64 pointer in `.rdata` +0x10 pointing to `TEXT_RVA + 2` (inside 5B stolen prefix!).
+        let mut rdata = vec![0u8; 0x40];
+        write_u64(&mut rdata, 0x10, TEST_IMAGE_BASE + (TEXT_RVA + 2) as u64);
+
+        let pdata = [
+            (TEXT_RVA, TEXT_RVA + f_xbegin.len() as u32, RDATA_RVA),
+            (TEXT_RVA + 2, TEXT_RVA + f_xbegin.len() as u32, RDATA_RVA),
+        ];
+        let pe = build_synthetic_pe(&text, &rdata, &pdata, &[RDATA_RVA + 0x10], None);
+        let cg = CallGraph::build(&pe);
+
+        let audit = audit_detour(&pe, &cg, TEXT_RVA, DetourKind::Rel32_5B);
+        assert_eq!(audit.verdict, Verdict::Unsafe);
+        assert!(
+            audit
+                .branch_hazards
+                .iter()
+                .any(|h| h.target_rva == TEXT_RVA + 2),
+            "expected interior data-ptr hazard at TEXT_RVA + 2, got branch={:?}",
+            audit.branch_hazards
+        );
+        assert!(
+            audit.reasons.iter().any(|r| r.contains("function entry")),
+            "expected interior function entry reason, got reasons={:?}",
+            audit.reasons
+        );
+
+        let sig = generate_signature(&pe, &cg, TEXT_RVA, &SignatureOptions::default());
+        assert!(
+            sig.pattern.starts_with("C7 F8 ? ? ? ?"),
+            "expected xbegin rel32 displacement masked, got {:?}",
+            sig.pattern
+        );
+    }
 }

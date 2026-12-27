@@ -325,27 +325,32 @@ pub fn unwind_context(
 
         let rva = (cur_rip - module_base_va) as u32;
 
-        // For return frames (`frame_idx > 0`), handle the rare Win64 `noreturn` tail call case
-        // where the return address sits at `rf.end_rva` (one byte past the chunk end).
-        let rf_opt = pe.runtime_func_containing(rva).or_else(|| {
-            if frame_idx > 0 && rva > 0 {
-                pe.runtime_func_containing(rva - 1)
-                    .filter(|rf| rf.end_rva == rva)
-            } else {
-                None
-            }
-        });
+        // For return frames (`frame_idx > 0`), look up `rva - 1` before `rva` because a Win64
+        // return address points immediately after `call`, which can equal the next function's
+        // `begin_rva` after a `noreturn` call.
+        let lookup_rva = if frame_idx > 0 && rva > 0 {
+            rva.saturating_sub(1)
+        } else {
+            rva
+        };
+        let rf_opt = if frame_idx > 0 && rva > 0 {
+            pe.runtime_func_containing(lookup_rva)
+                .or_else(|| pe.runtime_func_containing(rva))
+        } else {
+            pe.runtime_func_containing(rva)
+        };
 
         if let Some(rf) = rf_opt {
             let chain = pe.unwind_chain_for_rf(rf);
             if chain.is_empty() {
                 // Corrupt/missing `.xdata` despite `.pdata` entry; treat conservatively as leaf if exec.
-                if !pe.is_exec_rva(rva) {
+                if !pe.is_exec_rva(lookup_rva) && !pe.is_exec_rva(rva) {
                     stop_reason = UnwindStopReason::NoUnwindInfoNonExec;
                     break;
                 }
                 let primary_rva = pe
-                    .func_containing(rva)
+                    .func_containing(lookup_rva)
+                    .or_else(|| pe.func_containing(rva))
                     .map(|f| f.primary_rva)
                     .unwrap_or(rf.begin_rva);
                 let callsite_rva = if frame_idx > 0 {
@@ -387,13 +392,13 @@ pub fn unwind_context(
             }
 
             let is_chained = chain.len() > 1 || chain[0].is_chained();
-            let lookup_rva = if rva == rf.end_rva && rva > rf.begin_rva {
-                rva - 1
+            let func_lookup = if frame_idx > 0 && rva > rf.begin_rva {
+                lookup_rva
             } else {
                 rva
             };
             let func_primary_rva = pe
-                .func_containing(lookup_rva)
+                .func_containing(func_lookup)
                 .map(|f| f.primary_rva)
                 .or_else(|| {
                     chain
@@ -429,7 +434,7 @@ pub fn unwind_context(
                 cur_rbp,
             ));
 
-            let prolog_offset = rva.saturating_sub(rf.begin_rva);
+            let prolog_offset = func_lookup.saturating_sub(rf.begin_rva);
             match apply_unwind_chain(&chain, prolog_offset, &mut regs, &dump.memory) {
                 ChainUnwindOutcome::NextRip {
                     next_rip,

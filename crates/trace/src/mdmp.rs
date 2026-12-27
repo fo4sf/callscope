@@ -298,14 +298,14 @@ impl MinidumpMemory {
     }
 
     fn from_prioritized(mut entries: Vec<(u8, u64, Vec<u8>)>) -> Self {
-        // Sort by start VA, then priority (lower wins), then longer range first.
+        // Lower priority number wins on overlapping bytes, so apply highest priority first.
         entries.sort_by(|a, b| {
-            a.1.cmp(&b.1)
-                .then_with(|| a.0.cmp(&b.0))
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
                 .then_with(|| b.2.len().cmp(&a.2.len()))
         });
 
-        let mut merged: Vec<MemoryRange> = Vec::new();
+        let mut placed: Vec<MemoryRange> = Vec::new();
         for (_prio, start_va, data) in entries {
             if data.is_empty() {
                 continue;
@@ -313,18 +313,61 @@ impl MinidumpMemory {
             let Some(end_va) = start_va.checked_add(data.len() as u64) else {
                 continue;
             };
-            if let Some(last) = merged.last_mut() {
-                let last_end = last.end_va();
-                if start_va <= last_end {
-                    // Overlap or directly adjacent: append only bytes extending beyond `last_end`.
-                    if end_va > last_end {
-                        let skip = (last_end - start_va) as usize;
-                        last.data.extend_from_slice(&data[skip..]);
+            let mut cur = start_va;
+            let mut idx = placed.partition_point(|r| r.end_va() <= start_va);
+            while cur < end_va {
+                if let Some(existing) = placed.get(idx) {
+                    if existing.start_va >= end_va {
+                        let off = (cur - start_va) as usize;
+                        placed.insert(
+                            idx,
+                            MemoryRange {
+                                start_va: cur,
+                                data: data[off..].to_vec(),
+                            },
+                        );
+                        break;
                     }
+                    if existing.start_va > cur {
+                        let seg_end = existing.start_va.min(end_va);
+                        let lo = (cur - start_va) as usize;
+                        let hi = (seg_end - start_va) as usize;
+                        placed.insert(
+                            idx,
+                            MemoryRange {
+                                start_va: cur,
+                                data: data[lo..hi].to_vec(),
+                            },
+                        );
+                        idx += 1;
+                        cur = seg_end;
+                    }
+                    let ex_end = placed[idx].end_va();
+                    if ex_end > cur {
+                        cur = ex_end;
+                    }
+                    idx += 1;
+                } else {
+                    let off = (cur - start_va) as usize;
+                    placed.push(MemoryRange {
+                        start_va: cur,
+                        data: data[off..].to_vec(),
+                    });
+                    cur = end_va;
+                }
+            }
+        }
+
+        // Coalesce directly adjacent ranges.
+        let mut merged: Vec<MemoryRange> = Vec::with_capacity(placed.len());
+        for range in placed {
+            if let Some(last) = merged.last_mut() {
+                if last.end_va() == range.start_va {
+                    last.data.extend_from_slice(&range.data);
                     continue;
                 }
             }
-            merged.push(MemoryRange { start_va, data });
+            merged.push(range);
         }
 
         Self { ranges: merged }
@@ -864,4 +907,34 @@ fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, TraceError> {
     Ok(u64::from_le_bytes([
         slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
     ]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_prioritized_preserves_higher_priority_and_coalesces_adjacent() {
+        // Priority 2 (lower precedence) spans [0x1000..0x1010) and is inserted BEFORE priority 0.
+        // Priority 0 (higher precedence) overrides [0x1004..0x100A).
+        // Priority 1 adds an adjacent range [0x1010..0x1014).
+        let low = vec![0x22u8; 16];
+        let high = vec![0x99u8; 6];
+        let adj = vec![0x44u8; 4];
+
+        let mem = MinidumpMemory::from_prioritized(vec![
+            (2, 0x1000, low),
+            (0, 0x1004, high),
+            (1, 0x1010, adj),
+            (1, 0x1008, vec![0x55u8; 4]), // overlaps both prio 0 ([8..10)) and prio 2 ([10..12))
+        ]);
+
+        assert_eq!(mem.ranges().len(), 1, "adjacent ranges should coalesce");
+        let full = mem.read_bytes(0x1000, 20).expect("coalesced 20-byte range");
+        assert_eq!(&full[0..4], &[0x22; 4]); // uncovered prefix from prio 2
+        assert_eq!(&full[4..10], &[0x99; 6]); // prio 0 beats prio 1 and prio 2
+        assert_eq!(&full[10..12], &[0x55; 2]); // prio 1 beats prio 2 in uncovered gap
+        assert_eq!(&full[12..16], &[0x22; 4]); // uncovered suffix from prio 2
+        assert_eq!(&full[16..20], &[0x44; 4]); // adjacent range coalesced
+    }
 }

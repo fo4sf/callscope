@@ -1145,7 +1145,7 @@ fn scan_single_file(
             }
             let se_id = resolve_token_u64(parts[0], &consts).filter(|&v| v > 0);
             let ae_id = resolve_token_u64(parts[1], &consts).filter(|&v| v > 0);
-            let vr_id = parts
+            let vr_arg = parts
                 .get(2)
                 .and_then(|p| resolve_token_u64(p, &consts))
                 .filter(|&v| v > 0);
@@ -1157,13 +1157,50 @@ fn scan_single_file(
             if let Some(v) = ae_id {
                 variant_ids.push(("ae".to_string(), v));
             }
-            if let Some(v) = vr_id {
+            if let Some(v) = vr_arg {
                 variant_ids.push(("vr".to_string(), v));
             }
+
+            // Under VR, `VariantID(se, ae, vr_offset)` treats the 3rd arg as a raw offset,
+            // while 2-arg `RelocationID(se, ae)` uses `se` without silently mixing editions.
+            if ctor_name == "VariantID" && options.variant == RelocVariant::Vr {
+                if let Some(vr_off) = vr_arg.and_then(|v| u32::try_from(v).ok()) {
+                    let label = infer_label_for_direct_id(code, "", comment, u64::from(vr_off));
+                    references.push(ScannedReference {
+                        plugin: plugin.to_string(),
+                        file: rel_path.to_string(),
+                        line: line_no,
+                        label,
+                        kind: ScannedRefKind::ExplicitOffset,
+                        id: None,
+                        explicit_rva: Some(vr_off),
+                        variant_ids,
+                        rtti_class: None,
+                        expected_slot_index: None,
+                        subobject_offset: None,
+                        min_slots: None,
+                        hook_strategy: None,
+                        source_pattern: "variant_id_vr_offset".to_string(),
+                        note: if comment.is_empty() {
+                            None
+                        } else {
+                            Some(comment.clone())
+                        },
+                    });
+                }
+                continue;
+            }
+
             let chosen = match options.variant {
-                RelocVariant::Se => se_id.or(ae_id).or(vr_id),
-                RelocVariant::Ae => ae_id.or(se_id).or(vr_id),
-                RelocVariant::Vr => vr_id.or(ae_id).or(se_id),
+                RelocVariant::Se => se_id,
+                RelocVariant::Ae => ae_id,
+                RelocVariant::Vr => {
+                    if parts.len() >= 3 {
+                        vr_arg
+                    } else {
+                        se_id
+                    }
+                }
             };
             let Some(id) = chosen else {
                 continue;
@@ -1200,40 +1237,48 @@ fn scan_single_file(
             });
         }
 
-        // 5. `REL::Offset(0x1234)` explicit RVA pins.
-        for caps in pats.rel_offset.captures_iter(code) {
-            let tok = caps.get(1).unwrap().as_str().trim();
-            let Some(val) = resolve_token_u64(tok, &consts) else {
-                continue;
-            };
-            if val == 0 {
-                continue;
+        // 5. `REL::Offset(0x1234)` explicit RVA pins (skip member offsets paired with an ID on the same line).
+        let line_has_rel_id = code.contains("REL::ID(")
+            || code.contains("REL::ID{")
+            || code.contains("REL::RelocationID(")
+            || code.contains("REL::RelocationID{")
+            || code.contains("REL::VariantID(")
+            || code.contains("REL::VariantID{");
+        if !line_has_rel_id {
+            for caps in pats.rel_offset.captures_iter(code) {
+                let tok = caps.get(1).unwrap().as_str().trim();
+                let Some(val) = resolve_token_u64(tok, &consts) else {
+                    continue;
+                };
+                if val == 0 {
+                    continue;
+                }
+                let Ok(rva) = u32::try_from(val) else {
+                    continue;
+                };
+                let label = infer_label_for_direct_id(code, tok, comment, val);
+                references.push(ScannedReference {
+                    plugin: plugin.to_string(),
+                    file: rel_path.to_string(),
+                    line: line_no,
+                    label,
+                    kind: ScannedRefKind::ExplicitOffset,
+                    id: None,
+                    explicit_rva: Some(rva),
+                    variant_ids: Vec::new(),
+                    rtti_class: None,
+                    expected_slot_index: None,
+                    subobject_offset: None,
+                    min_slots: None,
+                    hook_strategy: None,
+                    source_pattern: "rel_offset".to_string(),
+                    note: if comment.is_empty() {
+                        None
+                    } else {
+                        Some(comment.clone())
+                    },
+                });
             }
-            let Ok(rva) = u32::try_from(val) else {
-                continue;
-            };
-            let label = infer_label_for_direct_id(code, tok, comment, val);
-            references.push(ScannedReference {
-                plugin: plugin.to_string(),
-                file: rel_path.to_string(),
-                line: line_no,
-                label,
-                kind: ScannedRefKind::ExplicitOffset,
-                id: None,
-                explicit_rva: Some(rva),
-                variant_ids: Vec::new(),
-                rtti_class: None,
-                expected_slot_index: None,
-                subobject_offset: None,
-                min_slots: None,
-                hook_strategy: None,
-                source_pattern: "rel_offset".to_string(),
-                note: if comment.is_empty() {
-                    None
-                } else {
-                    Some(comment.clone())
-                },
-            });
         }
 
         // 6. Hook installation call sites and vtable slot overrides.
@@ -2007,6 +2052,81 @@ void install() {
             .functions
             .iter()
             .any(|f| f.id == Some(11111)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn relocation_id_zero_vr_variant_and_same_line_offset_rules() {
+        let root = temp_dir("reloc_variants");
+        let src = root.join("PluginV").join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("variants.cpp"),
+            r#"
+void f() {
+    auto a = REL::RelocationID(12345, 0);
+    auto b = REL::RelocationID(0, 67890);
+    auto c = REL::RelocationID(11111, 22222);
+    auto d = REL::VariantID(33333, 44444, 0x1A0);
+    auto e = REL::ID(55555).address() + REL::Offset(0x3A).offset();
+}
+"#,
+        )
+        .unwrap();
+
+        let ae = scan_plugin_sources(
+            &[root.as_path()],
+            &ScanOptions {
+                variant: RelocVariant::Ae,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        let ae_ids: BTreeSet<u64> = ae.references.iter().filter_map(|r| r.id).collect();
+        assert!(!ae_ids.contains(&12345), "AE must not fall back to SE ID when ae=0: {ae_ids:?}");
+        assert!(ae_ids.contains(&67890));
+        assert!(ae_ids.contains(&22222));
+        assert!(ae_ids.contains(&55555));
+        assert!(
+            !ae.references
+                .iter()
+                .any(|r| r.kind == ScannedRefKind::ExplicitOffset && r.explicit_rva == Some(0x3A)),
+            "same-line REL::Offset(0x3A) with REL::ID(55555) must not emit standalone ExplicitOffset: {:?}",
+            ae.references
+        );
+
+        let se = scan_plugin_sources(
+            &[root.as_path()],
+            &ScanOptions {
+                variant: RelocVariant::Se,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        let se_ids: BTreeSet<u64> = se.references.iter().filter_map(|r| r.id).collect();
+        assert!(se_ids.contains(&12345));
+        assert!(!se_ids.contains(&67890), "SE must not fall back to AE ID when se=0: {se_ids:?}");
+        assert!(se_ids.contains(&11111));
+
+        let vr = scan_plugin_sources(
+            &[root.as_path()],
+            &ScanOptions {
+                variant: RelocVariant::Vr,
+                ..ScanOptions::default()
+            },
+        )
+        .unwrap();
+        let vr_ids: BTreeSet<u64> = vr.references.iter().filter_map(|r| r.id).collect();
+        assert!(vr_ids.contains(&11111), "2-arg RelocationID under VR must select SE ID: {vr_ids:?}");
+        assert!(!vr_ids.contains(&33333) && !vr_ids.contains(&44444));
+        assert!(
+            vr.references
+                .iter()
+                .any(|r| r.kind == ScannedRefKind::ExplicitOffset && r.explicit_rva == Some(0x1A0)),
+            "3-arg VariantID under VR must emit ExplicitOffset(0x1A0): {:?}",
+            vr.references
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

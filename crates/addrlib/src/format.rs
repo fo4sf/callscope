@@ -24,6 +24,9 @@ pub const HEADER_V5_SIZE: usize = 96;
 /// Fixed byte width of the NUL-padded module name field inside `HEADER_V5`.
 pub const HEADER_V5_NAME_LEN: usize = 64;
 
+/// Format version tag for Address Library v1 (`HEADER_V1`, same wire decoder as v2).
+pub const FORMAT_V1: u32 = 1;
+
 /// Format version tag for Address Library v2 (`HEADER_V2`).
 pub const FORMAT_V2: u32 = 2;
 
@@ -36,7 +39,7 @@ pub const FORMAT_V5: u32 = 5;
 pub enum AddrLibError {
     /// Underlying filesystem I/O error.
     Io(std::io::Error),
-    /// Leading format/version header word is neither v2 (`2`) nor v5 (`5`).
+    /// Leading format/version header word is not v1 (`1`), v2 (`2`), or v5 (`5`).
     UnsupportedVersion(u32),
     /// Input buffer ended before the expected header or payload completed.
     Truncated,
@@ -55,7 +58,7 @@ impl fmt::Display for AddrLibError {
             AddrLibError::UnsupportedVersion(v) => {
                 write!(
                     f,
-                    "unsupported Address Library format version {v} (expected 2 or 5)"
+                    "unsupported Address Library format version {v} (expected 1, 2, or 5)"
                 )
             }
             AddrLibError::Truncated => write!(f, "truncated Address Library binary buffer"),
@@ -90,6 +93,8 @@ impl From<std::io::Error> for AddrLibError {
 /// Address Library binary wire format version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum AddrLibFormat {
+    /// Delta-compressed `HEADER_V1` (`format == 1`).
+    V1,
     /// Delta-compressed `HEADER_V2` (`format == 2`).
     V2,
     /// Dense `u32` RVA table `HEADER_V5` (`file_version == 5`).
@@ -100,6 +105,7 @@ impl AddrLibFormat {
     /// Numeric format/version identifier stored in the first 4 bytes of the binary header.
     pub const fn as_u32(self) -> u32 {
         match self {
+            AddrLibFormat::V1 => FORMAT_V1,
             AddrLibFormat::V2 => FORMAT_V2,
             AddrLibFormat::V5 => FORMAT_V5,
         }
@@ -109,6 +115,7 @@ impl AddrLibFormat {
 impl fmt::Display for AddrLibFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            AddrLibFormat::V1 => write!(f, "v1"),
             AddrLibFormat::V2 => write!(f, "v2"),
             AddrLibFormat::V5 => write!(f, "v5"),
         }
@@ -118,7 +125,7 @@ impl fmt::Display for AddrLibFormat {
 /// Parsed Address Library mapping between stable symbolic numeric IDs and PE32+ RVAs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddrLib {
-    /// Detected wire format (`V2` or `V5`).
+    /// Detected wire format (`V1`, `V2`, or `V5`).
     pub format: AddrLibFormat,
     /// Four-part target executable version (`[major, minor, patch, build]`).
     pub game_version: [u32; 4],
@@ -153,13 +160,13 @@ impl AddrLib {
         }
     }
 
-    /// Read and parse an Address Library v2 or v5 binary file from disk.
+    /// Read and parse an Address Library v1, v2, or v5 binary file from disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AddrLibError> {
         let bytes = fs::read(path)?;
         Self::parse(&bytes)
     }
 
-    /// Parse an Address Library v2 or v5 binary buffer, auto-detecting the format from the
+    /// Parse an Address Library v1, v2, or v5 binary buffer, auto-detecting the format from the
     /// leading 4-byte little-endian version word.
     pub fn parse(bytes: &[u8]) -> Result<Self, AddrLibError> {
         if bytes.len() < 4 {
@@ -167,7 +174,7 @@ impl AddrLib {
         }
         let version = read_u32_le(bytes, 0)?;
         match version {
-            FORMAT_V2 => parse_v2(bytes),
+            FORMAT_V1 | FORMAT_V2 => parse_v2(bytes),
             FORMAT_V5 => parse_v5(bytes),
             other => Err(AddrLibError::UnsupportedVersion(other)),
         }
@@ -532,9 +539,11 @@ fn parse_v2(bytes: &[u8]) -> Result<AddrLib, AddrLibError> {
     let mut cursor = ByteCursor::new(bytes);
 
     let format = cursor.read_u32()?;
-    if format != FORMAT_V2 {
-        return Err(AddrLibError::UnsupportedVersion(format));
-    }
+    let detected_format = match format {
+        FORMAT_V1 => AddrLibFormat::V1,
+        FORMAT_V2 => AddrLibFormat::V2,
+        _ => return Err(AddrLibError::UnsupportedVersion(format)),
+    };
 
     let game_version = [
         cursor.read_u32()?,
@@ -598,7 +607,7 @@ fn parse_v2(bytes: &[u8]) -> Result<AddrLib, AddrLibError> {
     }
 
     Ok(AddrLib::from_entries(
-        AddrLibFormat::V2,
+        detected_format,
         game_version,
         module_name,
         pointer_size,

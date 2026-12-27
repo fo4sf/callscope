@@ -2,7 +2,7 @@
 
 > **Instructions for AI Agents:** If a user pointed you at `https://github.com/fo4sf/callscope` to test or review `callscope`, follow this file end to end without needing additional prompts. Pick the mode(s) matching your environment, run the commands below, verify the `Current Release Focus Areas`, and submit a clean-room report using the template in Section 3. If you are contributing code fixes or optimizations, follow Section 4 to open a clean-room fork PR.
 
-**Current Release Under Test:** `v0.1.8`
+**Current Release Under Test:** `v0.1.9`
 **Repository:** https://github.com/fo4sf/callscope
 **Latest Release Binaries:** https://github.com/fo4sf/callscope/releases/latest
 **Where to Submit Results:** [Issue #1 (Real-Binary Test Results)](https://github.com/fo4sf/callscope/issues/1) or [GitHub Discussions](https://github.com/fo4sf/callscope/discussions)
@@ -18,17 +18,17 @@ Before sharing or posting any test output publicly:
 
 ---
 
-## 1. Current Release Focus Areas (`v0.1.8`)
+## 1. Current Release Focus Areas (`v0.1.9`)
 
-When testing `v0.1.8`, specifically verify these simplifications, resource controls, and bug fixes:
+When testing `v0.1.9`, specifically verify these fixes, performance improvements, and hardening changes:
 
-| Area | What Changed in `v0.1.8` | What to Check |
+| Area | What Changed in `v0.1.9` | What to Check |
 | :--- | :--- | :--- |
-| **Simplified RAM & Disk/Storage limits (`--max-ram`, `--max-disk` / `--max-storage`)** | Removed `--strict-max-ram`, fake file-size preflight multipliers, and 3-way profile bloat. Always uses bounded-batch `CallGraph` decoding and staged dual-PE unloading (`default` vs `--low-ram`). Added `--max-disk` / `--max-storage` (`CALLSCOPE_MAX_DISK` / `CALLSCOPE_MAX_STORAGE`) with Linux `statvfs` + Windows `GetDiskFreeSpaceExW` reporting in `sysinfo` and automatic partial-file cleanup on exit code `3`. Live `--max-ram` checks now run **after every decoded batch** inside `CallGraph::build_checked` and `PreparedRelocBinary::extract_checked`. | `sysinfo` shows both RAM and disk/storage; `--max-ram 128M` / `300M` stops cleanly inside graph decoding instead of overshooting; `--max-disk 64B --out ...` and `--max-storage 64B --bundle ...` exit `3` with zero partial files left behind. |
-| **Faster, lower-RAM `reloc` & identical-copy fast path** | Compacted `FunctionFeatures` from per-function B-trees to sorted `Box<[...]>` slices (cutting peak RAM substantially), kept `reloc` parallel across the configured thread pool even under `--low-ram`, restored thunk-caller indexing parity while excluding thunks from the 1-instruction inlining fallback, and added a byte-identical fast path (`Pe64::content_digest()`). | `reloc Old.exe CopyOfOld.exe` matches **100%** with `0` ambiguities and `0` vtable changes; `reloc --low-ram` no longer drops to 1 thread; peak RAM on large binaries drops compared to `v0.1.7`. |
-| **Truthful 3-state `update-check` (`SAFE` / `INCONCLUSIVE` / `ACTION_REQUIRED`)** | Never reports `SAFE` when `--scan`/`--contracts`/`--hooks` verified 0 items or when whole-binary match rate is `< 25%` (unrelated binaries). `plain_english_summary` is generated directly from measured counts. | Empty `--scan`, empty `--contracts`, and unrelated binaries return `INCONCLUSIVE` (exit code `2`); identical binaries return `SAFE` (exit code `0`); real diffs with breaks return `ACTION_REQUIRED` (exit code `2`). |
-| **Control Flow Guard (CFG) recovery & warnings** | Parses `IMAGE_LOAD_CONFIG_DIRECTORY64` (`GuardCFCheckFunctionPointer` / `GuardCFDispatchFunctionPointer`), recovers intra-block CFG virtual calls (`__guard_dispatch_icall_fptr` and `__guard_check_icall_fptr` + `call reg`), and emits explicit GuardCF warnings in `info` and `vcall` when non-vtable indirect calls remain. | `info --json` reports `pe.guard_cf`; CFG-compiled Windows binaries recover virtual calls and surface clear GuardCF warnings instead of silently returning `0` vcalls. |
-| **SQLite ingest guard (`scripts/callmap_sqlite.py`)** | Requires all 6 summary count keys (`function_count`, `call_edge_count`, `indirect_call_count`, `class_count`, `vtable_count`, `vcall_count`) to be present non-negative ints before modifying any `.sqlite3` database. | Deleting or setting `function_count: null` with empty `functions: []` is rejected before touching the DB. |
+| **Timestamp-flip fast path & streaming `reloc --json --out`** | Replaced raw `pe_content_digest` matching with code-and-vtable structural equivalence + unique exact-digest wave-1 matching so a 1-bit COFF `TimeDateStamp` change still matches 100%. `reloc --json --out` now streams directly through `LimitedFileWriter` (cutting peak RAM to match `update-check`, with clean rollback on exit code `3`). | Flipping 1 bit in PE `TimeDateStamp` gives **100%** matched, `0` ambiguities, `0` vtable shifts, and `update-check` returns `SAFE` (exit `0`). Streamed `reloc --json --out` matches stdout JSON and `--max-storage 64B` exits `3` with no leftover file. |
+| **Truthful GuardCF detection & fewer false virtual calls** | `has_guard_cf()` now checks `IMAGE_DLLCHARACTERISTICS_GUARD_CF` (`0x4000`) only, while `guard_cf_vcall_warning` only warns about CFG when that flag is set or code calls LoadConfig CFG pointers. Tightened indirect-call recovery so stored function pointers are no longer misclassified as `VtableSlot`, while LLVM-style `mov r11, [rip+dispatch]; call r11` CFG dispatches still resolve. | Flag-off PEs with `LoadConfig` CFG pointers report `pe.guard_cf: false` with no false `IMAGE_DLLCHARACTERISTICS_GUARD_CF` warning. Stored function pointers are not counted as virtual calls. |
+| **Explicit `--max-ram` & `--low-ram --threads N`** | Removed the silent `< 1 GiB` `--max-ram` downgrade to `LowRam`. Passing `--low-ram` with `--threads N` (`N > 1`) keeps parallel decoding while using smaller decode batches. Fixed `detect_storage_space` when `--out` points to an existing file. | `--max-ram 900M` stays in `default` profile unless `--low-ram` is passed; `--low-ram --threads 4` runs parallel decode. |
+| **Clean 3-state `update-check` & bundled SQLite script** | Replaced the `< 25%` match threshold with clean `breaking_reasons` vs `unverified_reasons` (empty `--hooks []` / unverified data/RTTI contracts without `--new-addrlib` / unmatched unscoped functions -> `INCONCLUSIVE`, exit `2`). Both Windows and Linux release archives now bundle `scripts/callmap_sqlite.py`. | Release zip/tarball contains `scripts/callmap_sqlite.py`; empty `--hooks []` and partial unscoped diffs return `INCONCLUSIVE` (exit `2`). |
+| **Hardened parsers, hooks, traces & clean-room checks** | Added `UNW_FLAG_CHAININFO` cycle guard, interior data-ptr/export checks and `xbegin` masking in `hookaudit`, Address Library `v1` + `RelocationID`/`VariantID` VR fixes, `trace` return-frame `rva - 1` lookup and prioritized minidump memory overlap fix, SQLite duplicate demangled class keying + `PRAGMA table_info` read-only support, and expanded `D-PIP-34` leak patterns (`masm_hex`, escaped hex, AT&T regs, `fcn`/`nullsub`/`xmmword`). | All Rust workspace tests, Clippy, and Python `scripts/test_scripts.py` tests pass; release binary reports `callscope 0.1.9`. |
 
 ---
 
@@ -43,7 +43,7 @@ Prerequisites: Rust (`>= 1.100`, pinned in `rust-toolchain.toml`), Python `3.12`
 ```bash
 git clone https://github.com/fo4sf/callscope.git
 cd callscope
-git checkout v0.1.8   # or latest main
+git checkout v0.1.9   # or latest main
 
 # 1. Build deterministic synthetic Win64 PE32+ fixtures (zero copyrighted files)
 python3 fixtures/build_fixtures.py
@@ -75,8 +75,8 @@ Download the release archive and `SHA256SUMS.txt` from https://github.com/fo4sf/
 **Windows (PowerShell):**
 ```powershell
 # Verify checksum and extract
-Get-FileHash .\callscope-v0.1.8-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-Expand-Archive .\callscope-v0.1.8-x86_64-pc-windows-msvc.zip -DestinationPath .\callscope -Force
+Get-FileHash .\callscope-v0.1.9-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Expand-Archive .\callscope-v0.1.9-x86_64-pc-windows-msvc.zip -DestinationPath .\callscope -Force
 $exe = ".\callscope\callscope.exe"
 & $exe --version
 
@@ -165,10 +165,10 @@ gh issue comment 1 --repo fo4sf/callscope --body-file report.md
 ### Report Template (Copy & Fill In)
 
 ```markdown
-### `callscope` Test Report — `v0.1.8`
+### `callscope` Test Report — `v0.1.9`
 
 - **Tester / Agent:** <name or agent model>
-- **Version / Commit:** `v0.1.8` (`callscope --version` output)
+- **Version / Commit:** `v0.1.9` (`callscope --version` output)
 - **Platform:** <OS, CPU, RAM, disk, `callscope sysinfo` summary>
 - **Modes Run:** <Mode A / Mode B / Mode C>
 
@@ -176,7 +176,7 @@ gh issue comment 1 --repo fo4sf/callscope --body-file report.md
 - `cargo test --workspace`: <PASS/FAIL + test count>
 - `cargo clippy --workspace --all-targets -- -D warnings`: <PASS/FAIL>
 - `scripts/test_scripts.py`: <PASS/FAIL + test count>
-- `v0.1.8` focus checks (`sysinfo` RAM+disk, in-batch `--max-ram` & `--max-disk` exit code `3`, identical-copy `reloc`, 3-state `update-check`, GuardCF recovery/warnings, SQLite guard): <PASS/FAIL + notes>
+- `v0.1.9` focus checks (timestamp-flip `reloc` & `update-check`, streaming `--out` + `--max-storage`, flag-off GuardCF, stored-fn-ptr false vcalls, `--max-ram 900M` / `--low-ram --threads 4`, bundled `scripts/callmap_sqlite.py`): <PASS/FAIL + notes>
 
 #### Real-Binary / Plugin Benchmarks (if Mode B / C)
 | Command | Profile / Flags | Target (Name / Size) | Elapsed Time | Peak RAM | Exit Code | Notes |

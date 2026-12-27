@@ -2281,6 +2281,158 @@ fn e2e_v018_identical_reloc_update_check_inconclusive_and_guard_cf() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn v019_regressions_timestamp_flip_streaming_reloc_and_guard_cf() {
+    let dir = temp_dir("v019_regressions");
+    let v1 = fixture("fixture_v1.dll");
+    let v1_s = v1.to_str().unwrap();
+
+    // 1. Flip 1 bit in COFF TimeDateStamp (`e_lfanew + 8`).
+    let mut flipped_bytes = fs::read(&v1).unwrap();
+    let e_lfanew = u32::from_le_bytes(flipped_bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    flipped_bytes[e_lfanew + 8] ^= 0x01;
+    let flipped = dir.join("fixture_v1_flipped.dll");
+    fs::write(&flipped, &flipped_bytes).unwrap();
+    let flipped_s = flipped.to_str().unwrap();
+
+    // `reloc --json` (stdout) vs `reloc --json --out` (streamed file) must match 100% identically.
+    let stdout_res = run_cli(["reloc", v1_s, flipped_s, "--json"]);
+    let stdout_json = assert_json_ok(&stdout_res, "timestamp-flip reloc stdout json");
+    assert_eq!(
+        stdout_json["reloc"]["summary"]["matched_count"].as_u64(),
+        stdout_json["reloc"]["summary"]["old_function_count"].as_u64()
+    );
+    assert_eq!(stdout_json["reloc"]["summary"]["ambiguous_count"].as_u64(), Some(0));
+    assert_eq!(
+        stdout_json["reloc"]["summary"]["vtable_shifted_slot_count"].as_u64(),
+        Some(0)
+    );
+
+    let streamed_path = dir.join("reloc_streamed.json");
+    let streamed_res = run_cli([
+        "reloc",
+        v1_s,
+        flipped_s,
+        "--json",
+        "--out",
+        streamed_path.to_str().unwrap(),
+    ]);
+    assert!(
+        streamed_res.status.success(),
+        "streamed reloc failed: stderr={}",
+        String::from_utf8_lossy(&streamed_res.stderr)
+    );
+    let streamed_json: Value =
+        serde_json::from_slice(&fs::read(&streamed_path).unwrap()).unwrap();
+    assert_eq!(stdout_json, streamed_json, "streamed --out JSON must equal stdout JSON");
+
+    // `--max-storage 64B` on streamed `reloc --json --out` must exit 3 and clean up partial output.
+    let tiny_path = dir.join("reloc_too_big.json");
+    let cap_res = run_cli([
+        "reloc",
+        v1_s,
+        flipped_s,
+        "--json",
+        "--out",
+        tiny_path.to_str().unwrap(),
+        "--max-storage",
+        "64B",
+    ]);
+    assert_eq!(cap_res.status.code(), Some(3));
+    assert!(
+        !tiny_path.exists(),
+        "partial streamed reloc file must be removed when --max-storage is exceeded"
+    );
+
+    // `update-check` on 1-bit timestamp-flipped PE -> SAFE (exit 0).
+    let uc_json = assert_json_ok(
+        &run_cli(["update-check", v1_s, flipped_s, "--json"]),
+        "timestamp-flip update-check json",
+    );
+    assert_eq!(uc_json["verdict"].as_str(), Some("SAFE"));
+    assert_eq!(uc_json["passed"].as_bool(), Some(true));
+
+    // 2. Empty `--hooks []` -> INCONCLUSIVE (exit 2), NEVER SAFE!
+    let empty_hooks = dir.join("empty_hooks.json");
+    fs::write(&empty_hooks, r#"{"hooks": []}"#).unwrap();
+    let hooks_out = run_cli([
+        "update-check",
+        v1_s,
+        flipped_s,
+        "--hooks",
+        empty_hooks.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(hooks_out.status.code(), Some(2));
+    let hooks_json: Value = serde_json::from_slice(&hooks_out.stdout).unwrap();
+    assert_eq!(hooks_json["verdict"].as_str(), Some("INCONCLUSIVE"));
+    assert_eq!(hooks_json["passed"].as_bool(), Some(false));
+
+    // 3. Flag-off LoadConfig-only PE (CFG pointers populated, DllCharacteristics & 0x4000 == 0,
+    //    zero code sites referencing the CFG pointers): `pe.guard_cf` must be false and no
+    //    IMAGE_DLLCHARACTERISTICS_GUARD_CF / Control Flow Guard warning may be emitted.
+    let mut lc_bytes = fs::read(&v1).unwrap();
+    let opt = e_lfanew + 24;
+    let image_base = u64::from_le_bytes(lc_bytes[opt + 24..opt + 32].try_into().unwrap());
+    let num_sections = u16::from_le_bytes(lc_bytes[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
+    let opt_size = u16::from_le_bytes(lc_bytes[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+    let sec_base = opt + opt_size;
+    let mut data_raw = 0usize;
+    for i in 0..num_sections {
+        let off = sec_base + i * 40;
+        let name = std::str::from_utf8(&lc_bytes[off..off + 8])
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        if name == ".data" {
+            lc_bytes[off + 8..off + 12].copy_from_slice(&0x200u32.to_le_bytes());
+            data_raw = u32::from_le_bytes(lc_bytes[off + 20..off + 24].try_into().unwrap()) as usize;
+        }
+    }
+    let load_cfg_dir_off = opt + 112 + 10 * 8;
+    lc_bytes[load_cfg_dir_off..load_cfg_dir_off + 4].copy_from_slice(&0x2100u32.to_le_bytes());
+    lc_bytes[load_cfg_dir_off + 4..load_cfg_dir_off + 8].copy_from_slice(&0x94u32.to_le_bytes());
+    let lc_raw = data_raw + 0x100;
+    lc_bytes[lc_raw..lc_raw + 4].copy_from_slice(&0x94u32.to_le_bytes());
+    lc_bytes[lc_raw + 0x70..lc_raw + 0x78].copy_from_slice(&(image_base + 0x21c0).to_le_bytes());
+    lc_bytes[lc_raw + 0x78..lc_raw + 0x80].copy_from_slice(&(image_base + 0x21c8).to_le_bytes());
+    lc_bytes[lc_raw + 0x90..lc_raw + 0x94].copy_from_slice(&0x100u32.to_le_bytes());
+    let lc_dll = dir.join("fixture_v1_flag_off_lc.dll");
+    fs::write(&lc_dll, &lc_bytes).unwrap();
+    let lc_s = lc_dll.to_str().unwrap();
+
+    let lc_info = assert_json_ok(&run_cli(["info", lc_s, "--json"]), "flag-off LoadConfig info");
+    assert_eq!(lc_info["pe"]["guard_cf"].as_bool(), Some(false));
+    assert!(
+        !lc_info["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|w| {
+                let s = w.as_str().unwrap_or("");
+                s.contains("IMAGE_DLLCHARACTERISTICS_GUARD_CF") || s.contains("Control Flow Guard")
+            }),
+        "flag-off LoadConfig-only PE must not emit GuardCF warning: {:?}",
+        lc_info["warnings"]
+    );
+
+    let lc_vcall = assert_json_ok(&run_cli(["vcall", lc_s, "--json"]), "flag-off LoadConfig vcall");
+    assert_eq!(lc_vcall["guard_cf"].as_bool(), Some(false));
+    assert!(
+        !lc_vcall["warnings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|w| {
+                let s = w.as_str().unwrap_or("");
+                s.contains("IMAGE_DLLCHARACTERISTICS_GUARD_CF") || s.contains("Control Flow Guard")
+            }),
+        "flag-off LoadConfig-only PE must not emit GuardCF warning in vcall: {:?}",
+        lc_vcall["warnings"]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
 
 

@@ -130,11 +130,11 @@ Global options are accepted before or after any subcommand:
 | Option | Description |
 | :--- | :--- |
 | `--symbols <file>` | Load a symbol overlay file (`JSON` address map, `c2scope` `tools/c2builds/*.json`, JSON array, `JSONL`, or `CSV`/`TSV`). Repeatable. |
-| `--addrlib <versionlib.bin>` | Load an Address Library v2 or v5 binary to enable `id:<N>` target resolution and overlay naming. |
-| `--max-ram <budget>` | Cooperative RAM cap: `auto` (default — reports host/container RAM and scales automatically without refusing work), bare GiB (`8`, `16`), suffixed size (`16G`, `4096M`, `1.5GB`), percentage (`75%`), or `unlimited`. Also reads `CALLSCOPE_MAX_RAM`. Explicit caps check live RSS between stages and after every decoded call-graph/feature batch, aborting cleanly with exit code `3` and zero partial output files. |
+| `--addrlib <versionlib.bin>` | Load an Address Library v1, v2, or v5 binary to enable `id:<N>` target resolution and overlay naming. |
+| `--max-ram <budget>` | Cooperative RAM cap: `auto` (default — reports host/container RAM and scales automatically without refusing work), bare GiB (`8`, `16`), suffixed size (`16G`, `4096M`, `1.5GB`), percentage (`75%`), or `unlimited`. Also reads `CALLSCOPE_MAX_RAM`. Explicit caps stay in the `default` profile unless `--low-ram` is set, check live RSS between stages and after every decoded call-graph/feature batch, and abort cleanly with exit code `3` and zero partial output files. |
 | `--max-disk`, `--max-storage <budget>` | Maximum total disk/storage bytes `callscope` may write across all output files (`unlimited` by default; accepts sizes like `500M`, `2G`, or `%` of available disk space like `10%`). Also reads `CALLSCOPE_MAX_DISK` / `CALLSCOPE_MAX_STORAGE`. Aborts cleanly with exit code `3` and deletes any partial file if exceeded. |
-| `--low-ram` | Lower-memory execution profile (smaller `1024`-function sequential decode batches and reduced thread count; chunked decoding, compact slice features, staged dual-PE relocation, and streaming `--bundle` JSON export are now always on). Also reads `CALLSCOPE_LOW_RAM=1`. |
-| `--threads <N\|auto>` | Override worker thread count (`auto` uses all logical CPU threads in `default` mode and caps threads in `low-ram` mode). Also reads `CALLSCOPE_THREADS`. |
+| `--low-ram` | Lower-memory execution profile (smaller `1024`-function decode batches and reduced default thread count; pass `--threads <N>` with `N > 1` to keep parallel decoding). Chunked decoding, compact slice features, staged dual-PE relocation, and streaming JSON export are always on. Also reads `CALLSCOPE_LOW_RAM=1`. |
+| `--threads <N\|auto>` | Override worker thread count (`auto` uses all logical CPU threads in `default` mode and caps threads in `low-ram` mode; explicit `N > 1` keeps parallel decoding even with `--low-ram`). Also reads `CALLSCOPE_THREADS`. |
 | `--json` | Emit structured JSON instead of human-readable tables. |
 | `--out <file>` | Write primary output to `<file>` instead of stdout (automatically enables `--json` when `<file>` ends with `.json`). |
 | `-h`, `--help` | Show top-level or per-subcommand help (`callscope <subcommand> --help`). |
@@ -292,7 +292,7 @@ callscope scan-contracts ./plugins --variant ae --json --out out/scan_report.jso
 ### 16. `update-check` — Unified "Did the Update Break Our Plugins?" Verifier
 Flags: `[--contracts <manifest.json>] [--scan <plugin_dir>] [--old-addrlib <old.bin>] [--new-addrlib <new.bin>] [--hooks <hooks.json>] [--old-symbols <file>] [--new-symbols <file>] [--use-exports] [--variant se|ae|vr]`
 
-Combines cross-build relocation, RTTI vtable slot diffing, Address Library validation/diffing, plugin source scanning, runtime version-pin checks, and hook portfolio re-auditing into a single fail-closed check with a plain-English `SAFE TO SHIP` / `INCONCLUSIVE` / `ACTION REQUIRED` top verdict (works both with `--new-addrlib` and on patch day without `--new-addrlib`). Exits `0` only when `SAFE`, or `2` when `INCONCLUSIVE` (e.g., 0 contracts found or unrelated binaries with < 25% match rate) or `ACTION_REQUIRED`.
+Combines cross-build relocation, RTTI vtable slot diffing, Address Library validation/diffing, plugin source scanning, runtime version-pin checks, and hook portfolio re-auditing into a single fail-closed check with a plain-English `SAFE TO SHIP` / `INCONCLUSIVE` / `ACTION REQUIRED` top verdict (works both with `--new-addrlib` and on patch day without `--new-addrlib`). Exits `0` only when `SAFE`, or `2` when `INCONCLUSIVE` (e.g., 0 contracts/hooks verified, unverified data/RTTI contracts without `--new-addrlib`, or unmatched/ambiguous unscoped functions) or `ACTION_REQUIRED`.
 ```bash
 # Full check when old and new Address Libraries exist:
 callscope update-check OldGame.exe NewGame.exe \
@@ -418,7 +418,7 @@ Check exit status after `addrlib-check --contracts`: a non-zero exit code indica
 
 ## Companion Python Tools (`scripts/`)
 
-Both scripts use **100% Python 3.12 standard library** with zero third-party dependencies.
+Both scripts use **100% Python 3.12 standard library** with zero third-party dependencies. Pre-built release archives bundle `scripts/callmap_sqlite.py` alongside the `callscope` binary.
 
 ### 1. Indexed SQLite Cache — `scripts/callmap_sqlite.py`
 

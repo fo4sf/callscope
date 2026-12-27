@@ -13,7 +13,8 @@ pub use contract::{
     FunctionContractResult, RefuseStep, SlotExpectation, CONTRACT_MANIFEST_SCHEMA,
 };
 pub use format::{
-    AddrLib, AddrLibError, AddrLibFormat, FORMAT_V2, FORMAT_V5, HEADER_V5_NAME_LEN, HEADER_V5_SIZE,
+    AddrLib, AddrLibError, AddrLibFormat, FORMAT_V1, FORMAT_V2, FORMAT_V5, HEADER_V5_NAME_LEN,
+    HEADER_V5_SIZE,
 };
 pub use scanner::{
     scan_plugin_sources, PluginComponentSummary, PluginScanReport, RelocVariant, ScanOptions,
@@ -276,5 +277,26 @@ mod tests {
         assert!(hdr.contains("std::array<FunctionContract, 0> kFunctionContracts{};"));
         assert!(hdr.contains("std::array<ClassContract, 0> kClassContracts{};"));
         assert!(!hdr.contains("0x") && !hdr.contains("0X"));
+    }
+
+    #[test]
+    fn v1_format_parse_roundtrip() {
+        let mut entries = BTreeMap::new();
+        entries.insert(10u64, 0x1000u32);
+        entries.insert(11u64, 0x1020u32);
+        let lib_v2 = AddrLib::from_entries(
+            AddrLibFormat::V2,
+            [1, 5, 97, 0],
+            "test_v1.dll",
+            8,
+            entries.clone(),
+        );
+        let mut raw_v1 = lib_v2.encode_v2().expect("encode v2 base");
+        raw_v1[0..4].copy_from_slice(&FORMAT_V1.to_le_bytes());
+        let parsed = AddrLib::parse(&raw_v1).expect("parse v1 header");
+        assert_eq!(parsed.format, AddrLibFormat::V1);
+        assert_eq!(parsed.format.as_u32(), FORMAT_V1);
+        assert_eq!(parsed.format.to_string(), "v1");
+        assert_eq!(parsed.id_to_rva, entries);
     }
 }

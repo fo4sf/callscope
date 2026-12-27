@@ -644,3 +644,122 @@ fn merges_truncated_vcall_site_as_static_and_dynamic_with_full_candidate_count()
     assert!(site.static_candidate_count > 1);
 }
 
+#[test]
+fn unwind_return_frame_at_func_end_resolves_via_rva_minus_one() {
+    let root = workspace_root();
+    let pe = Pe64::open(root.join("fixtures/build/fixture_v1.dll")).expect("open fixture_v1.dll");
+    let graph = CallGraph::build(&pe);
+    let rtti = RttiIndex::scan(&pe, &graph);
+    let dump_meta = load_manifest();
+    let v1 = &dump_meta["v1"];
+    let leaf_rva = export_rva(v1, "leaf_gamma");
+    let leaf_rf = pe
+        .runtime_func_containing(leaf_rva)
+        .expect("leaf_gamma runtime function");
+    // Find a `.pdata` function immediately followed by another `.pdata` function with no gap,
+    // or fall back to constructing a return address at `rf.end_rva` of any non-empty unwind entry.
+    let caller_rf = pe
+        .runtime_functions
+        .iter()
+        .find(|rf| {
+            rf.end_rva > rf.begin_rva
+                && pe
+                    .runtime_func_containing(rf.end_rva)
+                    .is_some_and(|next| next.begin_rva == rf.end_rva)
+                && pe
+                    .unwind_chain_for_rf(rf)
+                    .iter()
+                    .all(|u| u.codes.is_empty())
+        })
+        .or_else(|| {
+            pe.runtime_functions
+                .iter()
+                .find(|rf| rf.end_rva > rf.begin_rva)
+        })
+        .expect("fixture_v1 has runtime functions");
+
+    let base_va = pe.image_base;
+    let stack_va = 0x0000_0070_0000_0000u64;
+    let caller_ret_va = base_va + u64::from(caller_rf.end_rva);
+    // Compute how many bytes `leaf_rf`'s unwind consumes before popping return address.
+    let mut probe_regs = [0u64; 16];
+    probe_regs[4] = stack_va;
+    let leaf_chain = pe.unwind_chain_for_rf(leaf_rf);
+    let leaf_prolog = leaf_rf.end_rva - leaf_rf.begin_rva;
+    let dummy_mem = MinidumpMemory::from_ranges(vec![MemoryRange {
+        start_va: stack_va,
+        data: vec![0u8; 0x1000],
+    }]);
+    let probe = trace::apply_unwind_chain(&leaf_chain, leaf_prolog, &mut probe_regs, &dummy_mem);
+    let ret_slot_va = match probe {
+        trace::ChainUnwindOutcome::NextRip { ret_slot_va, .. } => ret_slot_va,
+        other => panic!("unexpected leaf unwind outcome: {other:?}"),
+    };
+    let mut stack_data = vec![0u8; 0x1000];
+    let ret_off = (ret_slot_va - stack_va) as usize;
+    stack_data[ret_off..ret_off + 8].copy_from_slice(&caller_ret_va.to_le_bytes());
+
+    let mut ctx_bytes = vec![0u8; trace::CONTEXT_AMD64_SIZE];
+    ctx_bytes[0x30..0x34].copy_from_slice(&0x0010_001Fu32.to_le_bytes());
+    ctx_bytes[0x78 + 4 * 8..0x78 + 5 * 8].copy_from_slice(&stack_va.to_le_bytes()); // rsp
+    let leaf_rip = base_va + u64::from(leaf_rf.begin_rva + (leaf_rf.end_rva - leaf_rf.begin_rva) / 2);
+    ctx_bytes[0xF8..0x100].copy_from_slice(&leaf_rip.to_le_bytes());
+    let ctx = ContextAmd64::parse(&ctx_bytes).expect("parse ContextAmd64");
+
+    let dump = Minidump {
+        header: MinidumpHeader {
+            signature: MINIDUMP_SIGNATURE,
+            version: 0,
+            number_of_streams: 0,
+            stream_directory_rva: 0,
+            check_sum: 0,
+            time_date_stamp: 0,
+            flags: 0,
+        },
+        directory: Vec::new(),
+        modules: vec![MinidumpModule {
+            base_of_image: base_va,
+            size_of_image: pe.size_of_image,
+            check_sum: 0,
+            time_date_stamp: 0,
+            name: "fixture_v1.dll".to_string(),
+        }],
+        threads: Vec::new(),
+        exception: None,
+        memory: MinidumpMemory::from_ranges(vec![MemoryRange {
+            start_va: stack_va,
+            data: stack_data,
+        }]),
+    };
+    let symbols = pe.symbol_table();
+    let report = unwind_context(
+        &pe,
+        &graph,
+        &rtti,
+        &symbols,
+        &dump,
+        1,
+        &ctx,
+        base_va,
+        Some("fixture_v1.dll".to_string()),
+        &UnwindOptions {
+            max_frames: 2,
+            ..UnwindOptions::default()
+        },
+    );
+    assert!(
+        report.frames.len() >= 2,
+        "expected at least 2 unwound frames, got {:?}",
+        report.frames
+    );
+    let expected_primary = pe
+        .func_containing(caller_rf.end_rva.saturating_sub(1))
+        .map(|f| f.primary_rva)
+        .unwrap_or(caller_rf.begin_rva);
+    assert_eq!(
+        report.frames[1].func_primary_rva,
+        Some(expected_primary),
+        "return address at end_rva must resolve caller via rva - 1, not next function"
+    );
+}
+

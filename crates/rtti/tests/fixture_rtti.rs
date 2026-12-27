@@ -607,3 +607,134 @@ fn recovers_control_flow_guard_vtable_calls_with_exact_local_narrowing() {
     );
 }
 
+#[test]
+fn stored_function_pointer_dispatch_is_not_misclassified_as_vtable_slot() {
+    let manifest = load_manifest();
+    let entry = &manifest["v1"];
+    let dll_path = workspace_root().join(entry["dll_path"].as_str().unwrap());
+    let base_bytes = std::fs::read(&dll_path).expect("read fixture_v1.dll");
+    let fn_rva = export_rva(entry, "dispatch_local_leaf");
+    let make_leaf_rva = export_rva(entry, "make_leaf");
+
+    let e_lfanew = u32::from_le_bytes(base_bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    let opt = e_lfanew + 24;
+    let image_base = u64::from_le_bytes(base_bytes[opt + 24..opt + 32].try_into().unwrap());
+    let num_sections = u16::from_le_bytes(base_bytes[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
+    let opt_size = u16::from_le_bytes(base_bytes[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+    let sec_base = opt + opt_size;
+    let mut data_raw = 0usize;
+    let mut text_raw = 0usize;
+    let mut text_rva = 0u32;
+    for i in 0..num_sections {
+        let off = sec_base + i * 40;
+        let name = std::str::from_utf8(&base_bytes[off..off + 8])
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        if name == ".data" {
+            data_raw = u32::from_le_bytes(base_bytes[off + 20..off + 24].try_into().unwrap()) as usize;
+        } else if name == ".text" {
+            text_rva = u32::from_le_bytes(base_bytes[off + 12..off + 16].try_into().unwrap());
+            text_raw = u32::from_le_bytes(base_bytes[off + 20..off + 24].try_into().unwrap()) as usize;
+        }
+    }
+    let fn_raw = text_raw + (fn_rva - text_rva) as usize;
+
+    // 1. Stored function pointer (NOT loaded via vtable `mov rdx, [obj]`):
+    //    `mov rax, [rdx+0x10]; add rcx, r8; jmp rax`
+    //    Must NOT be classified as IndirectCallKind::VtableSlot in either flag-off or flag-on PE.
+    let fp_code: [u8; 9] = [
+        0x48, 0x8b, 0x42, 0x10, // mov rax, [rdx + 0x10]
+        0x4c, 0x01, 0xc1, // add rcx, r8
+        0xff, 0xe0, // jmp rax
+    ];
+    for enable_guard_cf in [false, true] {
+        let mut bytes = base_bytes.clone();
+        if enable_guard_cf {
+            let dll_chars_off = opt + 70;
+            let orig_chars = u16::from_le_bytes(bytes[dll_chars_off..dll_chars_off + 2].try_into().unwrap());
+            bytes[dll_chars_off..dll_chars_off + 2].copy_from_slice(&(orig_chars | 0x4000).to_le_bytes());
+        }
+        let mut body = fp_code.to_vec();
+        body.resize(66, 0x90);
+        bytes[fn_raw..fn_raw + 66].copy_from_slice(&body);
+
+        let pe = Pe64::from_bytes(bytes).expect("parse stored-fn-ptr PE64");
+        let cg = CallGraph::build(&pe);
+        let rtti = RttiIndex::scan(&pe, &cg);
+        let vtable_sites = cg
+            .indirect_calls_in(fn_rva)
+            .into_iter()
+            .filter(|ic| ic.kind == graph::IndirectKind::VtableSlot)
+            .count();
+        assert_eq!(
+            vtable_sites, 0,
+            "stored function pointer must not become VtableSlot (guard_cf={enable_guard_cf})"
+        );
+        assert!(
+            rtti.vcalls_in_func(fn_rva).is_empty(),
+            "stored function pointer must not yield vcall resolution (guard_cf={enable_guard_cf})"
+        );
+    }
+
+    // 2. LLVM-style CFG indirect dispatch (`mov r11, [rip+__guard_dispatch_icall_fptr]; call r11`)
+    //    must still recover `LeafDerived::compute` with `ExactLocal` confidence.
+    let mut llvm_bytes = base_bytes;
+    let dll_chars_off = opt + 70;
+    let orig_chars = u16::from_le_bytes(llvm_bytes[dll_chars_off..dll_chars_off + 2].try_into().unwrap());
+    llvm_bytes[dll_chars_off..dll_chars_off + 2].copy_from_slice(&(orig_chars | 0x4000).to_le_bytes());
+    for i in 0..num_sections {
+        let off = sec_base + i * 40;
+        let name = std::str::from_utf8(&llvm_bytes[off..off + 8])
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        if name == ".data" {
+            llvm_bytes[off + 8..off + 12].copy_from_slice(&0x200u32.to_le_bytes());
+        }
+    }
+    let load_cfg_dir_off = opt + 112 + 10 * 8;
+    llvm_bytes[load_cfg_dir_off..load_cfg_dir_off + 4].copy_from_slice(&0x2100u32.to_le_bytes());
+    llvm_bytes[load_cfg_dir_off + 4..load_cfg_dir_off + 8].copy_from_slice(&0x90u32.to_le_bytes());
+    let lc_raw = data_raw + 0x100;
+    let check_fptr_rva: u32 = 0x21c0;
+    let dispatch_fptr_rva: u32 = 0x21c8;
+    llvm_bytes[lc_raw..lc_raw + 4].copy_from_slice(&0x90u32.to_le_bytes());
+    llvm_bytes[lc_raw + 0x70..lc_raw + 0x78]
+        .copy_from_slice(&(image_base + u64::from(check_fptr_rva)).to_le_bytes());
+    llvm_bytes[lc_raw + 0x78..lc_raw + 0x80]
+        .copy_from_slice(&(image_base + u64::from(dispatch_fptr_rva)).to_le_bytes());
+
+    let mut code = Vec::with_capacity(66);
+    code.push(0x56); // push rsi
+    code.extend_from_slice(&[0x48, 0x83, 0xec, 0x20]); // sub rsp, 0x20
+    let call_make_rel = (make_leaf_rva as i64 - (fn_rva + code.len() as u32 + 5) as i64) as i32;
+    code.push(0xe8);
+    code.extend_from_slice(&call_make_rel.to_le_bytes()); // call make_leaf
+    code.extend_from_slice(&[0x48, 0x89, 0xc6, 0x48, 0x89, 0xf1, 0x48, 0x8b, 0x11, 0x48, 0x8b, 0x42, 0x10]);
+    let mov_r11_rva = fn_rva + code.len() as u32;
+    let dispatch_disp = (dispatch_fptr_rva as i64 - (mov_r11_rva + 7) as i64) as i32;
+    code.extend_from_slice(&[0x4c, 0x8b, 0x1d]); // mov r11, [rip + __guard_dispatch_icall_fptr]
+    code.extend_from_slice(&dispatch_disp.to_le_bytes());
+    let call_r11_rva = fn_rva + code.len() as u32;
+    code.extend_from_slice(&[0x41, 0xff, 0xd3]); // call r11
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x20, 0x5e, 0xc3]); // add rsp, 0x20; pop rsi; ret
+    assert!(code.len() <= 66);
+    code.resize(66, 0x90);
+    llvm_bytes[fn_raw..fn_raw + 66].copy_from_slice(&code);
+
+    let llvm_pe = Pe64::from_bytes(llvm_bytes).expect("parse LLVM CFG PE64");
+    let llvm_cg = CallGraph::build(&llvm_pe);
+    let llvm_rtti = RttiIndex::scan(&llvm_pe, &llvm_cg);
+    let llvm_vcalls = llvm_rtti.vcalls_in_func(fn_rva);
+    let vc = llvm_vcalls
+        .iter()
+        .find(|vc| vc.site_rva == call_r11_rva)
+        .expect("LLVM mov r11 / call r11 CFG vcall");
+    assert_eq!(vc.slot_offset, 0x10);
+    assert_eq!(vc.confidence, VcallConfidence::ExactLocal);
+    assert_eq!(vc.narrowed_class.as_deref(), Some("LeafDerived"));
+    assert_eq!(
+        vc.candidates[0].resolved_target_rva,
+        internal_rva(entry, "LeafDerived::compute")
+    );
+}
+

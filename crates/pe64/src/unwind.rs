@@ -706,6 +706,7 @@ pub(crate) fn build_function_table(
         };
         let mut root_rf: Option<RuntimeFunction> = None;
         let mut root_unwind: Option<UnwindInfo> = None;
+        let mut hit_cycle = false;
 
         for _ in 0..MAX_CHAIN_DEPTH {
             let Some(next_rf) = cur_chain else {
@@ -713,7 +714,8 @@ pub(crate) fn build_function_table(
             };
             let key = (next_rf.begin_rva, next_rf.end_rva, next_rf.unwind_info_rva);
             if !visited.insert(key) {
-                // Cycle detected — stop without looping forever.
+                // Cycle detected — stop without looping forever and avoid duplicating chunks.
+                hit_cycle = true;
                 break;
             }
 
@@ -744,30 +746,32 @@ pub(crate) fn build_function_table(
             }
         }
 
-        if let Some(root) = root_rf {
-            if root.begin_rva != rf.begin_rva && root.end_rva > root.begin_rva {
-                let entry = primaries.entry(root.begin_rva).or_insert_with(|| Acc {
-                    primary_end: root.end_rva,
-                    unwind: root_unwind,
-                    cold_chunks: Vec::new(),
-                });
-                entry.cold_chunks.push(rf.range());
-            } else {
-                // Self-cycle or degenerate chain: preserve as standalone primary so the code isn't lost.
-                primaries.entry(rf.begin_rva).or_insert_with(|| Acc {
-                    primary_end: rf.end_rva,
-                    unwind: info.cloned(),
-                    cold_chunks: Vec::new(),
-                });
+        if !hit_cycle {
+            if let Some(root) = root_rf {
+                if root.begin_rva != rf.begin_rva && root.end_rva > root.begin_rva {
+                    let entry = primaries.entry(root.begin_rva).or_insert_with(|| Acc {
+                        primary_end: root.end_rva,
+                        unwind: root_unwind,
+                        cold_chunks: Vec::new(),
+                    });
+                    entry.cold_chunks.push(rf.range());
+                } else {
+                    // Self-cycle or degenerate chain: preserve as standalone primary so the code isn't lost.
+                    primaries.entry(rf.begin_rva).or_insert_with(|| Acc {
+                        primary_end: rf.end_rva,
+                        unwind: info.cloned(),
+                        cold_chunks: Vec::new(),
+                    });
+                }
+                continue;
             }
-        } else {
-            // Broken/empty chain: preserve as standalone primary so the code range remains discoverable.
-            primaries.entry(rf.begin_rva).or_insert_with(|| Acc {
-                primary_end: rf.end_rva,
-                unwind: info.cloned(),
-                cold_chunks: Vec::new(),
-            });
         }
+        // Broken, empty, or cyclic chain: preserve as standalone primary so the code range remains discoverable without overlapping cold chunks.
+        primaries.entry(rf.begin_rva).or_insert_with(|| Acc {
+            primary_end: rf.end_rva,
+            unwind: info.cloned(),
+            cold_chunks: Vec::new(),
+        });
     }
 
     // Build sorted FunctionRecord list.

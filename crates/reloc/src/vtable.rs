@@ -598,7 +598,15 @@ fn compute_slot_similarity(
         }
     }
 
-    let mut sim = pair_struct_sim(old_t, new_t, old_feats, new_feats, idf);
+    let mut sim = if old_feats.get(old_t).is_some() && new_feats.get(new_t).is_some() {
+        pair_struct_sim(old_t, new_t, old_feats, new_feats, idf)
+    } else if old_feats.get(old_s.func_rva).is_some() && new_feats.get(new_s.func_rva).is_some() {
+        pair_struct_sim(old_s.func_rva, new_s.func_rva, old_feats, new_feats, idf)
+    } else if old_t == new_t && old_s.func_rva == new_s.func_rva {
+        0.90
+    } else {
+        0.0
+    };
 
     // Adjustor thunk consistency.
     if old_s.is_adjustor() != new_s.is_adjustor() {

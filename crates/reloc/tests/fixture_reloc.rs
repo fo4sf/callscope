@@ -781,3 +781,45 @@ fn identical_binary_relocation_matches_100_percent_with_zero_vtable_changes() {
     assert_eq!(report, staged);
 }
 
+#[test]
+fn one_bit_pe_timestamp_flip_matches_100_percent_with_zero_vtable_changes() {
+    let v1_path = workspace_root().join("fixtures/build/fixture_v1.dll");
+    let mut bytes = std::fs::read(&v1_path).unwrap();
+    let e_lfanew = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    // Flip 1 bit of COFF FileHeader.TimeDateStamp (offset e_lfanew + 8).
+    bytes[e_lfanew + 8] ^= 0x01;
+
+    let old_pe = Pe64::open(&v1_path).unwrap();
+    let new_pe = Pe64::from_bytes(bytes).unwrap();
+    assert_ne!(old_pe.content_digest(), new_pe.content_digest());
+
+    let old_graph = CallGraph::build(&old_pe);
+    let new_graph = CallGraph::build(&new_pe);
+    let old_rtti = RttiIndex::scan(&old_pe, &old_graph);
+    let new_rtti = RttiIndex::scan(&new_pe, &new_graph);
+
+    let report = relocate_binaries(
+        &old_pe,
+        &old_graph,
+        &old_rtti,
+        &new_pe,
+        &new_graph,
+        &new_rtti,
+        &RelocOptions::default(),
+    );
+    assert_eq!(report.summary.matched_count, report.summary.old_function_count);
+    assert_eq!(report.summary.ambiguous_count, 0);
+    assert_eq!(report.summary.unmatched_old_count, 0);
+    assert_eq!(report.summary.inlined_count, 0);
+    assert_eq!(report.summary.vtable_shifted_slot_count, 0);
+    assert_eq!(report.summary.vtable_removed_slot_count, 0);
+    assert_eq!(report.summary.vtable_target_changed_count, 0);
+    assert!(report.vtable_diffs.iter().all(|vd| !vd.has_changes()));
+
+    // Verify staged PreparedRelocBinary fast path matches identically too.
+    let p1 = PreparedRelocBinary::extract(&old_pe, &old_graph, old_rtti, false);
+    let p2 = PreparedRelocBinary::extract(&new_pe, &new_graph, new_rtti, true);
+    let staged = relocate_prepared(&p1, &p2, &RelocOptions::default());
+    assert_eq!(report, staged);
+}
+

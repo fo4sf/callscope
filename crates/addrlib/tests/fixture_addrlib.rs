@@ -1120,3 +1120,81 @@ int main() {
     }
 }
 
+#[test]
+fn adjustor_delta_zero_matches_none_and_rejects_nonzero() {
+    let root = workspace_root();
+    let pe_v1 = Pe64::open(root.join("fixtures/build/fixture_v1.dll")).expect("fixture_v1.dll");
+    let cg_v1 = CallGraph::build(&pe_v1);
+    let rtti_v1 = RttiIndex::scan(&pe_v1, &cg_v1);
+    let lib_v1 =
+        AddrLib::open(root.join("fixtures/build/fixture_v1.versionlib.bin")).expect("versionlib");
+
+    // 1. Primary vtable slot with no adjustor (`adjustor_delta == None`) MUST pass `Some(0)`.
+    let primary_vt = rtti_v1
+        .vtables
+        .iter()
+        .find(|v| v.class_name == "Derived" && v.is_primary)
+        .expect("Derived primary vtable");
+    let none_slot = primary_vt
+        .slots
+        .iter()
+        .find(|s| s.adjustor_delta.is_none())
+        .expect("primary slot with no adjustor");
+    let ok_manifest = ContractManifest {
+        name: "adj_zero_ok".into(),
+        module_name: Some("fixture_v1.dll".into()),
+        classes: vec![ClassContract {
+            class_name: "Derived".into(),
+            vtable_rva: Some(primary_vt.vtable_rva),
+            subobject_offset: primary_vt.subobject_offset,
+            slot_checks: vec![SlotExpectation {
+                slot_index: none_slot.index,
+                label: "no_adjustor".into(),
+                expect_adjustor_delta: Some(0),
+                require_function_entry: false,
+                ..SlotExpectation::default()
+            }],
+            ..ClassContract::default()
+        }],
+        ..ContractManifest::default()
+    };
+    let ok_rep = verify_contracts(&pe_v1, &cg_v1, &rtti_v1, &lib_v1, &ok_manifest);
+    assert!(ok_rep.passed, "None adjustor must satisfy Some(0): {ok_rep:?}");
+
+    // 2. Secondary MI vtable slot with non-zero adjustor MUST fail `Some(0)`.
+    let sec_vt = rtti_v1
+        .vtables
+        .iter()
+        .find(|v| v.class_name == "Derived" && !v.is_primary)
+        .expect("Derived secondary vtable");
+    let adj_slot = sec_vt
+        .slots
+        .iter()
+        .find(|s| s.adjustor_delta.is_some_and(|d| d != 0))
+        .expect("secondary slot with non-zero adjustor");
+    let fail_manifest = ContractManifest {
+        name: "adj_zero_fail".into(),
+        module_name: Some("fixture_v1.dll".into()),
+        classes: vec![ClassContract {
+            class_name: "Derived".into(),
+            vtable_rva: Some(sec_vt.vtable_rva),
+            subobject_offset: sec_vt.subobject_offset,
+            slot_checks: vec![SlotExpectation {
+                slot_index: adj_slot.index,
+                label: "nonzero_adjustor".into(),
+                expect_adjustor_delta: Some(0),
+                require_function_entry: false,
+                ..SlotExpectation::default()
+            }],
+            ..ClassContract::default()
+        }],
+        ..ContractManifest::default()
+    };
+    let fail_rep = verify_contracts(&pe_v1, &cg_v1, &rtti_v1, &lib_v1, &fail_manifest);
+    assert!(!fail_rep.passed);
+    assert_eq!(
+        fail_rep.class_results[0].first_refusal,
+        Some(RefuseStep::SlotAdjustorMismatch)
+    );
+}
+

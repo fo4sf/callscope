@@ -691,13 +691,19 @@ fn evaluate_callsite_patch(
     let mut mid_hazard_count = 0usize;
     let mut unreachable_cave_count = 0usize;
 
+    let mut cave_reachable_cache: std::collections::HashMap<u32, bool> =
+        std::collections::HashMap::new();
     for edge in callers {
         let (insn_len, is_clean_rel32_5b, has_mid_hazard, disassembly) =
             inspect_callsite_encoding(pe, graph, edge.caller_rva, edge.site_rva);
         if is_clean_rel32_5b {
             clean_5b_count += 1;
-            let cave = check_cave_feasibility(pe, graph, edge.site_rva, DEFAULT_MIN_CAVE_BYTES);
-            if !cave.rel32_reachable {
+            let bucket = edge.site_rva >> 12;
+            let reachable = *cave_reachable_cache.entry(bucket).or_insert_with(|| {
+                check_cave_feasibility(pe, graph, edge.site_rva, DEFAULT_MIN_CAVE_BYTES)
+                    .rel32_reachable
+            });
+            if !reachable {
                 unreachable_cave_count += 1;
             }
         } else {
@@ -1155,7 +1161,7 @@ pub fn audit_callsite(
                 let raw = pe.va_to_rva(insn.near_branch_target());
                 let resolved = graph_edge.map(|e| e.callee_rva).or(raw);
                 let via = graph_edge.is_some_and(|e| e.via_thunk);
-                let imp = graph_edge.and_then(|e| e.import.clone());
+                let imp = graph_edge.and_then(|e| e.import.as_deref().cloned());
                 (
                     CallsiteKind::DirectCallRel32,
                     Some(1),
@@ -1169,7 +1175,7 @@ pub fn audit_callsite(
                 let raw = pe.va_to_rva(insn.near_branch_target());
                 let resolved = graph_edge.map(|e| e.callee_rva).or(raw);
                 let via = graph_edge.is_some_and(|e| e.via_thunk);
-                let imp = graph_edge.and_then(|e| e.import.clone());
+                let imp = graph_edge.and_then(|e| e.import.as_deref().cloned());
                 (
                     CallsiteKind::TailJumpRel32,
                     Some(1),
@@ -1183,7 +1189,7 @@ pub fn audit_callsite(
                 let raw = pe.va_to_rva(insn.near_branch_target());
                 let resolved = graph_edge.map(|e| e.callee_rva).or(raw);
                 let via = graph_edge.is_some_and(|e| e.via_thunk);
-                let imp = graph_edge.and_then(|e| e.import.clone());
+                let imp = graph_edge.and_then(|e| e.import.as_deref().cloned());
                 (
                     CallsiteKind::ShortTailJumpRel8,
                     None,

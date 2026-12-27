@@ -168,12 +168,12 @@ mod tests {
                     callee_rva: 0x3000,
                     kind: CallKind::ImportCall,
                     via_thunk: false,
-                    import: Some(ResolvedImport {
+                    import: Some(Box::new(ResolvedImport {
                         iat_rva: 0x3000,
                         dll: "host.dll".to_string(),
                         name: Some("trace_sink".to_string()),
                         ordinal: None,
-                    }),
+                    })),
                 },
                 CallEdge {
                     caller_rva: 0x1100,
@@ -779,6 +779,26 @@ mod tests {
             "safe summary markdown leaked: {:?}",
             check_clean_room_leaks(&md)
         );
+    }
+
+    #[test]
+    fn clean_room_auditor_catches_masm_escaped_att_and_new_prefixes() {
+        for sample in [
+            "140001250h",
+            "01234h",
+            r"\x48\x89\x5c\x24",
+            "mov %rax, %rsp",
+            "fcn_140001250",
+            "nullsub_1234",
+            "xmmword_140002000",
+            "MyHook__140001250",
+        ] {
+            let hits = check_clean_room_leaks(sample);
+            assert!(
+                !hits.is_empty(),
+                "expected clean-room leak auditor to flag {sample:?}"
+            );
+        }
     }
 }
 

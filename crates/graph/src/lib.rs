@@ -133,7 +133,7 @@ pub struct CallEdge {
     /// True if `raw_target_rva` was unwrapped through a transparent JMP or IAT thunk.
     pub via_thunk: bool,
     /// Populated when this edge targets a PE import.
-    pub import: Option<ResolvedImport>,
+    pub import: Option<Box<ResolvedImport>>,
 }
 
 /// Structural classification of a non-IAT indirect `call` or `jmp` instruction.
@@ -210,7 +210,7 @@ pub struct DataXref {
     /// Destination register name when loading into a register (`lea`/`mov reg, [rip+disp]`).
     pub dest_reg: Option<String>,
     /// Nearby store of `dest_reg` into `[base_reg + offset]`, if detected within the lookahead window.
-    pub stored_to: Option<StoreTarget>,
+    pub stored_to: Option<Box<StoreTarget>>,
 }
 
 /// A 64-bit pointer stored in `.rdata`/`.data` (via `IMAGE_REL_BASED_DIR64`) pointing to a known function entry
@@ -655,6 +655,11 @@ impl CallGraph {
         data_ptr_xrefs.dedup();
         intra_branches.par_sort_unstable();
         intra_branches.dedup();
+        call_edges.shrink_to_fit();
+        indirect_calls.shrink_to_fit();
+        data_xrefs.shrink_to_fit();
+        data_ptr_xrefs.shrink_to_fit();
+        intra_branches.shrink_to_fit();
 
         if let Some(g) = guard {
             g.check("before ICF clustering")?;
@@ -1022,7 +1027,7 @@ impl CallGraph {
                         depth: depth + 1,
                         kind: edge.kind,
                         via_rva: cur,
-                        import: edge.import.clone(),
+                        import: edge.import.as_deref().cloned(),
                     });
                     if depth + 1 < max_depth && expanded.insert(target) {
                         queue.push_back((target, depth + 1));
@@ -1686,8 +1691,8 @@ mod tests {
         assert_eq!(lea_xref.kind, XrefKind::DataRef);
         assert_eq!(lea_xref.dest_reg.as_deref(), Some("rax"));
         assert_eq!(
-            lea_xref.stored_to,
-            Some(StoreTarget {
+            lea_xref.stored_to.as_deref(),
+            Some(&StoreTarget {
                 store_rva: 0x1007,
                 base_reg: "rcx".to_string(),
                 offset: 0x10,
@@ -1863,7 +1868,7 @@ mod tests {
         assert_eq!(e0.callee_rva, 0x2100);
         assert!(e0.via_thunk);
         assert_eq!(
-            e0.import.as_ref().map(ResolvedImport::display_name).as_deref(),
+            e0.import.as_deref().map(ResolvedImport::display_name).as_deref(),
             Some("test_host.dll!my_import")
         );
 

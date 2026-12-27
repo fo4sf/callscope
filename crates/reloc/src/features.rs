@@ -102,6 +102,9 @@ pub(crate) struct FunctionFeatures {
     /// Compact 256-bit four-lane digest over chunk-segmented RIP-masked bytes (zero heap retention
     /// of duplicated `.text` machine code).
     pub masked_digest: [u64; 4],
+    /// Compact 256-bit four-lane digest over unmasked raw chunk bytes (detects identical code
+    /// even when PE headers such as `TimeDateStamp` change).
+    pub exact_digest: [u64; 4],
     pub mnemonic_hist: Box<[(u16, u32)]>,
     pub mnemonic_bigrams: Box<[(u32, u32)]>,
     pub intra_branch_count: u32,
@@ -125,6 +128,15 @@ pub(crate) fn exact_masked_equal(a: &FunctionFeatures, b: &FunctionFeatures) -> 
         && a.masked_len == b.masked_len
         && a.masked_chunk_count == b.masked_chunk_count
         && a.masked_digest == b.masked_digest
+}
+
+/// True when two functions have identical non-empty chunk-segmented raw (unmasked) machine code.
+#[inline]
+pub(crate) fn exact_unmasked_equal(a: &FunctionFeatures, b: &FunctionFeatures) -> bool {
+    a.masked_len > 0
+        && a.masked_len == b.masked_len
+        && a.masked_chunk_count == b.masked_chunk_count
+        && a.exact_digest == b.exact_digest
 }
 
 /// Binary-wide feature index for all functions in one PE image.
@@ -315,6 +327,7 @@ fn extract_function_features(
     func: &GraphFunction,
 ) -> FunctionFeatures {
     let mut digest = MaskedDigest256::new();
+    let mut exact_digest = MaskedDigest256::new();
     let mut masked_chunk_count = 0u32;
     let mut masked_len = 0usize;
     let mut raw_mnems: Vec<u16> = Vec::new();
@@ -325,6 +338,7 @@ fn extract_function_features(
         let Some(bytes) = pe.slice_rva(chunk.start, chunk.len() as usize) else {
             continue;
         };
+        exact_digest.write_chunk(bytes);
         let chunk_va = pe.rva_to_va(chunk.start);
         let masked = mask_chunk_rip_bytes(bytes, chunk_va, pe.image_base, &func.chunks);
         masked_len += masked.len();
@@ -393,6 +407,7 @@ fn extract_function_features(
     }
 
     let masked_digest = digest.finish();
+    let exact_digest = exact_digest.finish();
     let masked_hash = masked_digest[0];
     let mnemonic_hist = fold_counts(raw_mnems);
     let mnemonic_bigrams = fold_counts(raw_bigrams);
@@ -489,6 +504,7 @@ fn extract_function_features(
         masked_len,
         masked_hash,
         masked_digest,
+        exact_digest,
         mnemonic_hist,
         mnemonic_bigrams,
         intra_branch_count,
@@ -826,6 +842,8 @@ pub(crate) fn structural_similarity(
     if a.is_leaf_inferred != b.is_leaf_inferred {
         final_score *= 0.92;
     }
+    // Keep non-exact structural scores strictly below exact masked-code matches (0.99).
+    final_score *= 0.92;
 
     final_score.clamp(0.0, 1.0)
 }

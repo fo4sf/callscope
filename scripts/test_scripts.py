@@ -953,6 +953,26 @@ class TestCallmapSqlite(unittest.TestCase):
                 "null_function_count_and_empty",
                 lambda b: (b.__setitem__("functions", []), b["graph_summary"].__setitem__("function_count", None)),
             ),
+            (
+                "missing_call_edge_count",
+                lambda b: (b.__setitem__("call_edges", []), b["graph_summary"].pop("call_edge_count", None)),
+            ),
+            (
+                "null_indirect_call_count",
+                lambda b: (b.__setitem__("indirect_calls", []), b["graph_summary"].__setitem__("indirect_call_count", None)),
+            ),
+            (
+                "missing_class_count",
+                lambda b: (b.__setitem__("classes", []), b["rtti_summary"].pop("class_count", None)),
+            ),
+            (
+                "null_vtable_count",
+                lambda b: (b.__setitem__("vtables", []), b["rtti_summary"].__setitem__("vtable_count", None)),
+            ),
+            (
+                "missing_vcall_count",
+                lambda b: (b.__setitem__("vcall_resolutions", []), b["rtti_summary"].pop("vcall_count", None)),
+            ),
         ]:
             broken = json.loads(json.dumps(self.bundle))
             mutate(broken)
@@ -1346,6 +1366,15 @@ class TestCallmapSqlite(unittest.TestCase):
         self.assertEqual(d["row_count"], 1)
         self.assertEqual(d["rows"][0]["display_name"], "hook_chained_cold")
 
+        # PRAGMA table_info(functions) must succeed under read-only authorizer.
+        r_info = run_cli(
+            "callmap_sqlite.py",
+            ["sql", "PRAGMA table_info(functions)", "--db", str(self.db_path), "--json"],
+        )
+        self.assertEqual(r_info.returncode, 0, msg=r_info.stderr)
+        info_cols = {row["name"] for row in json.loads(r_info.stdout)["rows"]}
+        self.assertIn("primary_rva", info_cols)
+
         # Every mutating / DDL / ATTACH / PRAGMA-write statement MUST be rejected!
         forbidden_queries = [
             "DROP TABLE functions",
@@ -1356,6 +1385,7 @@ class TestCallmapSqlite(unittest.TestCase):
             "CREATE TEMP TABLE temp_evil(x INT)",
             "ATTACH DATABASE ':memory:' AS mem",
             "PRAGMA query_only = OFF",
+            "PRAGMA journal_mode = WAL",
         ]
         for stmt in forbidden_queries:
             r = run_cli("callmap_sqlite.py", ["sql", stmt, "--db", str(self.db_path)])
@@ -1365,6 +1395,101 @@ class TestCallmapSqlite(unittest.TestCase):
         res_verify = run_cli("callmap_sqlite.py", ["stats", "--db", str(self.db_path), "--json"])
         self.assertEqual(res_verify.returncode, 0)
         self.assertEqual(json.loads(res_verify.stdout)["counts"]["functions"], len(self.bundle["functions"]))
+
+    def test_duplicate_demangled_class_names_in_sqlite(self) -> None:
+        bundle = json.loads(json.dumps(self.bundle))
+        bundle["classes"].extend(
+            [
+                {
+                    "mangled_name": ".?AVSharedWidget@Alpha@@",
+                    "demangled_name": "SharedWidget",
+                    "type_descriptor_rva": 0x3400,
+                    "hierarchy_rva": 0x3440,
+                    "attributes": 0,
+                    "bases": [],
+                    "direct_bases": [],
+                    "derived_classes": [],
+                    "vtables": [{"vtable_rva": 0x2400}],
+                    "ctors": [],
+                    "dtors": [],
+                },
+                {
+                    "mangled_name": ".?AVSharedWidget@Beta@@",
+                    "demangled_name": "SharedWidget",
+                    "type_descriptor_rva": 0x3500,
+                    "hierarchy_rva": 0x3540,
+                    "attributes": 0,
+                    "bases": [],
+                    "direct_bases": [],
+                    "derived_classes": [],
+                    "vtables": [{"vtable_rva": 0x2500}],
+                    "ctors": [],
+                    "dtors": [],
+                },
+            ]
+        )
+        bundle["vtables"].extend(
+            [
+                {
+                    "class_name": "SharedWidget",
+                    "mangled_class_name": ".?AVSharedWidget@Alpha@@",
+                    "vtable_rva": 0x2400,
+                    "col_rva": 0x23C0,
+                    "subobject_offset": 0,
+                    "cd_offset": 0,
+                    "is_primary": True,
+                    "base_subobject": None,
+                    "slots": [],
+                },
+                {
+                    "class_name": "SharedWidget",
+                    "mangled_class_name": ".?AVSharedWidget@Beta@@",
+                    "vtable_rva": 0x2500,
+                    "col_rva": 0x24C0,
+                    "subobject_offset": 0,
+                    "cd_offset": 0,
+                    "is_primary": True,
+                    "base_subobject": None,
+                    "slots": [],
+                },
+            ]
+        )
+        bundle["rtti_summary"]["class_count"] = len(bundle["classes"])
+        bundle["rtti_summary"]["vtable_count"] = len(bundle["vtables"])
+        dup_path = self.tmp_dir / "dup_classes.json"
+        dup_db = self.tmp_dir / "dup_classes.sqlite3"
+        dup_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+        ing = run_cli("callmap_sqlite.py", ["ingest", str(dup_path), "--db", str(dup_db), "--json"])
+        self.assertEqual(ing.returncode, 0, msg=ing.stderr)
+        cls_res = run_cli(
+            "callmap_sqlite.py",
+            ["class", ".?AVSharedWidget@Beta@@", "--db", str(dup_db), "--json"],
+        )
+        self.assertEqual(cls_res.returncode, 0, msg=cls_res.stderr)
+        cls_data = json.loads(cls_res.stdout)
+        self.assertEqual(cls_data["match_count"], 1)
+        vt_rvas = {v["vtable_rva"] for v in cls_data["classes"][0]["vtables"]}
+        self.assertEqual(vt_rvas, {0x2500})
+
+        all_res = run_cli(
+            "callmap_sqlite.py",
+            ["class", "SharedWidget", "--db", str(dup_db), "--json"],
+        )
+        self.assertEqual(all_res.returncode, 0, msg=all_res.stderr)
+        all_data = json.loads(all_res.stdout)
+        self.assertEqual(all_data["match_count"], 2)
+        by_mangled = {
+            c["mangled_name"]: {v["vtable_rva"] for v in c["vtables"]}
+            for c in all_data["classes"]
+        }
+        self.assertEqual(
+            by_mangled,
+            {
+                ".?AVSharedWidget@Alpha@@": {0x2400},
+                ".?AVSharedWidget@Beta@@": {0x2500},
+            },
+        )
 
 
 class TestC2ScopeOdlBridge(unittest.TestCase):
@@ -1727,6 +1852,38 @@ class TestC2ScopeOdlBridge(unittest.TestCase):
             "10x20",
         ):
             self.assertEqual(bridge.sanitize_symbolic_name(clean_name), clean_name)
+
+    def test_audit_obj_leaves_and_unknown_msvc_build(self) -> None:
+        nested = {"outer": [{"inner": "check mov %rax, %rsp and 140001250h"}]}
+        hits = bridge._audit_obj_leaves(nested)
+        self.assertTrue(hits, msg="expected _audit_obj_leaves to catch nested leak")
+
+        tc_bundle = json.loads(json.dumps(self.bundle))
+        tc_bundle["toolchain"] = "custom-compiler-99"
+        tc_bundle["functions"][0]["eh_kind"] = "UnknownCustomEh"
+        tc_bundle_path = self.tmp_dir / "unknown_tc.callmap.json"
+        tc_bundle_path.write_text(json.dumps(tc_bundle), encoding="utf-8")
+        res = run_cli(
+            "c2scope_odl_bridge.py",
+            [
+                "suggest-tools",
+                str(tc_bundle_path),
+                "--func",
+                "Derived::render",
+                "--toolchain",
+                "x64/msvc-19.38",
+                "--json",
+            ],
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        data = json.loads(res.stdout)
+        self.assertEqual(data["toolchain"]["c2_build"], "unknown")
+        self.assertIn(
+            "<C2_BUILD>",
+            json.dumps(data["c2scope_commands"]),
+            msg=f"expected <C2_BUILD> placeholder in {data['c2scope_commands']}",
+        )
+        self._assert_strictly_zero_leak(res.stdout)
 
 
 if __name__ == "__main__":

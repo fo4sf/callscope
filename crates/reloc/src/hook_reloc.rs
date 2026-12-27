@@ -69,6 +69,10 @@ pub struct PrologueDiff {
     pub old_reloc_count_14b: usize,
     pub new_reloc_count_14b: usize,
     pub unwind_codes_changed: bool,
+    #[serde(default)]
+    pub unwind_5b_changed: bool,
+    #[serde(default)]
+    pub unwind_14b_changed: bool,
     pub masked_stolen_bytes_5b_changed: bool,
     pub masked_stolen_bytes_14b_changed: bool,
     pub reloc_layout_5b_changed: bool,
@@ -85,7 +89,7 @@ impl PrologueDiff {
             || self.reloc_layout_5b_changed
             || self.old_prolog_size != self.new_prolog_size
             || self.old_stack_alloc_bytes != self.new_stack_alloc_bytes
-            || self.unwind_codes_changed
+            || self.unwind_5b_changed
     }
 
     /// True if any prologue aspect affecting the 14-byte inline detour changed.
@@ -96,7 +100,7 @@ impl PrologueDiff {
             || self.reloc_layout_14b_changed
             || self.old_prolog_size != self.new_prolog_size
             || self.old_stack_alloc_bytes != self.new_stack_alloc_bytes
-            || self.unwind_codes_changed
+            || self.unwind_14b_changed
     }
 
     /// True if either the 5B or 14B detour window changed.
@@ -191,6 +195,8 @@ pub struct PrecomputedOldHook {
     pub old_audit: HookAuditReport,
     pub old_import: Option<pe64::ImportEntry>,
     pub owner_primary_rva: Option<u32>,
+    /// `(chunk_index, offset_within_chunk)` inside the owning function for mid-function/cold-chunk hooks.
+    pub owner_chunk_loc: Option<(usize, u32)>,
 }
 
 /// Pre-audit a hook portfolio against the old binary so `old_pe` and `old_graph` can be
@@ -203,12 +209,20 @@ pub fn precompute_old_hooks(
 ) -> Vec<PrecomputedOldHook> {
     portfolio
         .iter()
-        .map(|spec| PrecomputedOldHook {
-            old_audit: audit_function(old_pe, old_graph, old_rtti, spec.old_rva),
-            old_import: old_pe.import_at_iat(spec.old_rva).cloned(),
-            owner_primary_rva: old_graph
-                .func_containing(spec.old_rva)
-                .map(|f| f.primary_rva),
+        .map(|spec| {
+            let owner = old_graph.func_containing(spec.old_rva);
+            let owner_chunk_loc = owner.and_then(|f| {
+                f.chunks.iter().enumerate().find_map(|(ci, ch)| {
+                    ch.contains(spec.old_rva)
+                        .then_some((ci, spec.old_rva - ch.start))
+                })
+            });
+            PrecomputedOldHook {
+                old_audit: audit_function(old_pe, old_graph, old_rtti, spec.old_rva),
+                old_import: old_pe.import_at_iat(spec.old_rva).cloned(),
+                owner_primary_rva: owner.map(|f| f.primary_rva),
+                owner_chunk_loc,
+            }
         })
         .collect()
 }
@@ -305,16 +319,16 @@ fn relocate_single_hook(
         );
     }
 
-    // Look up the target (or its owning function if mid-function) in `reloc_report`.
-    let (fmatch, mid_offset) = if let Some(m) = reloc_report.match_for_old(spec.old_rva) {
-        (Some(m), 0u32)
+    // Look up the target (or its owning function if mid-function/cold-chunk) in `reloc_report`.
+    let (fmatch, is_mid_or_cold) = if let Some(m) = reloc_report.match_for_old(spec.old_rva) {
+        (Some(m), false)
     } else if let Some(owner_primary) = old_ctx.owner_primary_rva {
         (
             reloc_report.match_for_old(owner_primary),
-            spec.old_rva.saturating_sub(owner_primary),
+            spec.old_rva != owner_primary,
         )
     } else {
-        (None, 0u32)
+        (None, false)
     };
 
     let Some(fmatch) = fmatch else {
@@ -409,15 +423,122 @@ fn relocate_single_hook(
         }
     };
 
-    let new_target_rva = new_primary_rva.saturating_add(mid_offset);
+    let (new_target_rva, invalid_mid_reason) = if is_mid_or_cold {
+        let Some((ci, chunk_off)) = old_ctx.owner_chunk_loc else {
+            return HookRelocEntry {
+                name: spec.name.clone(),
+                old_rva: spec.old_rva,
+                new_rva: None,
+                requested_strategy: spec.strategy,
+                effective_strategy,
+                verdict: HookRelocVerdict::UnsafeOnNewBuild {
+                    reason: format!(
+                        "mid-function hook 0x{:x} lacked chunk location inside owning function",
+                        spec.old_rva
+                    ),
+                },
+                match_wave,
+                match_confidence: fmatch.confidence,
+                old_audit: Some(old_audit),
+                new_audit: None,
+                prologue_diff: None,
+                vtable_shifts: Vec::new(),
+                reasons: vec![format!(
+                    "mid-function hook 0x{:x} lacked chunk location inside owning function",
+                    spec.old_rva
+                )],
+            };
+        };
+        let new_func = new_graph.func(new_primary_rva);
+        let mapped_chunk = new_func.and_then(|f| f.chunks.get(ci).copied()).or_else(|| {
+            if ci == 0 {
+                new_func.and_then(|f| f.chunks.first().copied())
+            } else {
+                None
+            }
+        });
+        match mapped_chunk {
+            Some(ch) => match ch.start.checked_add(chunk_off) {
+                Some(cand) if ch.contains(cand) => {
+                    if is_decoded_insn_boundary(new_pe, ch, cand) {
+                        (cand, None)
+                    } else {
+                        (
+                            cand,
+                            Some(format!(
+                                "relocated mid-function/cold-chunk target 0x{cand:x} (chunk #{ci}+0x{chunk_off:x}) is not on a decoded instruction boundary inside function 0x{new_primary_rva:x}"
+                            )),
+                        )
+                    }
+                }
+                _ => (
+                    ch.start,
+                    Some(format!(
+                        "chunk #{ci}+0x{chunk_off:x} is out of bounds for relocated function 0x{new_primary_rva:x} (chunk len 0x{:x})",
+                        ch.len()
+                    )),
+                ),
+            },
+            None => (
+                new_primary_rva,
+                Some(format!(
+                    "relocated function 0x{new_primary_rva:x} has no chunk #{ci} matching old cold-chunk hook 0x{:x}",
+                    spec.old_rva
+                )),
+            ),
+        }
+    } else {
+        (new_primary_rva, None)
+    };
+
+    if let Some(reason) = invalid_mid_reason {
+        return HookRelocEntry {
+            name: spec.name.clone(),
+            old_rva: spec.old_rva,
+            new_rva: None,
+            requested_strategy: spec.strategy,
+            effective_strategy,
+            verdict: HookRelocVerdict::UnsafeOnNewBuild {
+                reason: reason.clone(),
+            },
+            match_wave,
+            match_confidence: fmatch.confidence,
+            old_audit: Some(old_audit),
+            new_audit: None,
+            prologue_diff: None,
+            vtable_shifts: Vec::new(),
+            reasons: vec![reason],
+        };
+    }
+
     let new_audit = audit_function(new_pe, new_graph, new_rtti, new_target_rva);
     let prologue_diff = compute_prologue_diff(&old_audit, &new_audit);
 
     // Inspect RTTI vtable diffs affecting `spec`.
-    let (vtable_shifts, removed_slot_reason, target_changed_reason) =
+    let (vtable_shifts, removed_slot_reason, target_changed_reason, missing_vtable_reason) =
         collect_vtable_notices(spec, old_rtti, &reloc_report.vtable_diffs);
 
     let mut reasons = Vec::new();
+    if let Some(ref miss_reason) = missing_vtable_reason {
+        reasons.push(miss_reason.clone());
+        return HookRelocEntry {
+            name: spec.name.clone(),
+            old_rva: spec.old_rva,
+            new_rva: Some(new_target_rva),
+            requested_strategy: spec.strategy,
+            effective_strategy,
+            verdict: HookRelocVerdict::UnsafeOnNewBuild {
+                reason: miss_reason.clone(),
+            },
+            match_wave,
+            match_confidence: fmatch.confidence,
+            old_audit: Some(old_audit),
+            new_audit: Some(new_audit),
+            prologue_diff: Some(prologue_diff),
+            vtable_shifts,
+            reasons,
+        };
+    }
     let vtable_sensitive = effective_strategy == Some(StrategyKind::VtableSwap)
         || spec.expected_vtable_class.is_some()
         || spec.expected_slot_index.is_some();
@@ -560,7 +681,11 @@ fn relocate_single_hook(
         (None, Some(StrategyKind::InlineDetour5B | StrategyKind::InlineDetour14B)) => {
             prologue_diff.any_changed()
         }
-        _ => false,
+        _ => {
+            is_mid_or_cold
+                && (prologue_diff.masked_stolen_bytes_5b_changed
+                    || prologue_diff.masked_stolen_bytes_14b_changed)
+        }
     };
 
     if prologue_changed {
@@ -604,6 +729,40 @@ fn relocate_single_hook(
     }
 }
 
+/// Verify that `target_rva` sits on a valid decoded x86-64 instruction boundary inside `chunk`.
+fn is_decoded_insn_boundary(pe: &Pe64, chunk: pe64::AddrRange, target_rva: u32) -> bool {
+    if target_rva == chunk.start {
+        return true;
+    }
+    if !chunk.contains(target_rva) {
+        return false;
+    }
+    let Some(bytes) = pe.slice_rva(chunk.start, chunk.len() as usize) else {
+        return false;
+    };
+    let mut decoder = iced_x86::Decoder::with_ip(
+        64,
+        bytes,
+        pe.rva_to_va(chunk.start),
+        iced_x86::DecoderOptions::NONE,
+    );
+    let mut insn = iced_x86::Instruction::default();
+    while decoder.can_decode() {
+        let cur = chunk.start + decoder.position() as u32;
+        if cur == target_rva {
+            return true;
+        }
+        if cur > target_rva {
+            return false;
+        }
+        decoder.decode_out(&mut insn);
+        if insn.is_invalid() {
+            return false;
+        }
+    }
+    false
+}
+
 /// Handle a [`HookSpec`] pointing directly at a PE Import Address Table slot.
 fn relocate_iat_hook(
     old_imp: &pe64::ImportEntry,
@@ -614,6 +773,31 @@ fn relocate_iat_hook(
     spec: &HookSpec,
     effective_strategy: Option<StrategyKind>,
 ) -> HookRelocEntry {
+    if let Some(req) = spec.strategy {
+        if req != StrategyKind::IatHook {
+            let reason = format!(
+                "requested strategy {req:?} is inapplicable to an IAT slot (expected IatHook)"
+            );
+            return HookRelocEntry {
+                name: spec.name.clone(),
+                old_rva: spec.old_rva,
+                new_rva: None,
+                requested_strategy: spec.strategy,
+                effective_strategy: spec.strategy,
+                verdict: HookRelocVerdict::UnsafeOnNewBuild {
+                    reason: reason.clone(),
+                },
+                match_wave: None,
+                match_confidence: 0.0,
+                old_audit: Some(old_audit),
+                new_audit: None,
+                prologue_diff: None,
+                vtable_shifts: Vec::new(),
+                reasons: vec![reason],
+            };
+        }
+    }
+
     let matched_imp = new_pe.imports.iter().find(|ni| {
         ni.dll.eq_ignore_ascii_case(&old_imp.dll)
             && ni.name == old_imp.name
@@ -674,22 +858,24 @@ fn relocate_iat_hook(
     }
 }
 
-/// Collect sorted RTTI vtable shift notices (plus any slot removal / target-change reasons)
+/// Collect sorted RTTI vtable shift notices (plus any slot removal / target-change / missing-class reasons)
 /// matching `spec`.
 fn collect_vtable_notices(
     spec: &HookSpec,
     old_rtti: &RttiIndex,
     vtable_diffs: &[VtableDiff],
-) -> (Vec<VtableShiftNotice>, Option<String>, Option<String>) {
+) -> (Vec<VtableShiftNotice>, Option<String>, Option<String>, Option<String>) {
     let mut shifts: Vec<(usize, VtableShiftNotice)> = Vec::new();
     let mut removed_reason: Option<String> = None;
     let mut target_changed_reason: Option<String> = None;
+    let mut saw_expected_vtable = false;
 
     for vd in vtable_diffs {
         if let Some(ref exp_cls) = spec.expected_vtable_class {
             if vd.class_name != *exp_cls && vd.mangled_class_name != *exp_cls {
                 continue;
             }
+            saw_expected_vtable = true;
         }
 
         let base_depth = old_rtti
@@ -728,8 +914,7 @@ fn collect_vtable_notices(
                     }
                 }
                 VtableSlotStatus::TargetChanged => {
-                    if spec.expected_vtable_class.is_some()
-                        && spec.expected_slot_index.is_some()
+                    if (spec.expected_vtable_class.is_some() || spec.expected_slot_index.is_some())
                         && target_changed_reason.is_none()
                     {
                         target_changed_reason = Some(format!(
@@ -745,6 +930,16 @@ fn collect_vtable_notices(
         }
     }
 
+    let missing_vtable_reason = spec.expected_vtable_class.as_ref().and_then(|exp_cls| {
+        if !saw_expected_vtable {
+            Some(format!(
+                "expected vtable class `{exp_cls}` was not found in relocated vtable diffs"
+            ))
+        } else {
+            None
+        }
+    });
+
     // Prioritize primary vtables (`subobject_offset == 0`), then base-most defining class,
     // then alphabetical class name.
     shifts.sort_by(|a, b| {
@@ -756,7 +951,12 @@ fn collect_vtable_notices(
     });
 
     let ordered_shifts = shifts.into_iter().map(|(_, n)| n).collect();
-    (ordered_shifts, removed_reason, target_changed_reason)
+    (
+        ordered_shifts,
+        removed_reason,
+        target_changed_reason,
+        missing_vtable_reason,
+    )
 }
 
 fn slot_matches_spec(slot: &VtableSlotDiff, spec: &HookSpec) -> bool {
@@ -844,7 +1044,7 @@ fn compute_prologue_diff(old_audit: &HookAuditReport, new_audit: &HookAuditRepor
         _ => true,
     };
 
-    let unwind_codes_changed = match (o14.or(o5), n14.or(n5)) {
+    let unwind_changed_for = |old_d: Option<&DetourAudit>, new_d: Option<&DetourAudit>| match (old_d, new_d) {
         (Some(a), Some(b)) => {
             a.unwind.overlapping_codes != b.unwind.overlapping_codes
                 || a.unwind.splits_prolog != b.unwind.splits_prolog
@@ -855,6 +1055,9 @@ fn compute_prologue_diff(old_audit: &HookAuditReport, new_audit: &HookAuditRepor
         (None, None) => false,
         _ => true,
     };
+    let unwind_5b_changed = unwind_changed_for(o5, n5);
+    let unwind_14b_changed = unwind_changed_for(o14, n14);
+    let unwind_codes_changed = unwind_5b_changed || unwind_14b_changed;
 
     let mut changes = Vec::new();
     let old_verdict_5b = o5.map(|d| d.verdict);
@@ -932,6 +1135,8 @@ fn compute_prologue_diff(old_audit: &HookAuditReport, new_audit: &HookAuditRepor
         old_reloc_count_14b,
         new_reloc_count_14b,
         unwind_codes_changed,
+        unwind_5b_changed,
+        unwind_14b_changed,
         masked_stolen_bytes_5b_changed,
         masked_stolen_bytes_14b_changed,
         reloc_layout_5b_changed,

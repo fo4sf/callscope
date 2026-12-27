@@ -20,9 +20,9 @@ use rtti::RttiIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::features::{
-    exact_masked_equal, has_hard_semantic_conflict, new_u32_map, slice_map_contains_key,
-    slice_map_get, slice_set_contains, structural_similarity, BinaryFeatures, FastU32Map,
-    FunctionFeatures, IdfTable,
+    exact_masked_equal, exact_unmasked_equal, has_hard_semantic_conflict, new_u32_map,
+    slice_map_contains_key, slice_map_get, slice_set_contains, structural_similarity,
+    BinaryFeatures, FastU32Map, FunctionFeatures, IdfTable,
 };
 use crate::vtable::{align_all_vtables, match_rtti_classes, VtableDiff, VtableSlotStatus};
 
@@ -550,11 +550,69 @@ pub fn relocate_binaries(
     relocate_views(&old_view, &new_view, opts)
 }
 
+fn vtables_identical(old_rtti: &RttiIndex, new_rtti: &RttiIndex) -> bool {
+    if old_rtti.vtables.len() != new_rtti.vtables.len() {
+        return false;
+    }
+    let mut new_by_rva: FastU32Map<&rtti::VtableInfo> = new_u32_map(new_rtti.vtables.len());
+    for vt in &new_rtti.vtables {
+        if new_by_rva.insert(vt.vtable_rva, vt).is_some() {
+            return false;
+        }
+    }
+    for ovt in &old_rtti.vtables {
+        let Some(&nvt) = new_by_rva.get(&ovt.vtable_rva) else {
+            return false;
+        };
+        if ovt.subobject_offset != nvt.subobject_offset
+            || ovt.mangled_class_name != nvt.mangled_class_name
+            || ovt.col_rva != nvt.col_rva
+            || ovt.slots.len() != nvt.slots.len()
+        {
+            return false;
+        }
+        for (os, ns) in ovt.slots.iter().zip(nvt.slots.iter()) {
+            if os.func_rva != ns.func_rva
+                || os.resolved_target_rva != ns.resolved_target_rva
+                || os.adjustor_delta != ns.adjustor_delta
+                || os.is_pure_stub != ns.is_pure_stub
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn views_code_and_vtables_identical(old: &PreparedRelocView<'_>, new: &PreparedRelocView<'_>) -> bool {
+    if old.image_base != new.image_base
+        || old.entry_point_rva != new.entry_point_rva
+        || old.features.ordered_rvas != new.features.ordered_rvas
+    {
+        return false;
+    }
+    for &rva in &old.features.ordered_rvas {
+        let (Some(of), Some(nf)) = (old.features.get(rva), new.features.get(rva)) else {
+            return false;
+        };
+        if of.size_bytes != nf.size_bytes || !exact_unmasked_equal(of, nf) {
+            return false;
+        }
+    }
+    vtables_identical(old.rtti, new.rtti)
+}
+
 fn relocate_identical_views(
     old: &PreparedRelocView<'_>,
     new: &PreparedRelocView<'_>,
     opts: &RelocOptions,
+    byte_identical: bool,
 ) -> RelocReport {
+    let reason = if byte_identical {
+        "byte-identical PE image (exact 1:1 RVA match)"
+    } else {
+        "identical executable code and vtable layout (exact 1:1 RVA match)"
+    };
     let old_feats = old.features;
     let mut matches = Vec::with_capacity(old_feats.ordered_rvas.len());
     for &rva in &old_feats.ordered_rvas {
@@ -571,18 +629,18 @@ fn relocate_identical_views(
             confidence: 1.0,
             old_size_bytes: sz,
             new_size_bytes: Some(sz),
-            evidence: vec!["byte-identical PE image (exact 1:1 RVA match)".to_string()],
+            evidence: vec![reason.to_string()],
         });
     }
 
-    let mut vtable_diffs = Vec::new();
+    let mut new_vt_by_rva: FastU32Map<&rtti::VtableInfo> = new_u32_map(new.rtti.vtables.len());
+    for vt in &new.rtti.vtables {
+        new_vt_by_rva.insert(vt.vtable_rva, vt);
+    }
+
+    let mut vtable_diffs = Vec::with_capacity(old.rtti.vtables.len());
     for old_vt in &old.rtti.vtables {
-        if let Some(new_vt) = new
-            .rtti
-            .vtables
-            .iter()
-            .find(|v| v.vtable_rva == old_vt.vtable_rva)
-        {
+        if let Some(&new_vt) = new_vt_by_rva.get(&old_vt.vtable_rva) {
             let slots = old_vt
                 .slots
                 .iter()
@@ -620,6 +678,12 @@ fn relocate_identical_views(
             });
         }
     }
+    vtable_diffs.sort_by(|a, b| {
+        a.class_name
+            .cmp(&b.class_name)
+            .then_with(|| a.subobject_offset.cmp(&b.subobject_offset))
+            .then_with(|| a.old_vtable_rva.cmp(&b.old_vtable_rva))
+    });
 
     let count = matches.len();
     let summary = RelocSummary {
@@ -662,20 +726,27 @@ fn relocate_views(
     let old_rtti = old.rtti;
     let new_rtti = new.rtti;
 
-    // Fast path for byte-identical PE images (unless caller-supplied symbol hints differ):
-    // 100% 1:1 match with zero spurious ambiguities or vtable diffs.
-    if opts.old_symbol_hints == opts.new_symbol_hints
-        && old.pe_content_digest == new.pe_content_digest
-        && old_feats.ordered_rvas == new_feats.ordered_rvas
-    {
-        if opts.progress {
-            eprintln!(
-                "[reloc] byte-identical PE images detected ({} functions); matched 100% in {:.2}s",
-                old_feats.ordered_rvas.len(),
-                t_total.elapsed().as_secs_f64()
-            );
+    // Fast path for byte-identical PE images or identical code + vtable layouts (e.g., PE
+    // header timestamp-only changes), unless caller-supplied symbol hints differ.
+    if opts.old_symbol_hints == opts.new_symbol_hints {
+        let byte_identical = old.pe_content_digest == new.pe_content_digest
+            && old_feats.ordered_rvas == new_feats.ordered_rvas;
+        let code_identical = !byte_identical && views_code_and_vtables_identical(old, new);
+        if byte_identical || code_identical {
+            if opts.progress {
+                let kind = if byte_identical {
+                    "byte-identical PE images"
+                } else {
+                    "identical code + vtable layouts"
+                };
+                eprintln!(
+                    "[reloc] {kind} detected ({} functions); matched 100% in {:.2}s",
+                    old_feats.ordered_rvas.len(),
+                    t_total.elapsed().as_secs_f64()
+                );
+            }
+            return relocate_identical_views(old, new, opts, byte_identical);
         }
-        return relocate_identical_views(old, new, opts);
     }
 
     let idf = IdfTable::build(old_feats, new_feats);
@@ -754,7 +825,10 @@ fn relocate_views(
         }
     }
 
-    // Stage 1E: Binary-wide unique RIP-masked byte signatures.
+    // Stage 1E: Globally unique same-RVA unmasked exact code (any length >= 1B).
+    wave1_same_rva_exact_code(old_rtti, new_rtti, old_feats, new_feats, &mut state);
+
+    // Stage 1F: Binary-wide unique RIP-masked byte signatures.
     wave1_unique_masked_signatures(
         old_rtti,
         new_rtti,
@@ -792,6 +866,7 @@ fn relocate_views(
     // =========================================================================
     let t_w3 = std::time::Instant::now();
     wave3_callgraph_propagation(old, new, &idf, opts, &mut state);
+    post_wave3_same_rva_exact_tiebreaker(old_rtti, new_rtti, old_feats, new_feats, &mut state);
     let w3_matched = state.old_to_new.len();
     if opts.progress {
         eprintln!(
@@ -1396,7 +1471,121 @@ fn resolve_caller_dominance(members: &[u32], rel: &RelationalIndex) -> Option<u3
     }
 }
 
-/// Wave 1E: match functions whose chunk-segmented RIP-masked byte signature is unique
+/// Match globally unique exact unmasked code sitting at the same RVA (any byte length >= 1).
+fn wave1_same_rva_exact_code(
+    old_rtti: &RttiIndex,
+    new_rtti: &RttiIndex,
+    old_feats: &BinaryFeatures,
+    new_feats: &BinaryFeatures,
+    state: &mut MatchState,
+) {
+    type DigestKey = (usize, u32, [u64; 4]);
+    let mut old_buckets: IndexMap<DigestKey, Vec<u32>> = IndexMap::new();
+    for &rva in &old_feats.ordered_rvas {
+        if let Some(f) = old_feats.get(rva) {
+            if f.masked_len >= 1 {
+                old_buckets
+                    .entry((f.masked_len, f.masked_chunk_count, f.exact_digest))
+                    .or_default()
+                    .push(rva);
+            }
+        }
+    }
+
+    let mut new_buckets: IndexMap<DigestKey, Vec<u32>> = IndexMap::new();
+    for &rva in &new_feats.ordered_rvas {
+        if let Some(f) = new_feats.get(rva) {
+            if f.masked_len >= 1 {
+                new_buckets
+                    .entry((f.masked_len, f.masked_chunk_count, f.exact_digest))
+                    .or_default()
+                    .push(rva);
+            }
+        }
+    }
+
+    for (key, old_list) in old_buckets {
+        if old_list.len() != 1 {
+            continue;
+        }
+        let Some(new_list) = new_buckets.get(&key) else {
+            continue;
+        };
+        if new_list.len() != 1 {
+            continue;
+        }
+        let old_rva = old_list[0];
+        let new_rva = new_list[0];
+        if old_rva != new_rva || state.is_old_matched(old_rva) || state.is_new_matched(new_rva) {
+            continue;
+        }
+        let (Some(of), Some(nf)) = (old_feats.get(old_rva), new_feats.get(new_rva)) else {
+            continue;
+        };
+        if has_hard_semantic_conflict(of, nf)
+            || has_rtti_class_conflict(old_rva, new_rva, old_rtti, new_rtti)
+        {
+            continue;
+        }
+        state.try_commit(
+            old_rva,
+            new_rva,
+            MatchWave::ExactAnchor,
+            Some(AnchorKind::UniqueMaskedSignature),
+            0.99,
+            format!(
+                "unique same-RVA exact code ({}B, hash=0x{:016x})",
+                of.masked_len, of.exact_digest[0]
+            ),
+        );
+    }
+}
+
+/// Guarded post-Wave-3 tie-breaker for remaining unmatched `(rva, rva)` pairs with identical
+/// unmasked machine code when layout continuity holds or RIP-relative bytes themselves match.
+fn post_wave3_same_rva_exact_tiebreaker(
+    old_rtti: &RttiIndex,
+    new_rtti: &RttiIndex,
+    old_feats: &BinaryFeatures,
+    new_feats: &BinaryFeatures,
+    state: &mut MatchState,
+) {
+    let same_rva_matches = state
+        .old_to_new
+        .iter()
+        .filter(|&(&old_rva, cm)| cm.new_rva == old_rva)
+        .count();
+    let strong_layout_continuity =
+        !state.old_to_new.is_empty() && same_rva_matches.saturating_mul(2) >= state.old_to_new.len();
+
+    for &rva in &old_feats.ordered_rvas {
+        if state.is_old_matched(rva) || state.is_new_matched(rva) {
+            continue;
+        }
+        let (Some(of), Some(nf)) = (old_feats.get(rva), new_feats.get(rva)) else {
+            continue;
+        };
+        let has_identical_rip_target = of.exact_digest != of.masked_digest && of.masked_len >= 5;
+        if !strong_layout_continuity && !has_identical_rip_target {
+            continue;
+        }
+        if !exact_unmasked_equal(of, nf)
+            || has_hard_semantic_conflict(of, nf)
+            || has_rtti_class_conflict(rva, rva, old_rtti, new_rtti)
+        {
+            continue;
+        }
+        state.try_commit(
+            rva,
+            rva,
+            MatchWave::ExactAnchor,
+            Some(AnchorKind::UniqueMaskedSignature),
+            0.97,
+            format!("same-RVA exact unmasked code tie-breaker ({}B)", of.masked_len),
+        );
+    }
+}
+
 /// across the ENTIRE old binary and unique across the ENTIRE new binary.
 fn wave1_unique_masked_signatures(
     old_rtti: &RttiIndex,
@@ -1708,10 +1897,11 @@ impl LargeBinaryCandidateIndex {
         let mut priority: Vec<u32> = Vec::new();
         let mut votes: FastU32Map<u32> = new_u32_map(64);
 
-        // Exact masked-body hash matches ensure ICF twins are always recovered in O(1).
+        // Exact masked-body hash matches ensure ICF twins are always recovered in O(1),
+        // centered around `of.primary_rva` when many twins exist.
         if of.masked_len > 0 {
             if let Some(list) = self.by_masked_hash.get(&of.masked_hash) {
-                for &rva in list.iter().take(16) {
+                for &rva in centered_slice(list, of.primary_rva, 16) {
                     priority.push(rva);
                     *votes.entry(rva).or_insert(0) += 100;
                 }
@@ -1753,15 +1943,15 @@ impl LargeBinaryCandidateIndex {
             of.unwind.has_cold_chunks,
         );
         if let Some(list) = self.by_profile.get(&pkey) {
-            for &rva in list.iter().take(64) {
+            for &rva in centered_slice(list, of.primary_rva, 64) {
                 *votes.entry(rva).or_insert(0) += 2;
             }
         }
 
-        // Add nearest neighbors in `insn_count` window.
-        let pos = self
-            .by_insn_sorted
-            .partition_point(|&(ic, sz, _)| (ic, sz) < (of.insn_count, of.size_bytes));
+        // Add nearest neighbors in `insn_count` window, centered on `of.primary_rva` on ties.
+        let pos = self.by_insn_sorted.partition_point(|&(ic, sz, r)| {
+            (ic, sz, r) < (of.insn_count, of.size_bytes, of.primary_rva)
+        });
         let half = LARGE_BINARY_MAX_CANDIDATES / 2;
         let lo = pos.saturating_sub(half);
         let hi = (pos + half).min(self.by_insn_sorted.len());
@@ -1787,6 +1977,22 @@ impl LargeBinaryCandidateIndex {
         out.sort_unstable();
         out
     }
+}
+
+/// Return up to `max_len` entries from sorted `list` centered around `target_rva`.
+fn centered_slice(list: &[u32], target_rva: u32, max_len: usize) -> &[u32] {
+    if list.len() <= max_len {
+        return list;
+    }
+    let pos = list.partition_point(|&r| r < target_rva);
+    let half = max_len / 2;
+    let mut lo = pos.saturating_sub(half);
+    let mut hi = lo.saturating_add(max_len);
+    if hi > list.len() {
+        hi = list.len();
+        lo = hi.saturating_sub(max_len);
+    }
+    &list[lo..hi]
 }
 
 /// Clustered contiguous `DataPtrXref` table (e.g. static callback table `g_callback_table`).
@@ -1865,14 +2071,14 @@ impl RelationalIndex {
             }
         }
 
-        // Cluster `data_ptr_xrefs` into contiguous pointer tables (gaps <= 16 bytes).
+        // Cluster `data_ptr_xrefs` into contiguous 8-byte pointer tables.
         let mut sorted_ptrs = graph.data_ptr_xrefs.clone();
         sorted_ptrs.sort_unstable_by_key(|p| (p.ptr_rva, p.target_rva));
         let mut tables: Vec<DataPtrTable> = Vec::new();
         for p in sorted_ptrs {
             let append = tables.last().is_some_and(|t| {
                 let last_rva = t.start_rva + t.entries.last().map_or(0, |e| e.0);
-                p.ptr_rva >= last_rva && p.ptr_rva - last_rva <= 16
+                p.ptr_rva >= last_rva && p.ptr_rva - last_rva == 8
             });
             if append {
                 let t = tables.last_mut().unwrap();
@@ -2547,7 +2753,8 @@ fn thunk_targets_match(
     }
 }
 
-/// Align old `DataPtrTable`s to new `DataPtrTable`s in O(T) via inverted `new_tables` maps.
+/// Align old `DataPtrTable`s to new `DataPtrTable`s in O(T) via inverted `new_tables` maps,
+/// keeping only the highest-hit candidate table(s) (capped at 2 tied matches).
 fn align_data_ptr_tables(
     old_tables: &[DataPtrTable],
     new_tables_by_ref: &FastU32Map<Vec<usize>>,
@@ -2556,25 +2763,33 @@ fn align_data_ptr_tables(
 ) -> BTreeMap<usize, Vec<usize>> {
     let mut aligned: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (otid, ot) in old_tables.iter().enumerate() {
-        let mut hits: Vec<usize> = Vec::new();
+        let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
         for &r in &ot.referenced_by {
             if let Some(rn) = state.mapped_new(r) {
                 if let Some(ntids) = new_tables_by_ref.get(&rn) {
-                    hits.extend_from_slice(ntids);
+                    for &ntid in ntids {
+                        *counts.entry(ntid).or_insert(0) += 1;
+                    }
                 }
             }
         }
         for &(off, tgt) in &ot.entries {
             if let Some(nt) = state.mapped_new(tgt) {
                 if let Some(ntids) = new_tables_by_entry.get(&(off, nt)) {
-                    hits.extend_from_slice(ntids);
+                    for &ntid in ntids {
+                        *counts.entry(ntid).or_insert(0) += 1;
+                    }
                 }
             }
         }
-        if !hits.is_empty() {
-            hits.sort_unstable();
-            hits.dedup();
-            aligned.insert(otid, hits);
+        if let Some(&max_hits) = counts.values().max() {
+            let best: Vec<usize> = counts
+                .into_iter()
+                .filter_map(|(ntid, c)| (c == max_hits).then_some(ntid))
+                .collect();
+            if best.len() <= 2 {
+                aligned.insert(otid, best);
+            }
         }
     }
     aligned
@@ -2935,7 +3150,7 @@ fn detect_inlined_into_callers(
                 let delta = new_c.saturating_sub(old_c);
                 absorbed_m += cnt.min(delta);
             }
-            let ratio = if total_m > 0 {
+            let ratio = if total_m >= 4 {
                 f64::from(absorbed_m) / f64::from(total_m)
             } else {
                 0.0
@@ -2984,6 +3199,7 @@ mod large_index_tests {
             masked_len: size_bytes as usize,
             masked_hash,
             masked_digest: [masked_hash, masked_hash, masked_hash, masked_hash],
+            exact_digest: [masked_hash, masked_hash, masked_hash, masked_hash],
             mnemonic_hist: Box::new([]),
             mnemonic_bigrams: Box::new([]),
             intra_branch_count: 0,

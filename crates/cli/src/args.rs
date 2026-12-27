@@ -1462,7 +1462,7 @@ fn parse_export(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command,
 pub fn format_help(subcommand: Option<&str>) -> String {
     match subcommand {
         Some("sysinfo") => "\
-callscope sysinfo [--max-ram <budget>] [--max-disk <budget>] [--threads <N|auto>] [--low-ram] [--json]
+callscope sysinfo [--max-ram <budget>] [--max-disk <budget>] [--max-storage <budget>] [--threads <N|auto>] [--low-ram] [--json]
 
 Inspect detected host/container RAM (total & available), free/total storage on the
 target filesystem, logical CPU threads, live process RSS, and active `--max-ram` /
@@ -1570,8 +1570,8 @@ callscope update-check <old_pe> <new_pe> [--contracts <manifest.json>] [--scan <
 Unified \"did the game update break our plugins?\" fail-closed checker. Combines
 cross-build relocation, RTTI vtable slot diffing, Address Library validation/diffing,
 plugin source scanning (--scan), contract verification (--contracts), runtime version
-pin checking, and hook portfolio re-auditing into one report with a plain-English top
-verdict. Exits 0 if safe to ship, or non-zero (2) if any check fails."
+pin checking, and hook portfolio re-auditing into one report with a plain-English
+3-state verdict: SAFE (exit 0), INCONCLUSIVE (exit 2), or ACTION_REQUIRED (exit 2)."
             .to_string(),
         Some("export") => "\
 callscope export <pe> [output flags] [enrichment flags]
@@ -1609,13 +1609,13 @@ USAGE:
   callscope [global options] <subcommand> [args...]
 
 GLOBAL OPTIONS:
-  --symbols <file>           Load symbol overlay (JSON/JSONL/CSV; repeatable)
-  --addrlib <versionlib.bin> Load Address Library v2/v5 for id:<N> target resolution
+  --symbols <file>           Load symbol overlay (JSON/JSONL/CSV/TSV/c2builds; repeatable)
+  --addrlib <versionlib.bin> Load Address Library v1/v2/v5 for id:<N> target resolution
   --max-ram <budget>         Memory target/cap: auto (default), 16G, 4096M, 75%, unlimited
                              (cooperative RSS cap checked during decode batches & stages; exit code 3; CALLSCOPE_MAX_RAM)
   --max-disk <budget>        Max total output storage written to disk: unlimited (default), 500M, 2G, 50%
   --max-storage <budget>     Alias for --max-disk (exit code 3, cleans up partial files; CALLSCOPE_MAX_DISK/CALLSCOPE_MAX_STORAGE)
-  --low-ram                  Smaller decode batches & sequential decode (default 2 threads unless --threads set; CALLSCOPE_LOW_RAM=1)
+  --low-ram                  Smaller decode batches; sequential decode unless --threads N (>1) enables parallel decode (CALLSCOPE_LOW_RAM=1)
   --threads <N|auto>         Worker threads (default: auto / scales to hardware; also CALLSCOPE_THREADS)
   --json                     Emit structured JSON output
   --out <file>               Write output to file instead of stdout (auto-enables --json for *.json)
@@ -1643,9 +1643,9 @@ SUBCOMMANDS:
   reloc          3-wave cross-build relocation, vtable slot diffs, and hook portfolio re-audit
   unwind-dump    True Win64 .pdata/.xdata minidump stack unwind with stale-pointer diagnostics
   merge-trace    Fuse trace.edge.v1 runtime edges onto static graph with RTTI annotation
-  addrlib-check  Validate Address Library v2/v5, verify fail-closed contracts, emit C++17 guard
+  addrlib-check  Validate Address Library v1/v2/v5, verify fail-closed contracts, emit C++17 guard
   scan-contracts Scan C++/CommonLib plugin source trees into contract manifests & hook portfolios
-  update-check   Unified game-update check (reloc + addrlib + contracts + hooks + plain-English verdict)
+  update-check   Unified game-update check (SAFE / INCONCLUSIVE / ACTION_REQUIRED + plain-English summary)
   export         Export callmap.v1 JSON, standalone HTML, DOT, Mermaid, and safe summaries
 
 Run `callscope <subcommand> --help` for subcommand details.",

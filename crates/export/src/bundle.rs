@@ -343,7 +343,7 @@ impl CallMapBundle {
     pub(crate) fn display_names(&self) -> DisplayNames<'_> {
         let mut imports = HashMap::new();
         for edge in &self.call_edges {
-            if let Some(imp) = &edge.import {
+            if let Some(imp) = edge.import.as_deref() {
                 imports.entry(edge.callee_rva).or_insert(imp);
             }
         }

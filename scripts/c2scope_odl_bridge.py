@@ -256,6 +256,22 @@ def check_clean_room_leaks(text: str) -> list[str]:
     return hits
 
 
+def _audit_obj_leaves(obj: Any, path: str = "$") -> list[str]:
+    """Recursively check every unescaped Python string leaf (and dict key) for clean-room leaks."""
+    hits: list[str] = []
+    if isinstance(obj, str):
+        for h in check_clean_room_leaks(obj):
+            hits.append(f"{path}: {h}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            hits.extend(_audit_obj_leaves(str(k), f"{path}.<key:{k!r}>"))
+            hits.extend(_audit_obj_leaves(v, f"{path}.{k}"))
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            hits.extend(_audit_obj_leaves(item, f"{path}[{idx}]"))
+    return hits
+
+
 def sanitize_symbolic_name(raw: str | None, fallback: str = "[unnamed]") -> str:
     """Return a clean symbolic identifier, redacting any name that triggers a clean-room leak rule."""
     if not raw or not str(raw).strip():
@@ -587,10 +603,10 @@ def _parse_toolchain(toolchain: str) -> dict[str, str]:
     elif re.search(r"(?:^|[^0-9])13\.10(?:$|[^0-9])", low):
         c2_build = "13.10"
     else:
-        c2_build = "17.00" if arch == "x64" else "17.00-x86"
+        c2_build = "unknown"
 
     return {
-        "toolchain": tc,
+        "toolchain": sanitize_symbolic_name(tc, fallback="unknown"),
         "arch": arch,
         "isa": isa,
         "c2_build": c2_build,
@@ -665,7 +681,7 @@ def _resolve_bundle_function(bundle: dict[str, Any], func_spec: str) -> dict[str
 
 
 def _extract_reloc_status(bundle: dict[str, Any], target_rva: int) -> tuple[str | None, bool]:
-    """Return symbolic relocation status and whether any callee of target_rva was inlined."""
+    """Return symbolic relocation status and whether target_rva was inlined or absorbed an inlined callee."""
     reloc = bundle.get("reloc")
     if not isinstance(reloc, dict):
         return None, False
@@ -673,15 +689,18 @@ def _extract_reloc_status(bundle: dict[str, Any], target_rva: int) -> tuple[str 
     has_inlined_callee = False
     for m in reloc.get("matches") or []:
         st = m.get("status")
-        if int(m.get("old_rva", -1)) == target_rva:
+        old_rva = int(m.get("old_rva", -1))
+        if old_rva == target_rva:
             if isinstance(st, str):
-                status_label = st
+                status_label = sanitize_symbolic_name(st, fallback="[redacted]")
             elif isinstance(st, dict) and st:
-                status_label = next(iter(st.keys()))
+                status_label = sanitize_symbolic_name(next(iter(st.keys())), fallback="[redacted]")
         if isinstance(st, dict) and "InlinedIntoCallers" in st:
             inlined_obj = st["InlinedIntoCallers"]
-            if isinstance(inlined_obj, dict) and inlined_obj.get("callers_in_new"):
-                has_inlined_callee = True
+            if isinstance(inlined_obj, dict):
+                callers = [int(c) for c in (inlined_obj.get("callers_in_new") or [])]
+                if old_rva == target_rva or target_rva in callers:
+                    has_inlined_callee = True
     return status_label, has_inlined_callee
 
 
@@ -756,9 +775,17 @@ def suggest_tools(
             d5 = ha.get("detour_5b")
             d14 = ha.get("detour_14b")
             sig = ha.get("signature")
+            rec_strat_raw = ha.get("recommended_strategy")
+            rec_strat = (
+                sanitize_symbolic_name(str(rec_strat_raw), fallback="[redacted]")
+                if rec_strat_raw is not None
+                else None
+            )
             hook_profile = {
-                "overall_verdict": str(ha.get("overall_verdict", "NotApplicable")),
-                "recommended_strategy": ha.get("recommended_strategy"),
+                "overall_verdict": sanitize_symbolic_name(
+                    str(ha.get("overall_verdict", "NotApplicable")), fallback="[redacted]"
+                ),
+                "recommended_strategy": rec_strat,
                 "has_rip_relocs": bool(
                     (d5 and (d5.get("reloc_patches") or [])) or (d14 and (d14.get("reloc_patches") or []))
                 ),
@@ -789,7 +816,7 @@ def suggest_tools(
     prolog_size = int(fn.get("prolog_size", 0))
     stack_alloc_bytes = int(fn.get("stack_alloc_bytes", 0))
     has_ehandler = bool(fn.get("has_ehandler", False))
-    eh_kind = str(fn.get("eh_kind", "None"))
+    eh_kind = sanitize_symbolic_name(str(fn.get("eh_kind", "None")), fallback="[redacted]")
     callers_count = int(fn.get("callers_count", 0))
     callees_count = int(fn.get("callees_count", 0))
     has_non_standard_abi = bool(hook_profile and hook_profile.get("has_non_standard_abi"))
@@ -824,7 +851,7 @@ def suggest_tools(
     }
 
     # Build strictly zero-leak `c2scope` CLI suggestions using symbolic placeholders only.
-    c2_build = tc_info["c2_build"]
+    c2_build = tc_info["c2_build"] if tc_info["c2_build"] != "unknown" else "<C2_BUILD>"
     func_sym_arg = symbolic_name if symbolic_name not in ("[unnamed_function]", "[redacted]") else "<FUNC_SYM>"
     if not re.fullmatch(r"[A-Za-z0-9_@:?$<>]+", func_sym_arg):
         func_sym_arg = "<FUNC_SYM>"
@@ -994,7 +1021,11 @@ def suggest_tools(
         "zero_leak_verified": True,
     }
 
-    # Fail-closed zero-leak audit on both JSON and human-rendered outputs!
+    # Fail-closed zero-leak audit on unescaped leaves, serialized JSON, and human-rendered text!
+    leaf_leaks = _audit_obj_leaves(result)
+    if leaf_leaks:
+        raise CleanRoomLeakError(f"refused to emit suggest-tools payload due to clean-room leak(s): {leaf_leaks[:5]}")
+
     serialized = json.dumps(result, indent=2)
     leaks = check_clean_room_leaks(serialized)
     if leaks:

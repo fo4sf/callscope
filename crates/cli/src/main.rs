@@ -99,25 +99,27 @@ fn run() -> Result<ExitCode, CommandError> {
                 .build_global();
 
             let outcome = commands::execute(*command, &global, &guard)?;
-            if let Some(out_path) = &global.out {
-                guard
-                    .write_file_checked(out_path, outcome.output.as_bytes())
-                    .map_err(|e| match e {
-                        ResourceWriteError::Limit(lim) => CommandError::MemoryLimit(lim),
-                        ResourceWriteError::Io { path, source } => CommandError::Message(format!(
-                            "failed to write output `{}`: {source}",
-                            path.display()
-                        )),
-                    })?;
-            } else {
-                let mut stdout = io::stdout().lock();
-                stdout
-                    .write_all(outcome.output.as_bytes())
-                    .map_err(|e| CommandError::Message(format!("failed to write to stdout: {e}")))?;
-                if !outcome.output.ends_with('\n') {
-                    stdout.write_all(b"\n").map_err(|e| {
-                        CommandError::Message(format!("failed to write newline to stdout: {e}"))
-                    })?;
+            if !outcome.already_written_to_out {
+                if let Some(out_path) = &global.out {
+                    guard
+                        .write_file_checked(out_path, outcome.output.as_bytes())
+                        .map_err(|e| match e {
+                            ResourceWriteError::Limit(lim) => CommandError::MemoryLimit(lim),
+                            ResourceWriteError::Io { path, source } => CommandError::Message(format!(
+                                "failed to write output `{}`: {source}",
+                                path.display()
+                            )),
+                        })?;
+                } else {
+                    let mut stdout = io::stdout().lock();
+                    stdout
+                        .write_all(outcome.output.as_bytes())
+                        .map_err(|e| CommandError::Message(format!("failed to write to stdout: {e}")))?;
+                    if !outcome.output.ends_with('\n') {
+                        stdout.write_all(b"\n").map_err(|e| {
+                            CommandError::Message(format!("failed to write newline to stdout: {e}"))
+                        })?;
+                    }
                 }
             }
             Ok(ExitCode::from(outcome.exit_code))

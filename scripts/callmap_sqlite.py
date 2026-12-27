@@ -128,8 +128,8 @@ CREATE TABLE indirect_calls (
 );
 
 CREATE TABLE classes (
-    demangled_name TEXT PRIMARY KEY,
-    mangled_name TEXT NOT NULL,
+    demangled_name TEXT NOT NULL,
+    mangled_name TEXT PRIMARY KEY,
     type_descriptor_rva INTEGER NOT NULL,
     hierarchy_rva INTEGER NOT NULL,
     attributes INTEGER NOT NULL,
@@ -224,11 +224,12 @@ CREATE INDEX idx_functions_icf ON functions(icf_group_id);
 CREATE INDEX idx_functions_eh ON functions(eh_kind);
 CREATE INDEX idx_call_edges_caller ON call_edges(caller_rva);
 CREATE INDEX idx_call_edges_callee ON call_edges(callee_rva);
+CREATE INDEX idx_call_edges_raw_target ON call_edges(raw_target_rva);
 CREATE INDEX idx_call_edges_site ON call_edges(site_rva);
 CREATE INDEX idx_call_edges_import ON call_edges(import_display COLLATE NOCASE);
 CREATE INDEX idx_indirect_calls_caller ON indirect_calls(caller_rva);
 CREATE INDEX idx_indirect_calls_slot ON indirect_calls(slot_offset);
-CREATE INDEX idx_classes_mangled ON classes(mangled_name);
+CREATE INDEX idx_classes_demangled ON classes(demangled_name COLLATE NOCASE);
 CREATE INDEX idx_vtables_class ON vtables(class_name COLLATE NOCASE);
 CREATE INDEX idx_vtable_slots_func ON vtable_slots(func_rva);
 CREATE INDEX idx_vtable_slots_target ON vtable_slots(resolved_target_rva);
@@ -289,17 +290,12 @@ def _readonly_authorizer(
 ) -> int:
     if action in _READONLY_ALLOWED_ACTIONS:
         return sqlite3.SQLITE_OK
-    # Allow read-only inspection pragmas (no value argument) such as table_info/index_list.
-    if action == sqlite3.SQLITE_PRAGMA and arg2 is None:
-        if arg1 and arg1.lower() in {
-            "table_info",
-            "table_xinfo",
-            "table_list",
-            "index_list",
-            "index_info",
-            "database_list",
-            "query_only",
-        }:
+    # Allow read-only inspection pragmas (`table_info(t)` passes `t` in `arg2`).
+    if action == sqlite3.SQLITE_PRAGMA and arg1:
+        pragma = arg1.lower()
+        if pragma in {"table_info", "table_xinfo", "index_list", "index_info"}:
+            return sqlite3.SQLITE_OK
+        if arg2 is None and pragma in {"table_list", "database_list", "query_only"}:
             return sqlite3.SQLITE_OK
     return sqlite3.SQLITE_DENY
 
@@ -1137,26 +1133,29 @@ def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
         for r in slot_rows
     ]
 
-    vcall_cols = {
-        row["name"]
-        for row in conn.execute("PRAGMA table_info(vcall_resolutions)").fetchall()
-    }
-    trunc_expr = "v.candidates_truncated" if "candidates_truncated" in vcall_cols else "0"
-    roots_expr = "v.narrowed_classes_json" if "narrowed_classes_json" in vcall_cols else "'[]'"
-    scopes_expr = "v.narrowed_roots_json" if "narrowed_roots_json" in vcall_cols else "'[]'"
-    vcall_rows = conn.execute(
-        f"""
-        SELECT v.site_rva, v.caller_rva, v.slot_offset, v.slot_index, v.confidence,
-               v.narrowed_class, {roots_expr} AS narrowed_classes_json,
-               {scopes_expr} AS narrowed_roots_json,
-               v.candidate_count, {trunc_expr} AS candidates_truncated,
-               v.candidates_json,
-               COALESCE(f.display_name, printf('sub_%x', v.caller_rva)) AS caller_name
-        FROM vcall_resolutions v
-        LEFT JOIN functions f ON f.primary_rva = v.caller_rva
-        ORDER BY v.caller_rva, v.site_rva
-        """
-    ).fetchall()
+    if vtable_slots:
+        vcall_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(vcall_resolutions)").fetchall()
+        }
+        trunc_expr = "v.candidates_truncated" if "candidates_truncated" in vcall_cols else "0"
+        roots_expr = "v.narrowed_classes_json" if "narrowed_classes_json" in vcall_cols else "'[]'"
+        scopes_expr = "v.narrowed_roots_json" if "narrowed_roots_json" in vcall_cols else "'[]'"
+        vcall_rows = conn.execute(
+            f"""
+            SELECT v.site_rva, v.caller_rva, v.slot_offset, v.slot_index, v.confidence,
+                   v.narrowed_class, {roots_expr} AS narrowed_classes_json,
+                   {scopes_expr} AS narrowed_roots_json,
+                   v.candidate_count, {trunc_expr} AS candidates_truncated,
+                   v.candidates_json,
+                   COALESCE(f.display_name, printf('sub_%x', v.caller_rva)) AS caller_name
+            FROM vcall_resolutions v
+            LEFT JOIN functions f ON f.primary_rva = v.caller_rva
+            ORDER BY v.caller_rva, v.site_rva
+            """
+        ).fetchall()
+    else:
+        vcall_rows = []
     non_pure_slot_entries: dict[int, list[dict[str, Any]]] = {}
     pure_slots_by_index: dict[int, set[str]] = {}
     for vs in vtable_slots:
@@ -1492,6 +1491,7 @@ def query_class(conn: sqlite3.Connection, pattern: str) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     for r in cls_rows:
         cls_name = str(r["demangled_name"])
+        cls_mangled = str(r["mangled_name"])
         ctors = [
             {"rva": int(c), "rva_hex": _fmt_rva(int(c)), "name": _display_name_for_rva(conn, int(c))}
             for c in json.loads(r["ctors_json"])
@@ -1504,10 +1504,10 @@ def query_class(conn: sqlite3.Connection, pattern: str) -> dict[str, Any]:
             """
             SELECT vtable_rva, col_rva, subobject_offset, cd_offset, is_primary, base_subobject, slot_count
             FROM vtables
-            WHERE class_name = ?
+            WHERE mangled_class_name = ?
             ORDER BY subobject_offset, vtable_rva
             """,
-            (cls_name,),
+            (cls_mangled,),
         ).fetchall()
         vtables: list[dict[str, Any]] = []
         for vt in vt_rows:

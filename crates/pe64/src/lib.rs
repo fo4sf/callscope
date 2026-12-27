@@ -64,6 +64,9 @@ pub const IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT: usize = 13;
 /// Base relocation type `IMAGE_REL_BASED_DIR64` (`10`).
 pub const IMAGE_REL_BASED_DIR64: u16 = 10;
 
+/// Load Config `GuardFlags` bit indicating the image was built with CFG instrumentation.
+pub const IMAGE_GUARD_CF_INSTRUMENTED: u32 = 0x0000_0100;
+
 const IMAGE_ORDINAL_FLAG64: u64 = 1u64 << 63;
 const MAX_IMPORT_DESCRIPTORS: usize = 4096;
 const MAX_THUNKS_PER_DLL: usize = 65_536;
@@ -284,6 +287,8 @@ pub struct Pe64 {
     pub guard_cf_check_fptr_rva: Option<u32>,
     /// RVA of `IMAGE_LOAD_CONFIG_DIRECTORY64.GuardCFDispatchFunctionPointer` (when present).
     pub guard_cf_dispatch_fptr_rva: Option<u32>,
+    /// Value of `IMAGE_LOAD_CONFIG_DIRECTORY64.GuardFlags` (when present).
+    pub guard_flags: Option<u32>,
     rf_prefix_max_end: Vec<u32>,
     chunk_index: Vec<(AddrRange, usize)>,
     chunk_prefix_max_end: Vec<u32>,
@@ -443,6 +448,7 @@ impl Pe64 {
             strings_by_rva: HashMap::new(),
             guard_cf_check_fptr_rva: None,
             guard_cf_dispatch_fptr_rva: None,
+            guard_flags: None,
             rf_prefix_max_end: Vec::new(),
             chunk_index: Vec::new(),
             chunk_prefix_max_end: Vec::new(),
@@ -471,12 +477,18 @@ impl Pe64 {
         &self.bytes
     }
 
-    /// True if `DllCharacteristics` sets `IMAGE_DLLCHARACTERISTICS_GUARD_CF` (`0x4000`) or
-    /// `IMAGE_LOAD_CONFIG_DIRECTORY64` defines a CFG check/dispatch function pointer.
+    /// True if `DllCharacteristics` sets `IMAGE_DLLCHARACTERISTICS_GUARD_CF` (`0x4000`).
+    /// Does not trigger on default CRT Load Config guard pointers when `/guard:cf` is off.
     pub const fn has_guard_cf(&self) -> bool {
         (self.dll_characteristics & IMAGE_DLLCHARACTERISTICS_GUARD_CF) != 0
-            || self.guard_cf_check_fptr_rva.is_some()
-            || self.guard_cf_dispatch_fptr_rva.is_some()
+    }
+
+    /// True if `IMAGE_LOAD_CONFIG_DIRECTORY64.GuardFlags` sets `IMAGE_GUARD_CF_INSTRUMENTED` (`0x100`).
+    pub const fn has_guard_cf_instrumented(&self) -> bool {
+        match self.guard_flags {
+            Some(flags) => (flags & IMAGE_GUARD_CF_INSTRUMENTED) != 0,
+            None => false,
+        }
     }
 
     /// Compute `(byte_len, 256-bit four-lane content digest)` over the raw PE image bytes so
@@ -523,23 +535,27 @@ impl Pe64 {
         let Some(cfg_size) = self.read_u32(dir.rva) else {
             return;
         };
-        let eff_size = cfg_size.min(dir.size.max(cfg_size));
+        let eff_size = cfg_size;
         // IMAGE_LOAD_CONFIG_DIRECTORY64:
         //   0x70: GuardCFCheckFunctionPointer (u64 VA)
         //   0x78: GuardCFDispatchFunctionPointer (u64 VA)
+        //   0x90: GuardFlags (u32)
         if eff_size >= 0x78 {
-            if let Some(va) = self.read_u64(dir.rva.saturating_add(0x70)) {
+            if let Some(va) = dir.rva.checked_add(0x70).and_then(|r| self.read_u64(r)) {
                 if va != 0 {
                     self.guard_cf_check_fptr_rva = self.va_to_rva(va);
                 }
             }
         }
         if eff_size >= 0x80 {
-            if let Some(va) = self.read_u64(dir.rva.saturating_add(0x78)) {
+            if let Some(va) = dir.rva.checked_add(0x78).and_then(|r| self.read_u64(r)) {
                 if va != 0 {
                     self.guard_cf_dispatch_fptr_rva = self.va_to_rva(va);
                 }
             }
+        }
+        if eff_size >= 0x94 {
+            self.guard_flags = dir.rva.checked_add(0x90).and_then(|r| self.read_u32(r));
         }
     }
 }
@@ -1226,7 +1242,7 @@ impl Pe64 {
                 blob[pos + 6],
                 blob[pos + 7],
             ]) as usize;
-            if block_size < 8 || pos + block_size > blob.len() {
+            if block_size < 8 || pos.checked_add(block_size).is_none_or(|end| end > blob.len()) {
                 break;
             }
             let entry_count = (block_size - 8) / 2;
@@ -2265,5 +2281,53 @@ mod tests {
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings[0].contains("small executable section `.bind`"));
         assert!(!warnings[0].contains("static call analysis may be incomplete"));
+    }
+
+    #[test]
+    fn load_config_cfg_pointers_without_dll_flag_is_not_guard_cf() {
+        let mut b = SyntheticPeBuilder::new();
+        b.add_section(
+            ".text",
+            0x1000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            vec![0xC3u8; 0x100],
+        );
+        let mut rdata = vec![0u8; 0x200];
+        let image_base = 0x1_4000_0000u64;
+        let check_fptr_rva = 0x2100u32;
+        let dispatch_fptr_rva = 0x2108u32;
+        // IMAGE_LOAD_CONFIG_DIRECTORY64 at .rdata+0x00 (RVA 0x2000), size 0x94
+        rdata[0..4].copy_from_slice(&0x94u32.to_le_bytes());
+        rdata[0x70..0x78]
+            .copy_from_slice(&(image_base + u64::from(check_fptr_rva)).to_le_bytes());
+        rdata[0x78..0x80]
+            .copy_from_slice(&(image_base + u64::from(dispatch_fptr_rva)).to_le_bytes());
+        rdata[0x90..0x94].copy_from_slice(&IMAGE_GUARD_CF_INSTRUMENTED.to_le_bytes());
+        b.add_section(
+            ".rdata",
+            0x2000,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            rdata,
+        );
+        b.set_dir(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, 0x2000, 0x94);
+        let raw = b.build();
+
+        let pe = Pe64::from_bytes(raw.clone()).expect("flag-off LoadConfig PE");
+        assert!(!pe.has_guard_cf());
+        assert_eq!(pe.guard_cf_check_fptr_rva, Some(check_fptr_rva));
+        assert_eq!(pe.guard_cf_dispatch_fptr_rva, Some(dispatch_fptr_rva));
+        assert!(pe.has_guard_cf_instrumented());
+
+        // Clear IMAGE_GUARD_CF_INSTRUMENTED bit and verify has_guard_cf_instrumented() reflects it.
+        let mut uninstr = raw;
+        let e_lfanew = u32::from_le_bytes(uninstr[0x3c..0x40].try_into().unwrap()) as usize;
+        let opt = e_lfanew + 24;
+        let opt_size = u16::from_le_bytes(uninstr[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+        let rdata_sec = opt + opt_size + 40;
+        let rdata_raw = u32::from_le_bytes(uninstr[rdata_sec + 20..rdata_sec + 24].try_into().unwrap()) as usize;
+        uninstr[rdata_raw + 0x90..rdata_raw + 0x94].copy_from_slice(&0u32.to_le_bytes());
+        let pe_uninstr = Pe64::from_bytes(uninstr).expect("uninstrumented LoadConfig PE");
+        assert!(!pe_uninstr.has_guard_cf());
+        assert!(!pe_uninstr.has_guard_cf_instrumented());
     }
 }

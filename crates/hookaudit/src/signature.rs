@@ -445,7 +445,7 @@ fn build_masked_prefix(
         let is_near_branch = matches!(
             fc,
             FlowControl::Call | FlowControl::UnconditionalBranch | FlowControl::ConditionalBranch
-        );
+        ) || (fc == FlowControl::XbeginXabortXend && coff.immediate_size() >= 4);
         if is_near_branch && coff.has_immediate() {
             let imm_sz = coff.immediate_size();
             let target_rva = pe.va_to_rva(insn.near_branch_target());

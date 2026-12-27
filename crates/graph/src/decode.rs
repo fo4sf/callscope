@@ -57,7 +57,7 @@ pub(crate) struct RawCallSite {
     pub site_rva: u32,
     pub raw_target_rva: u32,
     pub is_tail: bool,
-    pub direct_import: Option<ResolvedImport>,
+    pub direct_import: Option<Box<ResolvedImport>>,
 }
 
 /// Per-function parallel decode artifact.
@@ -183,7 +183,11 @@ fn scan_chunk_for_leaf_targets(pe: &Pe64, chunks: &[AddrRange], chunk: AddrRange
             _ => {
                 if insn.mnemonic() == Mnemonic::Lea && insn.is_ip_rel_memory_operand() {
                     if let Some(target_rva) = pe.va_to_rva(insn.ip_rel_memory_address()) {
-                        if pe.is_exec_rva(target_rva) && pe.func_containing(target_rva).is_none() {
+                        let is_internal = chunks.iter().any(|c| c.contains(target_rva));
+                        if !is_internal
+                            && pe.is_exec_rva(target_rva)
+                            && pe.func_containing(target_rva).is_none()
+                        {
                             targets.push(target_rva);
                         }
                     }
@@ -300,7 +304,7 @@ fn bound_inferred_leaf(
                         max_internal_target = max_internal_target.max(target_rva);
                     }
 
-                    if !(is_short_internal || is_known_internal) || next_rva > max_internal_target {
+                    if !(is_short_internal || is_known_internal) && next_rva > max_internal_target {
                         break;
                     }
                 } else if next_rva > max_internal_target {
@@ -625,37 +629,183 @@ fn find_nearby_store(
     None
 }
 
-/// Canonical 64-bit GPR parent for simple CFG register tracking.
+/// Canonical 64-bit GPR parent when `reg` itself is a full 64-bit register.
 fn cfg_gpr64(reg: Register) -> Option<Register> {
-    if !reg.is_gpr() {
-        return None;
-    }
-    Some(reg.full_register())
+    (reg.is_gpr() && reg.size() == 8).then_some(reg)
 }
 
-/// For binaries built with Control Flow Guard (`IMAGE_DLLCHARACTERISTICS_GUARD_CF`), trace
-/// `target_reg` backwards within the current basic block (up to 16 instructions) to recover a
-/// preceding `mov target_reg, [vtable_reg + slot_offset]` load (`slot_offset >= 0`, 8-byte aligned).
+fn is_callee_saved_gpr64(reg: Register) -> bool {
+    matches!(
+        reg,
+        Register::RBX
+            | Register::RBP
+            | Register::RSI
+            | Register::RDI
+            | Register::R12
+            | Register::R13
+            | Register::R14
+            | Register::R15
+    )
+}
+
+fn is_param_or_volatile_gpr64(reg: Register) -> bool {
+    matches!(
+        reg,
+        Register::RAX
+            | Register::RCX
+            | Register::RDX
+            | Register::R8
+            | Register::R9
+            | Register::R10
+            | Register::R11
+    )
+}
+
+/// Check whether `vtable_reg` at `load_idx` originates from a 64-bit vtable load
+/// (`mov vtable_reg, [obj + obj_off]` with `obj_off == 0` or positive 8-byte-aligned offset,
+/// or `lea vtable_reg, [rip + ...]`), preventing ordinary stored function pointers
+/// (`mov rax, [rdx+0x10]; jmp rax`) from being misclassified as virtual calls.
+fn has_prior_vtable_load(insns: &[Instruction], load_idx: usize, vtable_reg: Register) -> bool {
+    let mut tracked = match cfg_gpr64(vtable_reg) {
+        Some(r) => r,
+        None => return false,
+    };
+    let mut hit_block_boundary = false;
+
+    for prev in insns[..load_idx].iter().rev() {
+        match prev.flow_control() {
+            FlowControl::Next => {}
+            FlowControl::Call | FlowControl::IndirectCall => {
+                // Volatile registers are clobbered by calls; callee-saved ones may survive.
+                if is_param_or_volatile_gpr64(tracked) {
+                    return false;
+                }
+                continue;
+            }
+            _ => {
+                hit_block_boundary = true;
+                break;
+            }
+        }
+
+        if prev.mnemonic() == Mnemonic::Lea
+            && prev.op_count() >= 2
+            && prev.op_kind(0) == OpKind::Register
+            && cfg_gpr64(prev.op_register(0)) == Some(tracked)
+        {
+            return prev.is_ip_rel_memory_operand();
+        }
+
+        if prev.mnemonic() == Mnemonic::Mov
+            && prev.op_count() >= 2
+            && prev.op_kind(0) == OpKind::Register
+            && cfg_gpr64(prev.op_register(0)) == Some(tracked)
+        {
+            match prev.op_kind(1) {
+                OpKind::Register => {
+                    let Some(src) = cfg_gpr64(prev.op_register(1)) else {
+                        return false;
+                    };
+                    tracked = src;
+                    continue;
+                }
+                OpKind::Memory => {
+                    if prev.is_ip_rel_memory_operand() {
+                        return false;
+                    }
+                    let base = prev.memory_base();
+                    let index = prev.memory_index();
+                    let disp = prev.memory_displacement64() as i64;
+                    return base != Register::None
+                        && index == Register::None
+                        && (disp == 0 || (disp > 0 && disp % 8 == 0));
+                }
+                _ => return false,
+            }
+        }
+
+        // Stop if another instruction overwrites `tracked`.
+        if prev.op_count() >= 1
+            && prev.op_kind(0) == OpKind::Register
+            && prev.op_register(0).is_gpr()
+            && prev.op_register(0).full_register() == tracked
+            && !matches!(prev.mnemonic(), Mnemonic::Cmp | Mnemonic::Test)
+        {
+            return false;
+        }
+    }
+
+    // Preserve loop-hoisted / multi-vcall-per-function CFG vcalls when a callee-saved register
+    // reaches block start without being defined from a parameter/volatile register.
+    if hit_block_boundary && is_callee_saved_gpr64(tracked) {
+        let mut saw_mem_load = false;
+        for prev in insns[..load_idx].iter().rev() {
+            if prev.mnemonic() == Mnemonic::Mov
+                && prev.op_count() >= 2
+                && prev.op_kind(0) == OpKind::Register
+                && cfg_gpr64(prev.op_register(0)) == Some(tracked)
+            {
+                match prev.op_kind(1) {
+                    OpKind::Memory => {
+                        if !prev.is_ip_rel_memory_operand()
+                            && prev.memory_base() != Register::None
+                            && prev.memory_index() == Register::None
+                        {
+                            let disp = prev.memory_displacement64() as i64;
+                            if disp == 0 || (disp > 0 && disp % 8 == 0) {
+                                saw_mem_load = true;
+                            }
+                        }
+                    }
+                    OpKind::Register => {
+                        if let Some(src) = cfg_gpr64(prev.op_register(1)) {
+                            if is_param_or_volatile_gpr64(src) && !saw_mem_load {
+                                return false;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        return saw_mem_load;
+    }
+
+    false
+}
+
+/// Trace `target_reg` backwards within the current basic block (up to 16 instructions) to
+/// recover a preceding 64-bit `mov target_reg, [vtable_reg + slot_offset]` load backed by a
+/// verified prior vtable load into `vtable_reg`.
 ///
-/// Handles both MSVC `/guard:cf` dispatch forms:
+/// Handles MSVC & LLVM `/guard:cf` dispatch forms:
 /// 1. `mov rax, [vtable + off]; call/jmp [rip + __guard_dispatch_icall_fptr]`
-/// 2. `mov rbx, [vtable + off]; mov rcx, rbx; call [rip + __guard_check_icall_fptr]; call rbx`
+/// 2. `mov r11, [rip + __guard_dispatch_icall_fptr]; call/jmp r11` (target in `RAX`)
+/// 3. `mov rbx, [vtable + off]; mov rcx, rbx; call [rip + __guard_check_icall_fptr]; call rbx`
 fn recover_cfg_vtable_slot(
     pe: &Pe64,
     insns: &[Instruction],
     call_idx: usize,
     initial_reg: Register,
+    require_guard_check: bool,
 ) -> Option<(Register, i64)> {
     let mut tracked = cfg_gpr64(initial_reg)?;
+    let mut saw_guard_check = false;
     let start = call_idx.saturating_sub(16);
-    for prev in insns[start..call_idx].iter().rev() {
+    for rev_offset in 0..(call_idx - start) {
+        let prev_idx = call_idx - 1 - rev_offset;
+        let prev = &insns[prev_idx];
         match prev.flow_control() {
             FlowControl::Next => {}
             FlowControl::IndirectCall => {
-                // `__guard_check_icall_fptr` preserves non-volatile & target registers.
+                // `__guard_check_icall_fptr` preserves non-volatile & target registers except R10/R11.
                 if prev.op_kind(0) == OpKind::Memory && prev.is_ip_rel_memory_operand() {
                     let target = pe.va_to_rva(prev.ip_rel_memory_address());
                     if target.is_some() && target == pe.guard_cf_check_fptr_rva {
+                        if matches!(tracked, Register::R10 | Register::R11) {
+                            return None;
+                        }
+                        saw_guard_check = true;
                         continue;
                     }
                 }
@@ -664,8 +814,15 @@ fn recover_cfg_vtable_slot(
             _ => break,
         }
 
-        if prev.mnemonic() == Mnemonic::Mov && prev.op_count() >= 2 && prev.op_kind(0) == OpKind::Register {
+        if prev.mnemonic() == Mnemonic::Mov
+            && prev.op_count() >= 2
+            && prev.op_kind(0) == OpKind::Register
+        {
             let Some(dst) = cfg_gpr64(prev.op_register(0)) else {
+                // Overwriting a narrower sub-register destroys the 64-bit pointer value.
+                if prev.op_register(0).is_gpr() && prev.op_register(0).full_register() == tracked {
+                    return None;
+                }
                 continue;
             };
             if dst != tracked {
@@ -677,6 +834,9 @@ fn recover_cfg_vtable_slot(
                     continue;
                 }
                 OpKind::Memory => {
+                    if require_guard_check && !saw_guard_check {
+                        return None;
+                    }
                     if prev.is_ip_rel_memory_operand() {
                         return None;
                     }
@@ -689,6 +849,7 @@ fn recover_cfg_vtable_slot(
                         && index == Register::None
                         && disp >= 0
                         && disp % 8 == 0
+                        && has_prior_vtable_load(insns, prev_idx, base)
                     {
                         return Some((base, disp));
                     }
@@ -701,7 +862,47 @@ fn recover_cfg_vtable_slot(
         // Stop if another instruction overwrites `tracked`.
         if prev.op_count() >= 1
             && prev.op_kind(0) == OpKind::Register
+            && prev.op_register(0).is_gpr()
+            && prev.op_register(0).full_register() == tracked
+            && !matches!(prev.mnemonic(), Mnemonic::Cmp | Mnemonic::Test)
+        {
+            return None;
+        }
+    }
+    None
+}
+
+/// Detect LLVM/clang-cl indirect CFG dispatch: `mov reg, [rip + __guard_dispatch_icall_fptr]; call/jmp reg`.
+fn is_loaded_guard_cf_dispatch_reg(
+    pe: &Pe64,
+    insns: &[Instruction],
+    call_idx: usize,
+    reg: Register,
+) -> Option<u32> {
+    let dispatch_rva = pe.guard_cf_dispatch_fptr_rva?;
+    let tracked = cfg_gpr64(reg)?;
+    let start = call_idx.saturating_sub(8);
+    for prev in insns[start..call_idx].iter().rev() {
+        if prev.flow_control() != FlowControl::Next {
+            break;
+        }
+        if prev.mnemonic() == Mnemonic::Mov
+            && prev.op_count() >= 2
+            && prev.op_kind(0) == OpKind::Register
+            && prev.op_kind(1) == OpKind::Memory
             && cfg_gpr64(prev.op_register(0)) == Some(tracked)
+        {
+            if prev.is_ip_rel_memory_operand()
+                && pe.va_to_rva(prev.ip_rel_memory_address()) == Some(dispatch_rva)
+            {
+                return Some(dispatch_rva);
+            }
+            return None;
+        }
+        if prev.op_count() >= 1
+            && prev.op_kind(0) == OpKind::Register
+            && prev.op_register(0).is_gpr()
+            && prev.op_register(0).full_register() == tracked
             && !matches!(prev.mnemonic(), Mnemonic::Cmp | Mnemonic::Test)
         {
             return None;
@@ -724,9 +925,27 @@ fn classify_indirect_site(
     match insn.op_kind(0) {
         OpKind::Register => {
             let reg = insn.op_register(0);
-            if pe.has_guard_cf() {
+            if pe.guard_cf_dispatch_fptr_rva.is_some() {
+                if let Some(dispatch_rva) = is_loaded_guard_cf_dispatch_reg(pe, insns, insn_idx, reg)
+                {
+                    if let Some((vtable_reg, slot_off)) =
+                        recover_cfg_vtable_slot(pe, insns, insn_idx, Register::RAX, false)
+                    {
+                        return IndirectCallSite {
+                            caller_rva,
+                            site_rva,
+                            kind: IndirectKind::VtableSlot,
+                            base_reg: Some(register_name(vtable_reg)),
+                            slot_offset: Some(slot_off),
+                            rip_target: Some(dispatch_rva),
+                            is_tail,
+                        };
+                    }
+                }
+            }
+            if pe.guard_cf_check_fptr_rva.is_some() {
                 if let Some((vtable_reg, slot_off)) =
-                    recover_cfg_vtable_slot(pe, insns, insn_idx, reg)
+                    recover_cfg_vtable_slot(pe, insns, insn_idx, reg, true)
                 {
                     return IndirectCallSite {
                         caller_rva,
@@ -754,7 +973,7 @@ fn classify_indirect_site(
                 let rip_target = pe.va_to_rva(insn.ip_rel_memory_address());
                 if rip_target.is_some() && rip_target == pe.guard_cf_dispatch_fptr_rva {
                     if let Some((vtable_reg, slot_off)) =
-                        recover_cfg_vtable_slot(pe, insns, insn_idx, Register::RAX)
+                        recover_cfg_vtable_slot(pe, insns, insn_idx, Register::RAX, false)
                     {
                         return IndirectCallSite {
                             caller_rva,
@@ -932,7 +1151,7 @@ pub(crate) fn decode_function(
                                     site_rva,
                                     raw_target_rva: target_rva,
                                     is_tail,
-                                    direct_import: Some(resolved_import_from(imp)),
+                                    direct_import: Some(Box::new(resolved_import_from(imp))),
                                 });
                                 continue;
                             }
@@ -996,7 +1215,7 @@ pub(crate) fn decode_function(
                                 is_lea,
                                 is_write,
                                 dest_reg,
-                                stored_to,
+                                stored_to: stored_to.map(Box::new),
                             });
                         }
                     }
@@ -1174,7 +1393,7 @@ pub(crate) fn finalize_call_edge(
                 CallKind::ImportCall
             },
             via_thunk: true,
-            import: Some(imp.clone()),
+            import: Some(Box::new(imp.clone())),
         },
         _ => {
             if let Some(imp) = check_inline_iat_stub(pe, raw.raw_target_rva) {
@@ -1189,7 +1408,7 @@ pub(crate) fn finalize_call_edge(
                         CallKind::ImportCall
                     },
                     via_thunk: true,
-                    import: Some(imp),
+                    import: Some(Box::new(imp)),
                 };
             }
             CallEdge {

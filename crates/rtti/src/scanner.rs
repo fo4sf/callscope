@@ -412,7 +412,12 @@ fn scan_vtables(
 /// if the exact same non-trivial function pointer occupies `>= 2` distinct slot indices in a
 /// base class vtable, and a derived class overrides those slots to distinct targets, flag it
 /// as `is_pure_stub`.
-fn refine_shared_purecall_stubs(pe: &Pe64, classes: &mut [ClassInfo], vtables: &mut [VtableInfo]) {
+fn refine_shared_purecall_stubs(
+    pe: &Pe64,
+    graph: &CallGraph,
+    classes: &mut [ClassInfo],
+    vtables: &mut [VtableInfo],
+) {
     let mut derived_by_mangled: HashMap<&str, Vec<usize>> = HashMap::with_capacity(classes.len());
     for (idx, other) in classes.iter().enumerate() {
         for base in other.bases.iter().skip(1) {
@@ -454,7 +459,10 @@ fn refine_shared_purecall_stubs(pe: &Pe64, classes: &mut [ClassInfo], vtables: &
             }
 
             for (func_rva, indices) in slots_by_func {
-                if indices.len() < 2 || thunk::is_trivial_const_return_stub(pe, func_rva) {
+                if indices.len() < 2
+                    || thunk::is_trivial_const_return_stub(pe, func_rva)
+                    || func_contains_return(pe, graph, func_rva)
+                {
                     continue;
                 }
                 // Check if any derived class overrides these slots to distinct implementations.
@@ -524,6 +532,38 @@ fn refine_shared_purecall_stubs(pe: &Pe64, classes: &mut [ClassInfo], vtables: &
     }
 }
 
+fn func_contains_return(pe: &Pe64, graph: &CallGraph, func_rva: u32) -> bool {
+    let Some(func) = graph.func(func_rva) else {
+        return false;
+    };
+    let Some(&chunk) = func.chunks.first() else {
+        return false;
+    };
+    let max_len = (chunk.len() as usize).min(256);
+    let Some(bytes) = pe.slice_rva(chunk.start, max_len) else {
+        return false;
+    };
+    let mut decoder = iced_x86::Decoder::with_ip(
+        64,
+        bytes,
+        pe.rva_to_va(chunk.start),
+        iced_x86::DecoderOptions::NONE,
+    );
+    let mut insn = iced_x86::Instruction::default();
+    let mut count = 0usize;
+    while decoder.can_decode() && count < 64 {
+        decoder.decode_out(&mut insn);
+        if insn.is_invalid() {
+            break;
+        }
+        if insn.flow_control() == iced_x86::FlowControl::Return {
+            return true;
+        }
+        count += 1;
+    }
+    false
+}
+
 #[inline]
 fn is_deallocator_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -573,10 +613,18 @@ fn map_ctors_and_dtors(pe: &Pe64, graph: &CallGraph, classes: &mut [ClassInfo]) 
         for vt in &cls.vtables {
             for xref in graph.xrefs_to(vt.vtable_rva) {
                 if xref.is_lea {
+                    // Reject stack-local temporaries (`[rsp+off]`) and embedded member fields
+                    // whose store offset does not match this vtable's `subobject_offset`.
+                    let is_valid_obj_store = xref.stored_to.as_deref().is_some_and(|st| {
+                        st.base_reg != "rsp" && st.offset == vt.subobject_offset as i64
+                    });
+                    if xref.stored_to.is_some() && !is_valid_obj_store {
+                        continue;
+                    }
                     refs_by_func.entry(xref.func_rva).or_default().push((
                         cls_idx,
                         xref.site_rva,
-                        xref.stored_to.is_some(),
+                        is_valid_obj_store,
                     ));
                 }
             }
@@ -621,6 +669,7 @@ fn map_ctors_and_dtors(pe: &Pe64, graph: &CallGraph, classes: &mut [ClassInfo]) 
         let present_classes: Vec<usize> = class_spans.keys().copied().collect();
         let mut suppressed_bases: HashSet<usize> = HashSet::new();
         let mut ordered_as_dtor: HashSet<usize> = HashSet::new();
+        let mut ordered_as_ctor: HashSet<usize> = HashSet::new();
 
         for &d_idx in &present_classes {
             let (d_min, d_max) = class_spans[&d_idx];
@@ -631,6 +680,9 @@ fn map_ctors_and_dtors(pe: &Pe64, graph: &CallGraph, classes: &mut [ClassInfo]) 
                     if d_min < b_max && d_max < b_max {
                         // Derived vtable installed BEFORE base vtable -> destructor!
                         ordered_as_dtor.insert(d_idx);
+                    } else if b_max < d_min {
+                        // Base vtable installed BEFORE derived vtable -> constructor!
+                        ordered_as_ctor.insert(d_idx);
                     }
                     let _ = b_min;
                 }
@@ -640,7 +692,8 @@ fn map_ctors_and_dtors(pe: &Pe64, graph: &CallGraph, classes: &mut [ClassInfo]) 
         // Additional function-level destructor heuristics:
         // - function is itself a virtual method in a vtable (constructors can never be virtual!)
         // - function export name indicates a destructor
-        // - function calls a deallocator import (`free` / `operator delete` / `HeapFree`)
+        // - function calls a deallocator import (`free` / `operator delete` / `HeapFree`),
+        //   unless explicit base->derived vtable ordering proves it is a constructor.
         let in_vtable = all_vtable_slot_funcs.contains(&func_rva);
         let export_is_dtor = pe
             .export_names_at(func_rva)
@@ -648,7 +701,7 @@ fn map_ctors_and_dtors(pe: &Pe64, graph: &CallGraph, classes: &mut [ClassInfo]) 
             .any(is_dtor_export_name);
         let calls_deallocator = graph.calls_from(func_rva).into_iter().any(|edge| {
             edge.import
-                .as_ref()
+                .as_deref()
                 .and_then(|imp| imp.name.as_deref())
                 .is_some_and(is_deallocator_name)
         });
@@ -660,7 +713,7 @@ fn map_ctors_and_dtors(pe: &Pe64, graph: &CallGraph, classes: &mut [ClassInfo]) 
             let is_dtor = ordered_as_dtor.contains(&cls_idx)
                 || in_vtable
                 || export_is_dtor
-                || calls_deallocator;
+                || (calls_deallocator && !ordered_as_ctor.contains(&cls_idx));
             if is_dtor {
                 classes[cls_idx].dtors.push(func_rva);
             } else {
@@ -817,7 +870,7 @@ pub(crate) fn scan_rtti(pe: &Pe64, graph: &CallGraph) -> (Vec<ClassInfo>, Vec<Vt
     });
 
     // Refine custom shared pure-virtual stubs once derived hierarchies are known.
-    refine_shared_purecall_stubs(pe, &mut classes, &mut vtables);
+    refine_shared_purecall_stubs(pe, graph, &mut classes, &mut vtables);
 
     // Map constructors & destructors via vtable-store cross-references.
     map_ctors_and_dtors(pe, graph, &mut classes);

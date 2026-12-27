@@ -1238,7 +1238,7 @@ fn verify_class_contract(
         }
 
         if let Some(exp_delta) = sc.expect_adjustor_delta {
-            if slot.adjustor_delta != Some(exp_delta) {
+            if slot.adjustor_delta.unwrap_or(0) != exp_delta {
                 slot_failed = true;
                 checks.push(ContractCheckResult::fail(
                     format!("{prefix}:adjustor"),

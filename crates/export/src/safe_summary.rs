@@ -331,6 +331,7 @@ fn id_kind_name(kind: IdKind) -> &'static str {
 
 fn addrlib_format_name(fmt: AddrLibFormat) -> &'static str {
     match fmt {
+        AddrLibFormat::V1 => "V1",
         AddrLibFormat::V2 => "V2",
         AddrLibFormat::V5 => "V5",
     }
@@ -1251,6 +1252,22 @@ fn leak_rules() -> &'static [LeakRule] {
                 )
                 .expect("valid re_tool regex"),
             },
+            LeakRule {
+                code: "LEAK_HARD:masm_hex",
+                regex: Regex::new(r"\b0*[0-9][0-9a-fA-F]{3,}[hH]\b").expect("valid masm_hex regex"),
+            },
+            LeakRule {
+                code: "LEAK_HARD:escaped_hex_bytes",
+                regex: Regex::new(r"(?:\\x[0-9a-fA-F]{2}){3,}")
+                    .expect("valid escaped_hex_bytes regex"),
+            },
+            LeakRule {
+                code: "LEAK_HARD:att_reg",
+                regex: Regex::new(
+                    r"(?:^|[^0-9A-Za-z_])%(?:r(?:ax|bx|cx|dx|si|di|bp|sp|ip|8|9|1[0-5])|e(?:ax|bx|cx|dx|si|di|bp|sp))\b",
+                )
+                .expect("valid att_reg regex"),
+            },
         ]
     })
 }
@@ -1258,15 +1275,15 @@ fn leak_rules() -> &'static [LeakRule] {
 fn ident_with_underscore_regex() -> &'static Regex {
     static IDENT_RE: OnceLock<Regex> = OnceLock::new();
     IDENT_RE.get_or_init(|| {
-        Regex::new(r"[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+")
+        Regex::new(r"[A-Za-z][A-Za-z0-9]*(?:_+[A-Za-z0-9]+)+")
             .expect("valid ident_with_underscore regex")
     })
 }
 
 fn check_underscored_hex_ident(ident: &str, hits: &mut Vec<String>) {
     const DISASM_AUTO_PREFIXES: &[&str] = &[
-        "vftable", "qword", "dword", "stru", "vtbl", "word", "byte", "sub", "loc", "off", "unk",
-        "fun", "dat", "lab", "ptr", "ext",
+        "vftable", "xmmword", "nullsub", "qword", "dword", "stru", "vtbl", "word", "byte", "sub",
+        "loc", "off", "unk", "fun", "fcn", "dat", "lab", "ptr", "ext",
     ];
     const HOOK_EXACT_PREFIXES: &[&str] = &[
         "hook",
@@ -1301,7 +1318,7 @@ fn check_underscored_hex_ident(ident: &str, hits: &mut Vec<String>) {
     ];
     const HOOK_CAMEL_SUFFIXES: &[&str] = &["Patch", "Fn", "Sym", "Rva", "Va"];
 
-    let parts: Vec<&str> = ident.split('_').collect();
+    let parts: Vec<&str> = ident.split('_').filter(|s| !s.is_empty()).collect();
     for pair in parts.windows(2) {
         let prev = pair[0];
         let seg = pair[1];

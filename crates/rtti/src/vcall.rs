@@ -234,6 +234,17 @@ pub(crate) fn find_corresponding_vtable<'a>(
         }
     }
 
+    if let Some(base_entry) = cls
+        .bases
+        .iter()
+        .skip(1)
+        .find(|b| b.mangled_name == root.mangled_name)
+    {
+        if base_entry.pmd.pdisp >= 0 || base_entry.pmd.mdisp != 0 {
+            return None;
+        }
+    }
+
     cls.vtables
         .iter()
         .find(|v| v.subobject_offset == root_subobject_offset)
@@ -267,6 +278,18 @@ enum AbsVal {
     MultiInstance(Vec<(usize, u32)>),
     /// Union of multiple possible vtable pointers across converging control-flow paths.
     MultiVptr(Vec<(usize, u32)>),
+    /// Loaded virtual method function pointer from `[vptr + slot_offset]`.
+    SlotFnPtr {
+        class_idx: usize,
+        subobject_offset: u32,
+        slot_offset: u32,
+        exact: bool,
+    },
+    /// Union of multiple loaded virtual method function pointers from the same `slot_offset`.
+    MultiSlotFnPtr {
+        entries: Vec<(usize, u32)>,
+        slot_offset: u32,
+    },
 }
 
 impl AbsVal {
@@ -314,6 +337,89 @@ impl AbsVal {
                 v.sort_unstable();
                 v.dedup();
                 Some(AbsVal::MultiVptr(v))
+            }
+            (
+                AbsVal::SlotFnPtr {
+                    class_idx: c1,
+                    subobject_offset: o1,
+                    slot_offset: s1,
+                    ..
+                },
+                AbsVal::SlotFnPtr {
+                    class_idx: c2,
+                    subobject_offset: o2,
+                    slot_offset: s2,
+                    ..
+                },
+            ) if s1 == s2 => {
+                if c1 == c2 && o1 == o2 {
+                    Some(AbsVal::SlotFnPtr {
+                        class_idx: *c1,
+                        subobject_offset: *o1,
+                        slot_offset: *s1,
+                        exact: false,
+                    })
+                } else {
+                    let mut v = vec![(*c1, *o1), (*c2, *o2)];
+                    v.sort_unstable();
+                    v.dedup();
+                    Some(AbsVal::MultiSlotFnPtr {
+                        entries: v,
+                        slot_offset: *s1,
+                    })
+                }
+            }
+            (
+                AbsVal::MultiSlotFnPtr {
+                    entries,
+                    slot_offset: s1,
+                },
+                AbsVal::SlotFnPtr {
+                    class_idx,
+                    subobject_offset,
+                    slot_offset: s2,
+                    ..
+                },
+            )
+            | (
+                AbsVal::SlotFnPtr {
+                    class_idx,
+                    subobject_offset,
+                    slot_offset: s2,
+                    ..
+                },
+                AbsVal::MultiSlotFnPtr {
+                    entries,
+                    slot_offset: s1,
+                },
+            ) if s1 == s2 => {
+                let mut v = entries.clone();
+                v.push((*class_idx, *subobject_offset));
+                v.sort_unstable();
+                v.dedup();
+                Some(AbsVal::MultiSlotFnPtr {
+                    entries: v,
+                    slot_offset: *s1,
+                })
+            }
+            (
+                AbsVal::MultiSlotFnPtr {
+                    entries: e1,
+                    slot_offset: s1,
+                },
+                AbsVal::MultiSlotFnPtr {
+                    entries: e2,
+                    slot_offset: s2,
+                },
+            ) if s1 == s2 => {
+                let mut v = e1.clone();
+                v.extend_from_slice(e2);
+                v.sort_unstable();
+                v.dedup();
+                Some(AbsVal::MultiSlotFnPtr {
+                    entries: v,
+                    slot_offset: *s1,
+                })
             }
             (
                 AbsVal::Instance {
@@ -420,22 +526,29 @@ impl AbstractState {
     }
 
     fn shift_stack(&mut self, delta: i64) {
-        if delta == 0 || self.stack.is_empty() {
+        if delta == 0 {
             return;
         }
-        let old = std::mem::take(&mut self.stack);
-        for (off, val) in old {
-            if let Some(new_off) = off.checked_add(delta) {
-                self.stack.insert(new_off, val);
-            }
-        }
-        for val in self.regs.values_mut() {
-            if let AbsVal::StackAddr { rsp_offset, .. } = val {
-                if let Some(new_off) = rsp_offset.checked_add(delta) {
-                    *rsp_offset = new_off;
+        if !self.stack.is_empty() {
+            let old = std::mem::take(&mut self.stack);
+            for (off, val) in old {
+                if let Some(new_off) = off.checked_add(delta) {
+                    self.stack.insert(new_off, val);
                 }
             }
         }
+        self.regs.retain(|_, val| {
+            if let AbsVal::StackAddr { rsp_offset, .. } = val {
+                if let Some(new_off) = rsp_offset.checked_add(delta) {
+                    *rsp_offset = new_off;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                true
+            }
+        });
     }
 
     fn upgrade_alias(&mut self, token: u32, replacement: &AbsVal) {
@@ -603,7 +716,7 @@ impl<'a> ResolveCtx<'a> {
     fn analyze_function_vcalls(
         &self,
         func_rva: u32,
-        target_sites: &HashSet<u32>,
+        target_sites: &HashMap<u32, (bool, Option<u32>)>,
     ) -> HashMap<u32, AbsVal> {
         let Some(func) = self.graph.func(func_rva) else {
             return HashMap::new();
@@ -623,6 +736,7 @@ impl<'a> ResolveCtx<'a> {
             return HashMap::new();
         }
         let block_at = |rva: u32| blocks.binary_search_by_key(&rva, |b| b.start).ok();
+        let entry_idx = block_at(func_rva).unwrap_or(0);
 
         // Initial entry state:
         // - If `func_rva` is a known virtual method of class `C`, `rcx` starts as non-exact `Instance`.
@@ -642,11 +756,11 @@ impl<'a> ResolveCtx<'a> {
         }
 
         let mut in_states: HashMap<usize, AbstractState> = HashMap::new();
-        in_states.insert(0, entry_state);
+        in_states.insert(entry_idx, entry_state);
         let mut insns: Vec<(u32, Instruction)> = Vec::new();
 
         let mut worklist: VecDeque<usize> = VecDeque::new();
-        worklist.push_back(0);
+        worklist.push_back(entry_idx);
         let mut visits = 0usize;
         let mut next_alias_id: u32 = 16;
 
@@ -664,15 +778,47 @@ impl<'a> ResolveCtx<'a> {
 
             for &(rva, ref insn) in &insns {
                 // Record abstract value at any queried `VtableSlot` site BEFORE stepping the call.
-                if target_sites.contains(&rva) {
-                    let base = if insn.op_kind(0) == OpKind::Register {
+                if let Some(&(is_cfg, expected_slot)) = target_sites.get(&rva) {
+                    let is_reg_or_cfg = is_cfg || insn.op_kind(0) == OpKind::Register;
+                    let base = if is_cfg {
+                        Register::RAX
+                    } else if insn.op_kind(0) == OpKind::Register {
                         insn.op_register(0).full_register()
                     } else if insn.is_ip_rel_memory_operand() {
                         Register::RAX
                     } else {
                         insn.memory_base().full_register()
                     };
-                    let val = state.regs.get(&base).cloned();
+                    let val = state.regs.get(&base).and_then(|raw| {
+                        if is_reg_or_cfg {
+                            match raw {
+                                AbsVal::SlotFnPtr {
+                                    class_idx,
+                                    subobject_offset,
+                                    slot_offset,
+                                    exact,
+                                } if expected_slot.is_none_or(|s| s == *slot_offset) => {
+                                    Some(AbsVal::Vptr {
+                                        class_idx: *class_idx,
+                                        subobject_offset: *subobject_offset,
+                                        exact: *exact,
+                                    })
+                                }
+                                AbsVal::MultiSlotFnPtr {
+                                    entries,
+                                    slot_offset,
+                                } if expected_slot.is_none_or(|s| s == *slot_offset) => {
+                                    Some(AbsVal::MultiVptr(entries.clone()))
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            match raw {
+                                AbsVal::Vptr { .. } | AbsVal::MultiVptr(_) => Some(raw.clone()),
+                                _ => None,
+                            }
+                        }
+                    });
                     observed_at_site
                         .entry(rva)
                         .and_modify(|prev| {
@@ -692,6 +838,10 @@ impl<'a> ResolveCtx<'a> {
                 continue;
             };
             let mut succs: Vec<usize> = Vec::new();
+            let fallthrough_next = || {
+                (b_idx + 1 < blocks.len() && blocks[b_idx + 1].start == blocks[b_idx].end)
+                    .then_some(b_idx + 1)
+            };
             match last_insn.flow_control() {
                 FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception => {}
                 FlowControl::UnconditionalBranch => {
@@ -707,13 +857,13 @@ impl<'a> ResolveCtx<'a> {
                             succs.push(sb);
                         }
                     }
-                    if b_idx + 1 < blocks.len() {
-                        succs.push(b_idx + 1);
+                    if let Some(nb) = fallthrough_next() {
+                        succs.push(nb);
                     }
                 }
                 _ => {
-                    if b_idx + 1 < blocks.len() {
-                        succs.push(b_idx + 1);
+                    if let Some(nb) = fallthrough_next() {
+                        succs.push(nb);
                     }
                 }
             }
@@ -895,10 +1045,12 @@ impl<'a> ResolveCtx<'a> {
                 return;
             }
             FlowControl::IndirectCall => {
-                // `__guard_check_icall_fptr` preserves all registers under the x64 CFG ABI.
+                // `__guard_check_icall_fptr` preserves all registers except R10/R11 under x64 CFG.
                 if insn.op_kind(0) == OpKind::Memory && insn.is_ip_rel_memory_operand() {
                     let target = self.pe.va_to_rva(insn.ip_rel_memory_address());
                     if target.is_some() && target == self.pe.guard_cf_check_fptr_rva {
+                        state.regs.remove(&Register::R10);
+                        state.regs.remove(&Register::R11);
                         return;
                     }
                 }
@@ -1043,10 +1195,16 @@ impl<'a> ResolveCtx<'a> {
             match (insn.op_kind(0), insn.op_kind(1)) {
                 // `mov dst, src`
                 (OpKind::Register, OpKind::Register) => {
-                    let dst = insn.op_register(0).full_register();
-                    let src = insn.op_register(1).full_register();
-                    if let Some(val) = state.regs.get(&src).cloned() {
-                        state.regs.insert(dst, val);
+                    let dst_reg = insn.op_register(0);
+                    let src_reg = insn.op_register(1);
+                    let dst = dst_reg.full_register();
+                    let src = src_reg.full_register();
+                    if dst_reg.size() == 8 && src_reg.size() == 8 {
+                        if let Some(val) = state.regs.get(&src).cloned() {
+                            state.regs.insert(dst, val);
+                        } else {
+                            state.regs.remove(&dst);
+                        }
                     } else {
                         state.regs.remove(&dst);
                     }
@@ -1108,7 +1266,12 @@ impl<'a> ResolveCtx<'a> {
                 }
                 // `mov dst, [mem]`
                 (OpKind::Register, OpKind::Memory) => {
-                    let dst = insn.op_register(0).full_register();
+                    let dst_reg = insn.op_register(0);
+                    let dst = dst_reg.full_register();
+                    if dst_reg.size() != 8 {
+                        state.regs.remove(&dst);
+                        return;
+                    }
                     let base = insn.memory_base().full_register();
                     let index = insn.memory_index();
                     let disp = insn.memory_displacement64() as i64;
@@ -1167,22 +1330,31 @@ impl<'a> ResolveCtx<'a> {
                                 class_idx,
                                 subobject_offset,
                                 exact,
-                            }) if self.pe.has_guard_cf() && disp >= 0 && disp % 8 == 0 => {
-                                state.regs.insert(
-                                    dst,
-                                    AbsVal::Vptr {
-                                        class_idx,
-                                        subobject_offset,
-                                        exact,
-                                    },
-                                );
-                                return;
+                            }) if disp >= 0 && disp % 8 == 0 => {
+                                if let Ok(slot_offset) = u32::try_from(disp) {
+                                    state.regs.insert(
+                                        dst,
+                                        AbsVal::SlotFnPtr {
+                                            class_idx,
+                                            subobject_offset,
+                                            slot_offset,
+                                            exact,
+                                        },
+                                    );
+                                    return;
+                                }
                             }
-                            Some(AbsVal::MultiVptr(list))
-                                if self.pe.has_guard_cf() && disp >= 0 && disp % 8 == 0 =>
-                            {
-                                state.regs.insert(dst, AbsVal::MultiVptr(list));
-                                return;
+                            Some(AbsVal::MultiVptr(list)) if disp >= 0 && disp % 8 == 0 => {
+                                if let Ok(slot_offset) = u32::try_from(disp) {
+                                    state.regs.insert(
+                                        dst,
+                                        AbsVal::MultiSlotFnPtr {
+                                            entries: list,
+                                            slot_offset,
+                                        },
+                                    );
+                                    return;
+                                }
                             }
                             _ => {}
                         }
@@ -1906,8 +2078,14 @@ pub(crate) fn resolve_vcalls_with_limit(
             if limit_error.get().is_some() {
                 return Vec::new();
             }
-            let target_set: HashSet<u32> = sites.iter().map(|s| s.site_rva).collect();
-            let observed = ctx.analyze_function_vcalls(*caller_rva, &target_set);
+            let target_sites: HashMap<u32, (bool, Option<u32>)> = sites
+                .iter()
+                .map(|s| {
+                    let slot = s.slot_offset.and_then(|o| u32::try_from(o).ok());
+                    (s.site_rva, (s.rip_target.is_some(), slot))
+                })
+                .collect();
+            let observed = ctx.analyze_function_vcalls(*caller_rva, &target_sites);
             let hints = ctx.function_local_class_hints(*caller_rva);
             sites
                 .iter()

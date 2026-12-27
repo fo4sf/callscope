@@ -632,7 +632,7 @@ pub fn merge_trace(
             provenance: prov,
             static_kind: Some(prov),
             indirect_kind: None,
-            import: ce.import.clone(),
+            import: ce.import.as_deref().cloned(),
             dynamic_count: 0,
             dynamic_kinds: Vec::new(),
             static_rtti_classes: Vec::new(),
