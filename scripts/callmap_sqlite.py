@@ -482,7 +482,7 @@ _OPTIONAL_META_KEYS = (
 class _JsonStreamReader:
     """One-value-at-a-time JSON reader over a bounded text buffer.
 
-    shortcut: a single value (one array element, one summary object) is
+    A single value (one array element, one summary object) is
     materialised via `json.JSONDecoder.raw_decode`; only top-level
     arrays/objects are streamed element-by-element, so peak memory is
     one element plus one read chunk instead of the whole bundle.
@@ -494,22 +494,37 @@ class _JsonStreamReader:
         self._decoder = json.JSONDecoder()
         self._utf8 = codecs.getincrementaldecoder("utf-8")()
         self._buf = ""
+        self._parts: list[str] = []
         self._pos = 0
         self._eof = False
 
-    def _fill(self) -> bool:
+    def _fill(self, size: int | None = None) -> bool:
+        """Read up to `size` bytes into pending fragments (joined once)."""
         if self._eof:
             return False
-        data = self._fh.read(self._chunk_size)
-        if data:
-            self._buf += self._utf8.decode(data)
+        remaining = self._chunk_size if size is None else max(1, int(size))
+        got = False
+        while remaining > 0:
+            data = self._fh.read(remaining)
+            if not data:
+                break
+            self._parts.append(self._utf8.decode(data))
+            got = True
+            remaining -= len(data)
+        if got:
             return True
-        self._buf += self._utf8.decode(b"", final=True)
+        tail = self._utf8.decode(b"", final=True)
+        if tail:
+            self._parts.append(tail)
         self._eof = True
         return False
 
-    def _compact(self) -> None:
-        if self._pos:
+    def _materialize(self) -> None:
+        if self._parts:
+            self._buf = self._buf[self._pos :] + "".join(self._parts)
+            self._pos = 0
+            self._parts = []
+        elif self._pos:
             self._buf = self._buf[self._pos :]
             self._pos = 0
 
@@ -524,9 +539,11 @@ class _JsonStreamReader:
                 if c not in " \t\n\r":
                     return c
                 self._pos += 1
+            if self._parts:
+                self._materialize()
+                continue
             if self._eof:
                 return None
-            self._compact()
             self._fill()
 
     def expect(self, char: str) -> None:
@@ -543,26 +560,35 @@ class _JsonStreamReader:
     def parse_value(self) -> Any:
         self.peek()
         if self._pos >= _STREAM_CHUNK_SIZE:
-            self._compact()
+            self._materialize()
+        # Read size doubles after each incomplete attempt (reset per value),
+        # so re-decode attempts and buffer joins form a geometric series:
+        # total work stays linear in the size of this one value, and an early
+        # syntax error reaches EOF in O(log n) attempts instead of O(n).
+        want = self._chunk_size
         while True:
-            if self._pos >= len(self._buf):
+            if self._pos >= len(self._buf) and not self._parts:
                 if self._eof:
                     # Raises the proper JSONDecodeError for truncated input.
                     self._decoder.raw_decode(self._buf, self._pos)
-                self._compact()
-                self._fill()
+                self._fill(want)
+                want *= 2
                 continue
+            if self._parts:
+                self._materialize()
             try:
                 obj, end = self._decoder.raw_decode(self._buf, self._pos)
             except json.JSONDecodeError:
                 if self._eof:
                     raise
-                self._fill()
+                self._fill(want)
+                want *= 2
                 continue
-            if end == len(self._buf) and not self._eof and self._buf[end - 1] not in '"]}':
+            if end == len(self._buf) and not self._parts and not self._eof and self._buf[end - 1] not in '"]}':
                 # A number/true/false/null ending exactly at the buffer end
                 # may continue in the next chunk; re-read with lookahead.
-                self._fill()
+                self._fill(want)
+                want *= 2
                 continue
             self._pos = end
             return obj
@@ -709,6 +735,41 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
                 ))
                 counters["vtable_slots"] += 1
 
+        _FUNC_SQL = """
+            INSERT INTO functions(
+                primary_rva, name, display_name, primary_end, chunk_count, chunks_json,
+                size_bytes, insn_count, is_leaf_inferred, is_thunk, has_cold_chunks,
+                icf_group_id, prolog_size, stack_alloc_bytes, has_ehandler, eh_kind,
+                callers_count, callees_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        _EDGE_SQL = """
+            INSERT INTO call_edges(
+                caller_rva, site_rva, raw_target_rva, callee_rva, kind, via_thunk,
+                import_iat_rva, import_dll, import_name, import_ordinal, import_display
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        _IND_SQL = """
+            INSERT INTO indirect_calls(
+                caller_rva, site_rva, kind, base_reg, slot_offset, rip_target, is_tail
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """
+        _CLASS_SQL = """
+            INSERT OR REPLACE INTO classes(
+                demangled_name, mangled_name, type_descriptor_rva, hierarchy_rva,
+                attributes, has_multiple_inheritance, has_virtual_inheritance,
+                direct_bases_json, derived_classes_json, bases_json,
+                ctors_json, dtors_json, vtable_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        _VCALL_SQL = """
+            INSERT OR REPLACE INTO vcall_resolutions(
+                site_rva, caller_rva, slot_offset, slot_index, base_reg,
+                is_tail, confidence, narrowed_class, narrowed_classes_json,
+                narrowed_roots_json, candidate_count, candidates_truncated, candidates_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+
         _VT_SQL = """
             INSERT OR REPLACE INTO vtables(
                 vtable_rva, class_name, mangled_class_name, col_rva,
@@ -725,8 +786,8 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
 
         def _replay_fallback_vtables() -> None:
             # Top-level vtables was empty: fall back to classes[*].vtables,
-            # spilled to disk while streaming classes (shortcut: spill file is
-            # only replayed when needed, deleted/discarded otherwise).
+            # spilled to disk while streaming classes (the spill file is
+            # only replayed when needed, discarded otherwise).
             nonlocal spill_vtables
             if spill_vtables is None:
                 return
@@ -807,6 +868,8 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
                 while True:
                     key = reader.parse_key()
                     reader.expect(":")
+                    if key in seen:
+                        raise ValueError(f"duplicate top-level key in callmap.v1 bundle: {key!r}")
                     seen.add(key)
 
                     if key == "schema":
@@ -890,26 +953,12 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
                                     string_rows.append((primary_rva, s_str, s_str.lower()))
                                     counters["strings"] += 1
                                 if len(func_rows) >= _BATCH_SIZE:
-                                    _flush("""
-                                        INSERT INTO functions(
-                                            primary_rva, name, display_name, primary_end, chunk_count, chunks_json,
-                                            size_bytes, insn_count, is_leaf_inferred, is_thunk, has_cold_chunks,
-                                            icf_group_id, prolog_size, stack_alloc_bytes, has_ehandler, eh_kind,
-                                            callers_count, callees_count
-                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    """, func_rows)
+                                    _flush(_FUNC_SQL, func_rows)
                                 if len(string_rows) >= _BATCH_SIZE:
                                     _flush("INSERT INTO strings(func_rva, value, value_lower) VALUES (?, ?, ?)", string_rows)
                                 if reader.sep_or_end("]"):
                                     break
-                        _flush("""
-                            INSERT INTO functions(
-                                primary_rva, name, display_name, primary_end, chunk_count, chunks_json,
-                                size_bytes, insn_count, is_leaf_inferred, is_thunk, has_cold_chunks,
-                                icf_group_id, prolog_size, stack_alloc_bytes, has_ehandler, eh_kind,
-                                callers_count, callees_count
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, func_rows)
+                        _flush(_FUNC_SQL, func_rows)
                         _flush("INSERT INTO strings(func_rva, value, value_lower) VALUES (?, ?, ?)", string_rows)
                     elif key == "call_edges":
                         edge_rows: list[tuple[Any, ...]] = []
@@ -930,20 +979,10 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
                                 ))
                                 counters["call_edges"] += 1
                                 if len(edge_rows) >= _BATCH_SIZE:
-                                    _flush("""
-                                        INSERT INTO call_edges(
-                                            caller_rva, site_rva, raw_target_rva, callee_rva, kind, via_thunk,
-                                            import_iat_rva, import_dll, import_name, import_ordinal, import_display
-                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    """, edge_rows)
+                                    _flush(_EDGE_SQL, edge_rows)
                                 if reader.sep_or_end("]"):
                                     break
-                        _flush("""
-                            INSERT INTO call_edges(
-                                caller_rva, site_rva, raw_target_rva, callee_rva, kind, via_thunk,
-                                import_iat_rva, import_dll, import_name, import_ordinal, import_display
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, edge_rows)
+                        _flush(_EDGE_SQL, edge_rows)
                     elif key == "indirect_calls":
                         ind_rows: list[tuple[Any, ...]] = []
                         if not _begin_array("indirect_calls"):
@@ -959,18 +998,10 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
                                 ))
                                 counters["indirect_calls"] += 1
                                 if len(ind_rows) >= _BATCH_SIZE:
-                                    _flush("""
-                                        INSERT INTO indirect_calls(
-                                            caller_rva, site_rva, kind, base_reg, slot_offset, rip_target, is_tail
-                                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                                    """, ind_rows)
+                                    _flush(_IND_SQL, ind_rows)
                                 if reader.sep_or_end("]"):
                                     break
-                        _flush("""
-                            INSERT INTO indirect_calls(
-                                caller_rva, site_rva, kind, base_reg, slot_offset, rip_target, is_tail
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """, ind_rows)
+                        _flush(_IND_SQL, ind_rows)
                     elif key == "classes":
                         state["classes_seen"] = True
                         spill_needed = not state["vtables_nonempty"]
@@ -998,24 +1029,10 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
                                     for vt_item in cls.get("vtables") or []:
                                         spill_vtables.write(json.dumps(vt_item) + "\n")
                                 if len(class_rows) >= _BATCH_SIZE:
-                                    _flush("""
-                                        INSERT OR REPLACE INTO classes(
-                                            demangled_name, mangled_name, type_descriptor_rva, hierarchy_rva,
-                                            attributes, has_multiple_inheritance, has_virtual_inheritance,
-                                            direct_bases_json, derived_classes_json, bases_json,
-                                            ctors_json, dtors_json, vtable_count
-                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    """, class_rows)
+                                    _flush(_CLASS_SQL, class_rows)
                                 if reader.sep_or_end("]"):
                                     break
-                        _flush("""
-                            INSERT OR REPLACE INTO classes(
-                                demangled_name, mangled_name, type_descriptor_rva, hierarchy_rva,
-                                attributes, has_multiple_inheritance, has_virtual_inheritance,
-                                direct_bases_json, derived_classes_json, bases_json,
-                                ctors_json, dtors_json, vtable_count
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, class_rows)
+                        _flush(_CLASS_SQL, class_rows)
                         # Fallback replay is deferred until after count validation
                         # below, matching the old validate-then-convert order.
                     elif key == "vtables":
@@ -1076,22 +1093,10 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
                                 ))
                                 counters["vcall_resolutions"] += 1
                                 if len(vcall_rows) >= _BATCH_SIZE:
-                                    _flush("""
-                                        INSERT OR REPLACE INTO vcall_resolutions(
-                                            site_rva, caller_rva, slot_offset, slot_index, base_reg,
-                                            is_tail, confidence, narrowed_class, narrowed_classes_json,
-                                            narrowed_roots_json, candidate_count, candidates_truncated, candidates_json
-                                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                    """, vcall_rows)
+                                    _flush(_VCALL_SQL, vcall_rows)
                                 if reader.sep_or_end("]"):
                                     break
-                        _flush("""
-                            INSERT OR REPLACE INTO vcall_resolutions(
-                                site_rva, caller_rva, slot_offset, slot_index, base_reg,
-                                is_tail, confidence, narrowed_class, narrowed_classes_json,
-                                narrowed_roots_json, candidate_count, candidates_truncated, candidates_json
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, vcall_rows)
+                        _flush(_VCALL_SQL, vcall_rows)
                     elif key == "hook_audits":
                         hook_rows: list[tuple[Any, ...]] = []
                         if not _begin_array("hook_audits", allow_null=True):
@@ -1230,6 +1235,7 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
             "strings": counters["strings"],
         },
     }
+
 
 def query_stats(conn: sqlite3.Connection) -> dict[str, Any]:
     meta = _get_meta(conn)
