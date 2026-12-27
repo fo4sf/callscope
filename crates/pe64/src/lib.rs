@@ -2,6 +2,7 @@
 //! and symbol overlay for `callscope`.
 
 pub mod memory;
+pub mod sha256;
 pub mod strings;
 pub mod symbols;
 pub mod unwind;
@@ -20,6 +21,7 @@ pub use memory::{
     ResourceKind, ResourceWriteError, StorageLimitSpec, StorageSpaceInfo, SystemMemoryInfo, GIB,
     KIB, MIB,
 };
+pub use sha256::{sha256_bytes, sha256_hex};
 pub use strings::StringLiteral;
 pub use symbols::SymbolTable;
 pub use unwind::{
@@ -660,6 +662,36 @@ fn known_packer_section_hint(name: &str) -> Option<&'static str> {
 }
 
 impl Pe64 {
+    /// Compute the lowercase hex FIPS 180-4 SHA-256 digest of this PE image's raw bytes.
+    ///
+    /// Computed lazily on demand so ordinary scans pay zero hashing cost.
+    pub fn sha256_hex(&self) -> String {
+        sha256_hex(&self.bytes)
+    }
+
+    /// Return `Some(reason)` if `sec` matches a known wrapper/packer section name OR is an
+    /// executable section with high entropy (`>= HIGH_ENTROPY_THRESHOLD` over at least
+    /// `MIN_ENTROPY_WARN_BYTES` bytes).
+    pub fn is_section_likely_packed(&self, sec: &SectionInfo) -> Option<String> {
+        if let Some(hint) = known_packer_section_hint(&sec.name) {
+            return Some(format!(
+                "section `{}` matches a common wrapper/packer signature ({hint})",
+                sec.name
+            ));
+        }
+        let raw = self.section_bytes(sec);
+        if sec.is_exec() && raw.len() >= MIN_ENTROPY_WARN_BYTES {
+            let ent = shannon_entropy(raw);
+            if ent >= HIGH_ENTROPY_THRESHOLD {
+                return Some(format!(
+                    "executable section `{}` has high entropy ({ent:.2} bits/byte >= {HIGH_ENTROPY_THRESHOLD:.2})",
+                    sec.name
+                ));
+            }
+        }
+        None
+    }
+
     /// Return the base-2 Shannon entropy (bits/byte, `0.0..=8.0`) of `sec`'s file-backed bytes.
     pub fn section_entropy(&self, sec: &SectionInfo) -> f64 {
         shannon_entropy(self.section_bytes(sec))
@@ -2428,5 +2460,45 @@ mod tests {
         b.set_dir(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, 0x2000, 0x94);
         let pe = Pe64::from_bytes(b.build()).expect("GFIDS PE");
         assert_eq!(pe.guard_cf_function_rvas, vec![0x1010, 0x1020, 0x1040]);
+    }
+
+    #[test]
+    fn is_section_likely_packed_and_sha256_work() {
+        let mut b = SyntheticPeBuilder::new();
+        // Normal low-entropy .text.
+        b.add_section(
+            ".text",
+            0x1000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            vec![0x90u8; 0x2000],
+        );
+        // Pseudo-random high-entropy executable section (>= 4 KiB).
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let high_ent: Vec<u8> = (0..0x2000)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                (seed >> 56) as u8
+            })
+            .collect();
+        b.add_section(
+            ".enc",
+            0x3000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            high_ent,
+        );
+        // Known packer section name (.bind).
+        b.add_section(
+            ".bind",
+            0x5000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            vec![0xC3u8; 0x200],
+        );
+        let raw = b.build();
+        let expected_sha = sha256_hex(&raw);
+        let pe = Pe64::from_bytes(raw).expect("synthetic packed PE");
+        assert_eq!(pe.sha256_hex(), expected_sha);
+        assert!(pe.is_section_likely_packed(pe.section_of_rva(0x1000).unwrap()).is_none());
+        assert!(pe.is_section_likely_packed(pe.section_of_rva(0x3000).unwrap()).is_some());
+        assert!(pe.is_section_likely_packed(pe.section_of_rva(0x5000).unwrap()).is_some());
     }
 }

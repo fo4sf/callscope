@@ -1229,6 +1229,27 @@ fn leak_rules() -> &'static [LeakRule] {
                     .expect("valid ghidra_type regex"),
             },
             LeakRule {
+                code: "LEAK_HARD:ghidra_intrinsic",
+                regex: Regex::new(
+                    r"\b(?:CONCAT[1-9][0-9]*|SUB[1-9][0-9]*|ZEXT[1-9][0-9]*|SEXT[1-9][0-9]*|CARRY[1-9][0-9]*|SCARRY[1-9][0-9]*|SBORROW[1-9][0-9]*)\s*\(",
+                )
+                .expect("valid ghidra_intrinsic regex"),
+            },
+            LeakRule {
+                code: "LEAK_HARD:ghidra_var",
+                regex: Regex::new(
+                    r"\b(?:param_[1-9][0-9]*|extraout_[A-Za-z0-9_]+|unaff_(?:R(?:AX|BX|CX|DX|SI|DI|BP|SP|8|9|1[0-5])|E(?:AX|BX|CX|DX|SI|DI|BP|SP)|XMM(?:1[0-5]|[0-9]))|in_(?:R(?:AX|BX|CX|DX|SI|DI|BP|SP|8|9|1[0-5])|E(?:AX|BX|CX|DX|SI|DI|BP|SP)|XMM(?:1[0-5]|[0-9])|CF|ZF|OF|SF)|(?:[bchilpqsu]|p[bchilpqsu]|pp[bchilpqsu])Var[1-9][0-9]*|a[a-z]Stack_[0-9a-fA-F]+|local_[0-9a-fA-F]{2,})\b",
+                )
+                .expect("valid ghidra_var regex"),
+            },
+            LeakRule {
+                code: "LEAK_HARD:ghidra_ptr_cast",
+                regex: Regex::new(
+                    r"\*\s*\(\s*(?:undefined(?:1|2|4|8|16)?|u?longlong|u?int|u?short|byte|code)\s*\*+\s*\)",
+                )
+                .expect("valid ghidra_ptr_cast regex"),
+            },
+            LeakRule {
                 code: "LEAK_HARD:glued_hook_offset",
                 regex: Regex::new(
                     r"(?i)(?:^|[^0-9a-z])[a-z0-9]*(?:hook|detour|trampoline|callsite|thunk|stub|vtable|vtbl|func|addr|offset)[0-9]{5,}(?:$|[^0-9a-z])",
@@ -1439,4 +1460,57 @@ pub fn check_clean_room_leaks(text: &str) -> Vec<String> {
         }
     }
     hits
+}
+
+#[cfg(test)]
+mod ghidra_leak_tests {
+    use super::check_clean_room_leaks;
+
+    #[test]
+    fn blocks_ghidra_c_pseudocode_idioms() {
+        let samples = [
+            "val = CONCAT44(hi, lo);",
+            "lo = SUB84(x, 0);",
+            "wide = ZEXT48(a);",
+            "signed_val = SEXT48(a);",
+            "cf = CARRY4(a, b);",
+            "sc = SCARRY4(a, b);",
+            "sb = SBORROW4(a, b);",
+            "return param_1 + 1;",
+            "uVar3 = uVar3 + 1;",
+            "pcVar2 = get_name();",
+            "local_48 = 0;",
+            "auStack_38 = buf;",
+            "extraout_RAX = 1;",
+            "in_RCX = arg;",
+            "saved = unaff_RBX;",
+            "x = *(undefined8 *)(ptr + 8);",
+            "fn = *(code **)(vtbl);",
+            "val = *(ulonglong *)(base);",
+        ];
+        for sample in samples {
+            let hits = check_clean_room_leaks(sample);
+            assert!(
+                !hits.is_empty(),
+                "expected Ghidra-C leak detection on {sample:?}, got 0 hits"
+            );
+        }
+    }
+
+    #[test]
+    fn allows_benign_cpp_and_english_terms() {
+        let clean = [
+            "param_count is validated before updating local_cache.",
+            "Task is in_flight and in_progress; subtotal matches expected total.",
+            "Class Avatar1 uses std::uint64_t fields for health.",
+            "Carry flag description without intrinsic syntax.",
+        ];
+        for sample in clean {
+            let hits = check_clean_room_leaks(sample);
+            assert!(
+                hits.is_empty(),
+                "unexpected false positive on {sample:?}: {hits:?}"
+            );
+        }
+    }
 }

@@ -10,6 +10,7 @@ members = [
     "crates/addrlib",
     "crates/export",
     "crates/db",
+    "crates/decomp",
     "crates/cli",
 ]
 
@@ -43,3 +44,4 @@ trace = { path = "crates/trace" }
 addrlib = { path = "crates/addrlib" }
 export = { path = "crates/export" }
 db = { path = "crates/db" }
+decomp = { path = "crates/decomp" }

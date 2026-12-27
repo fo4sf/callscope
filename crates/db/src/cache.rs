@@ -677,7 +677,7 @@ fn starts_with_mz(path: &Path) -> io::Result<bool> {
     Ok(magic == b"MZ")
 }
 
-fn check_safe_db_target(db_path: &Path) -> Result<(), DbError> {
+pub(crate) fn check_safe_db_target(db_path: &Path) -> Result<(), DbError> {
     let meta = match fs::metadata(db_path) {
         Ok(m) => m,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),

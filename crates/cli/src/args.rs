@@ -12,6 +12,8 @@ pub struct GlobalOpts {
     pub symbols: Vec<PathBuf>,
     /// Address Library binary (`--addrlib <versionlib.bin>`).
     pub addrlib: Option<PathBuf>,
+    /// Clean-room portable annotation map DB (`--map <game>.map.sqlite3`) overlaid onto symbols.
+    pub map: Option<PathBuf>,
     /// Optional cooperative memory ceiling (`--max-ram auto|8G|4096M|50%|unlimited`; falls back to `CALLSCOPE_MAX_RAM`, then `auto`).
     pub max_ram: Option<MemoryLimitSpec>,
     /// Optional output storage cap (`--max-disk` / `--max-storage unlimited|500M|2G|50%`; falls back to `CALLSCOPE_MAX_DISK` / `CALLSCOPE_MAX_STORAGE`).
@@ -61,6 +63,8 @@ pub enum Command {
     UpdateCheck(UpdateCheckArgs),
     Export(Box<ExportArgs>),
     Db(DbArgs),
+    Map(MapArgs),
+    Dump(DumpArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +153,12 @@ pub struct RelocArgs {
     pub use_exports: bool,
     pub old_symbols: Vec<PathBuf>,
     pub new_symbols: Vec<PathBuf>,
+    pub carry_over: Option<PathBuf>,
+    pub min_score_bp: u32,
+    pub include_ai_guess: bool,
+    pub agent: Option<String>,
+    pub batch: Option<String>,
+    pub new_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -283,6 +293,90 @@ pub enum DbArgs {
     },
 }
 
+/// Subcommands under `callscope map`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MapArgs {
+    Init {
+        map: PathBuf,
+        game: Option<String>,
+    },
+    RegisterBuild {
+        map: PathBuf,
+        pe: PathBuf,
+        label: Option<String>,
+    },
+    SetName {
+        map: PathBuf,
+        pe: PathBuf,
+        target: String,
+        name: String,
+        kind: String,
+        signature: Option<String>,
+        confidence: String,
+        agent: String,
+        batch: String,
+        evidence: String,
+        label: Option<String>,
+        force: bool,
+    },
+    Note {
+        map: PathBuf,
+        pe: Option<PathBuf>,
+        target: Option<String>,
+        entity: Option<i64>,
+        body: String,
+        kind: String,
+        confidence: String,
+        agent: String,
+        batch: String,
+        evidence: String,
+        label: Option<String>,
+    },
+    List {
+        map: PathBuf,
+        pe: Option<PathBuf>,
+        min_confidence: Option<String>,
+        limit: usize,
+    },
+    Show {
+        map: PathBuf,
+        pe: Option<PathBuf>,
+        target: Option<String>,
+        entity: Option<i64>,
+    },
+    History {
+        map: PathBuf,
+        entity: Option<i64>,
+        batch: Option<String>,
+        limit: usize,
+    },
+    Rollback {
+        map: PathBuf,
+        batch: String,
+        agent: String,
+    },
+    ExportSymbols {
+        map: PathBuf,
+        pe: PathBuf,
+        min_confidence: String,
+    },
+    ExportJsonl {
+        map: PathBuf,
+        clean_room: bool,
+    },
+}
+
+/// Arguments for `callscope dump`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpArgs {
+    pub pe: PathBuf,
+    pub targets: Vec<String>,
+    pub mode: String,
+    pub raw_bytes: bool,
+    pub max_insns: Option<usize>,
+    pub force_packed: bool,
+}
+
 /// Cursor over raw argument strings supporting `--flag=value` and `--flag value`.
 struct ArgCursor {
     args: Vec<String>,
@@ -378,6 +472,11 @@ fn try_parse_global_flag(
         "--addrlib" => {
             let val = cur.take_value("--addrlib", inline)?;
             global.addrlib = Some(PathBuf::from(val));
+            Ok(true)
+        }
+        "--map" => {
+            let val = cur.take_value("--map", inline)?;
+            global.map = Some(PathBuf::from(val));
             Ok(true)
         }
         "--max-ram" => {
@@ -506,6 +605,8 @@ where
         "update-check" => parse_update_check(&mut cur, &mut global)?,
         "export" => parse_export(&mut cur, &mut global)?,
         "db" => parse_db(&mut cur, &mut global)?,
+        "map" => parse_map(&mut cur, &mut global)?,
+        "dump" => parse_dump(&mut cur, &mut global)?,
         other => {
             return Err(format!(
                 "unknown subcommand `{other}` (run `callscope --help` for available subcommands)"
@@ -1023,12 +1124,30 @@ fn parse_sig(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
     }))
 }
 
+fn parse_min_score_bp(raw: &str) -> Result<u32, String> {
+    let val: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid `--min-score` value `{raw}` (expected number in 0.0..=1.0)"))?;
+    if !val.is_finite() || !(0.0..=1.0).contains(&val) {
+        return Err(format!(
+            "invalid `--min-score` value `{raw}` (must be between 0.0 and 1.0)"
+        ));
+    }
+    Ok((val * 10_000.0).round() as u32)
+}
+
 fn parse_reloc(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
     let mut pos = Vec::new();
     let mut hooks = None;
     let mut use_exports = false;
     let mut old_symbols = Vec::new();
     let mut new_symbols = Vec::new();
+    let mut carry_over = None;
+    let mut min_score_bp = 7000u32;
+    let mut include_ai_guess = false;
+    let mut agent = None;
+    let mut batch = None;
+    let mut new_label = None;
     let mut literal = false;
 
     while let Some(tok) = cur.next() {
@@ -1055,6 +1174,28 @@ fn parse_reloc(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, 
                 "--new-symbols" => {
                     new_symbols.push(PathBuf::from(cur.take_value("--new-symbols", inline)?));
                 }
+                "--carry-over" => {
+                    carry_over = Some(PathBuf::from(cur.take_value("--carry-over", inline)?));
+                }
+                "--min-score" => {
+                    let v = cur.take_value("--min-score", inline)?;
+                    min_score_bp = parse_min_score_bp(&v)?;
+                }
+                "--include-ai-guess" => {
+                    if inline.is_some() {
+                        return Err("`--include-ai-guess` does not accept a value".to_string());
+                    }
+                    include_ai_guess = true;
+                }
+                "--agent" => {
+                    agent = Some(cur.take_value("--agent", inline)?);
+                }
+                "--batch" => {
+                    batch = Some(cur.take_value("--batch", inline)?);
+                }
+                "--new-label" => {
+                    new_label = Some(cur.take_value("--new-label", inline)?);
+                }
                 _ => return Err(format!("unknown option `{tok}` for `reloc`")),
             }
             continue;
@@ -1065,7 +1206,7 @@ fn parse_reloc(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, 
     require_no_extra_positionals("reloc", &pos, 2)?;
     if pos.len() < 2 {
         return Err(
-            "usage: callscope reloc <old_pe> <new_pe> [--hooks <hooks.json>] [--use-exports] [--old-symbols <file>] [--new-symbols <file>]"
+            "usage: callscope reloc <old_pe> <new_pe> [--hooks <hooks.json>] [--use-exports] [--old-symbols <file>] [--new-symbols <file>] [--carry-over <map.sqlite3>] [--min-score <0..=1>] [--include-ai-guess] [--agent <id>] [--batch <id>] [--new-label <label>]"
                 .to_string(),
         );
     }
@@ -1076,6 +1217,12 @@ fn parse_reloc(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, 
         use_exports,
         old_symbols,
         new_symbols,
+        carry_over,
+        min_score_bp,
+        include_ai_guess,
+        agent,
+        batch,
+        new_label,
     }))
 }
 
@@ -1647,6 +1794,353 @@ fn parse_db(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, Str
     Ok(Command::Db(cmd))
 }
 
+fn parse_i64_pos(s: &str, label: &str) -> Result<i64, String> {
+    s.parse::<i64>()
+        .map_err(|_| format!("invalid integer `{s}` for `{label}`"))
+}
+
+fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    // Allow global flags such as `--map <path>` either before or after `<action>`.
+    let mut action: Option<String> = None;
+    while let Some(tok) = cur.next() {
+        if tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline, cur, global)? {
+                continue;
+            }
+            return Err(format!("unknown option `{tok}` before `map` action"));
+        }
+        action = Some(tok);
+        break;
+    }
+    let action = action.ok_or_else(|| {
+        "usage: callscope map <init|register-build|set-name|note|list|show|history|rollback|export-symbols|export-jsonl> --map <path> [options]"
+            .to_string()
+    })?;
+
+    let mut pos = Vec::new();
+    let mut game: Option<String> = None;
+    let mut pe_flag: Option<PathBuf> = None;
+    let mut label: Option<String> = None;
+    let mut kind = "function".to_string();
+    let mut signature: Option<String> = None;
+    let mut confidence = "ai_guess".to_string();
+    let mut agent = "cli".to_string();
+    let mut batch: Option<String> = None;
+    let mut evidence = "manual".to_string();
+    let mut force = false;
+    let mut entity: Option<i64> = None;
+    let mut min_confidence: Option<String> = None;
+    let mut limit = 100usize;
+    let mut clean_room = false;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--game" if action == "init" => {
+                    game = Some(cur.take_value("--game", inline)?);
+                }
+                "--pe" if matches!(action.as_str(), "list" | "show" | "note") => {
+                    pe_flag = Some(PathBuf::from(cur.take_value("--pe", inline)?));
+                }
+                "--label" if matches!(action.as_str(), "register-build" | "set-name" | "note") => {
+                    label = Some(cur.take_value("--label", inline)?);
+                }
+                "--kind" if matches!(action.as_str(), "set-name" | "note") => {
+                    kind = cur.take_value("--kind", inline)?;
+                }
+                "--signature" if action == "set-name" => {
+                    signature = Some(cur.take_value("--signature", inline)?);
+                }
+                "--confidence" if matches!(action.as_str(), "set-name" | "note") => {
+                    confidence = cur.take_value("--confidence", inline)?;
+                }
+                "--agent" if matches!(action.as_str(), "set-name" | "note" | "rollback") => {
+                    agent = cur.take_value("--agent", inline)?;
+                }
+                "--batch"
+                    if matches!(action.as_str(), "set-name" | "note" | "history" | "rollback") =>
+                {
+                    batch = Some(cur.take_value("--batch", inline)?);
+                }
+                "--evidence" if matches!(action.as_str(), "set-name" | "note") => {
+                    evidence = cur.take_value("--evidence", inline)?;
+                }
+                "--force" if action == "set-name" => {
+                    if inline.is_some() {
+                        return Err("`--force` does not accept a value".to_string());
+                    }
+                    force = true;
+                }
+                "--entity" if matches!(action.as_str(), "note" | "show" | "history") => {
+                    let v = cur.take_value("--entity", inline)?;
+                    entity = Some(parse_i64_pos(&v, "--entity")?);
+                }
+                "--min-confidence" if matches!(action.as_str(), "list" | "export-symbols") => {
+                    min_confidence = Some(cur.take_value("--min-confidence", inline)?);
+                }
+                "--limit" if matches!(action.as_str(), "list" | "history") => {
+                    let v = cur.take_value("--limit", inline)?;
+                    limit = parse_usize_auto(&v, "--limit")?;
+                }
+                "--clean-room" if action == "export-jsonl" => {
+                    if inline.is_some() {
+                        return Err("`--clean-room` does not accept a value".to_string());
+                    }
+                    clean_room = true;
+                }
+                _ => return Err(format!("unknown option `{tok}` for `map {action}`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    let map_path = global
+        .map
+        .clone()
+        .ok_or_else(|| format!("`map {action}` requires `--map <path>`"))?;
+
+    let cmd = match action.as_str() {
+        "init" => {
+            require_no_extra_positionals("map init", &pos, 0)?;
+            MapArgs::Init {
+                map: map_path,
+                game,
+            }
+        }
+        "register-build" => {
+            require_no_extra_positionals("map register-build", &pos, 1)?;
+            let pe = pos.into_iter().next().ok_or_else(|| {
+                "usage: callscope map register-build <pe> --map <path> [--label <label>]"
+                    .to_string()
+            })?;
+            MapArgs::RegisterBuild {
+                map: map_path,
+                pe: PathBuf::from(pe),
+                label,
+            }
+        }
+        "set-name" => {
+            require_no_extra_positionals("map set-name", &pos, 3)?;
+            if pos.len() < 3 {
+                return Err(
+                    "usage: callscope map set-name <pe> <target> <name> --map <path> [--kind <function|class|vtable|global>] [--signature <sig>] [--confidence <ai_guess|carried_over|confirmed>] [--agent <id>] [--batch <id>] [--evidence <ref>] [--label <label>] [--force]"
+                        .to_string(),
+                );
+            }
+            MapArgs::SetName {
+                map: map_path,
+                pe: PathBuf::from(&pos[0]),
+                target: pos[1].clone(),
+                name: pos[2].clone(),
+                kind,
+                signature,
+                confidence,
+                agent,
+                batch: batch.unwrap_or_else(|| "manual".to_string()),
+                evidence,
+                label,
+                force,
+            }
+        }
+        "note" => {
+            if let Some(eid) = entity {
+                require_no_extra_positionals("map note", &pos, 1)?;
+                let body = pos.into_iter().next().ok_or_else(|| {
+                    "usage: callscope map note --entity <id> <body> --map <path>".to_string()
+                })?;
+                MapArgs::Note {
+                    map: map_path,
+                    pe: pe_flag,
+                    target: None,
+                    entity: Some(eid),
+                    body,
+                    kind,
+                    confidence,
+                    agent,
+                    batch: batch.unwrap_or_else(|| "manual".to_string()),
+                    evidence,
+                    label,
+                }
+            } else {
+                require_no_extra_positionals("map note", &pos, 3)?;
+                if pos.len() < 3 {
+                    return Err(
+                        "usage: callscope map note (<pe> <target> | --entity <id>) <body> --map <path> [--confidence <...>] [--agent <id>] [--batch <id>] [--evidence <ref>]"
+                            .to_string(),
+                    );
+                }
+                MapArgs::Note {
+                    map: map_path,
+                    pe: Some(PathBuf::from(&pos[0])),
+                    target: Some(pos[1].clone()),
+                    entity: None,
+                    body: pos[2].clone(),
+                    kind,
+                    confidence,
+                    agent,
+                    batch: batch.unwrap_or_else(|| "manual".to_string()),
+                    evidence,
+                    label,
+                }
+            }
+        }
+        "list" => {
+            require_no_extra_positionals("map list", &pos, 1)?;
+            let pe = pe_flag.or_else(|| pos.into_iter().next().map(PathBuf::from));
+            MapArgs::List {
+                map: map_path,
+                pe,
+                min_confidence,
+                limit,
+            }
+        }
+        "show" => {
+            if let Some(eid) = entity {
+                require_no_extra_positionals("map show", &pos, 0)?;
+                MapArgs::Show {
+                    map: map_path,
+                    pe: pe_flag,
+                    target: None,
+                    entity: Some(eid),
+                }
+            } else {
+                require_no_extra_positionals("map show", &pos, 2)?;
+                if pos.len() < 2 {
+                    return Err(
+                        "usage: callscope map show (<pe> <target> | --entity <id>) --map <path>"
+                            .to_string(),
+                    );
+                }
+                MapArgs::Show {
+                    map: map_path,
+                    pe: Some(PathBuf::from(&pos[0])),
+                    target: Some(pos[1].clone()),
+                    entity: None,
+                }
+            }
+        }
+        "history" => {
+            require_no_extra_positionals("map history", &pos, 0)?;
+            MapArgs::History {
+                map: map_path,
+                entity,
+                batch,
+                limit,
+            }
+        }
+        "rollback" => {
+            require_no_extra_positionals("map rollback", &pos, 1)?;
+            let batch_id = batch
+                .or_else(|| pos.into_iter().next())
+                .ok_or_else(|| {
+                    "usage: callscope map rollback --batch <batch_id> --map <path> [--agent <id>]"
+                        .to_string()
+                })?;
+            MapArgs::Rollback {
+                map: map_path,
+                batch: batch_id,
+                agent,
+            }
+        }
+        "export-symbols" => {
+            require_no_extra_positionals("map export-symbols", &pos, 1)?;
+            let pe = pos.into_iter().next().ok_or_else(|| {
+                "usage: callscope map export-symbols <pe> --map <path> [--min-confidence <ai_guess|carried_over|confirmed>]"
+                    .to_string()
+            })?;
+            MapArgs::ExportSymbols {
+                map: map_path,
+                pe: PathBuf::from(pe),
+                min_confidence: min_confidence.unwrap_or_else(|| "ai_guess".to_string()),
+            }
+        }
+        "export-jsonl" => {
+            require_no_extra_positionals("map export-jsonl", &pos, 0)?;
+            MapArgs::ExportJsonl {
+                map: map_path,
+                clean_room,
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown `map` subcommand `{other}` (expected: init, register-build, set-name, note, list, show, history, rollback, export-symbols, export-jsonl)"
+            ));
+        }
+    };
+    Ok(Command::Map(cmd))
+}
+
+fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut mode = "asm".to_string();
+    let mut raw_bytes = false;
+    let mut max_insns: Option<usize> = None;
+    let mut force_packed = false;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--mode" => mode = cur.take_value("--mode", inline)?,
+                "--raw-bytes" => {
+                    if inline.is_some() {
+                        return Err("`--raw-bytes` does not accept a value".to_string());
+                    }
+                    raw_bytes = true;
+                }
+                "--max-insns" => {
+                    let v = cur.take_value("--max-insns", inline)?;
+                    max_insns = Some(parse_usize_auto(&v, "--max-insns")?);
+                }
+                "--force-packed" => {
+                    if inline.is_some() {
+                        return Err("`--force-packed` does not accept a value".to_string());
+                    }
+                    force_packed = true;
+                }
+                _ => return Err(format!("unknown option `{tok}` for `dump`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    if pos.len() < 2 {
+        return Err(
+            "usage: callscope dump <pe> <target...> [--mode asm] [--raw-bytes] [--max-insns N] [--force-packed]"
+                .to_string(),
+        );
+    }
+    let pe = PathBuf::from(pos.remove(0));
+    Ok(Command::Dump(DumpArgs {
+        pe,
+        targets: pos,
+        mode,
+        raw_bytes,
+        max_insns,
+        force_packed,
+    }))
+}
+
 /// Render top-level or per-subcommand usage help text.
 pub fn format_help(subcommand: Option<&str>) -> String {
     match subcommand {
@@ -1719,10 +2213,10 @@ Emit a verified-unique IDA-style masked byte signature (or ICF anchor suggestion
 or scan an IDA pattern (e.g. \"48 8D 05 ? ? ? ?\") across all executable sections."
             .to_string(),
         Some("reloc") => "\
-callscope reloc <old_pe> <new_pe> [--hooks <hooks.json>] [--use-exports] [--old-symbols <file>] [--new-symbols <file>]
+callscope reloc <old_pe> <new_pe> [--hooks <hooks.json>] [--use-exports] [--old-symbols <file>] [--new-symbols <file>] [--carry-over <map.sqlite3>] [--min-score <0..=1>] [--include-ai-guess] [--agent <id>] [--batch <id>] [--new-label <label>]
 
-Run 3-wave stripped/hinted cross-build relocation, RTTI vtable slot diffs, and
-optional hook portfolio re-audit."
+Run 3-wave stripped/hinted cross-build relocation, RTTI vtable slot diffs, optional
+hook portfolio re-audit, and optional version-portable map carry-over (--carry-over)."
             .to_string(),
         Some("unwind-dump") => "\
 callscope unwind-dump <pe> <dump.dmp> [--thread <tid>]
@@ -1807,6 +2301,34 @@ Actions:
                                                      List audited hook targets
   sql \"<SELECT ...>\" --db <path>                     Run an authorizer-guarded read-only SQL query"
             .to_string(),
+        Some("map") => "\
+callscope map <action> --map <game.map.sqlite3> [options]
+
+Manage a version-portable, clean-room WAL-mode annotation map (callscope.map.v1)
+with confidence tiers (confirmed > carried_over > ai_guess), audit history, and
+atomic batch rollback. Never stores game bytes, disassembly, or decompiled C.
+
+Actions:
+  init [--game <id>]                                 Create/initialize a map database
+  register-build <pe> [--label <label>]              Register a PE build by SHA-256
+  set-name <pe> <target> <name> [flags]              Record/upgrade a name claim & anchor
+  note (<pe> <target> | --entity <id>) <body>        Attach a clean-room note
+  list [--pe <pe>] [--min-confidence <c>] [--limit N]
+                                                     List active named entities
+  show (<pe> <target> | --entity <id>)               Show claim, anchors, notes, and history
+  history [--entity <id>] [--batch <id>] [--limit N] Inspect claim audit history
+  rollback --batch <id> [--agent <id>]               Atomically roll back one batch
+  export-symbols <pe> [--min-confidence <c>]         Export { \"0x...\": \"name\" } JSON overlay
+  export-jsonl [--clean-room]                        Export deterministic JSONL (leak-checked with --clean-room)"
+            .to_string(),
+        Some("dump") => "\
+callscope dump <pe> <target...> [--mode asm] [--raw-bytes] [--max-insns N] [--force-packed]
+
+Emit labeled Intel-syntax Win64 disassembly (iced-x86) with cold-chunk headers,
+call/tail/import/vcall/string/vtable annotations, and optional --map note overlays.
+Refuses packed/high-entropy sections unless --force-packed is passed.
+(--mode c / both requires the Milestone 2 native decompiler worker.)"
+            .to_string(),
         _ => format!(
             "\
 callscope {version} — Win64 PE32+ call-graph, RTTI, hook-audit, relocation, unwind & Address Library analyzer
@@ -1816,6 +2338,7 @@ USAGE:
 
 GLOBAL OPTIONS:
   --symbols <file>           Load symbol overlay (JSON/JSONL/CSV/TSV/c2builds; repeatable)
+  --map <map.sqlite3>        Overlay active names/notes from a callscope.map.v1 SQLite map
   --addrlib <versionlib.bin> Load Address Library v1/v2/v5 for id:<N> target resolution
   --max-ram <budget>         Memory target/cap: auto (default), 16G, 4096M, 75%, unlimited
                              (cooperative RSS cap checked during decode batches & stages; exit code 3; CALLSCOPE_MAX_RAM)
@@ -1847,7 +2370,7 @@ SUBCOMMANDS:
   vcall          Resolved virtual call sites with confidence and concrete candidates
   hook           Full hookaudit report (or single callsite audit with --callsite)
   sig            Emit verified-unique masked signature or scan an IDA byte pattern
-  reloc          3-wave cross-build relocation, vtable slot diffs, and hook portfolio re-audit
+  reloc          3-wave cross-build relocation, vtable slot diffs, hook re-audit, and --carry-over
   unwind-dump    True Win64 .pdata/.xdata minidump stack unwind with stale-pointer diagnostics
   merge-trace    Fuse trace.edge.v1 runtime edges onto static graph with RTTI annotation
   addrlib-check  Validate Address Library v1/v2/v5, verify fail-closed contracts, emit C++17 guard
@@ -1855,6 +2378,8 @@ SUBCOMMANDS:
   update-check   Unified game-update check (SAFE / INCONCLUSIVE / ACTION_REQUIRED + plain-English summary)
   export         Export SQLite cache, callmap.v1 JSON, HTML, DOT, Mermaid, and safe summaries
   db             Ingest and query callmap.sqlite.v1 SQLite caches directly (no Python)
+  map            Manage version-portable clean-room annotation maps (callscope.map.v1)
+  dump           Labeled Intel-syntax Win64 disassembly (iced-x86) with packed refusal
 
 Run `callscope <subcommand> --help` for subcommand details.",
             version = env!("CARGO_PKG_VERSION")

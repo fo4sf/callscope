@@ -37,6 +37,7 @@ version = "0.1.10"
 dependencies = [
  "addrlib",
  "db",
+ "decomp",
  "export",
  "graph",
  "hookaudit",
@@ -93,8 +94,21 @@ dependencies = [
  "hookaudit",
  "indexmap",
  "pe64",
+ "reloc",
  "rtti",
  "rusqlite",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "decomp"
+version = "0.1.10"
+dependencies = [
+ "graph",
+ "iced-x86",
+ "pe64",
+ "rtti",
  "serde",
  "serde_json",
 ]

@@ -10,6 +10,7 @@ pe64 = { workspace = true }
 graph = { workspace = true }
 rtti = { workspace = true }
 hookaudit = { workspace = true }
+reloc = { workspace = true }
 indexmap = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }

@@ -2605,6 +2605,320 @@ fn milestone_1a_export_sqlite_db_subcommands_and_include_unreferenced() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn milestone_1b_map_carry_over_overlay_and_dump() {
+    let dir = temp_dir("milestone_1b");
+    let v1 = fixture("fixture_v1.dll");
+    let v2 = fixture("fixture_v2.dll");
+    let v1_s = v1.to_str().unwrap();
+    let v2_s = v2.to_str().unwrap();
+    let map_path = dir.join("game.map.sqlite3");
+    let map_s = map_path.to_str().unwrap();
+
+    // 1. Initialize map & register build.
+    let init_j = assert_json_ok(
+        &run_cli(["map", "init", "--map", map_s, "--game", "fixture", "--json"]),
+        "map init",
+    );
+    assert_eq!(init_j["journal_mode"].as_str(), Some("wal"));
+
+    let reg_j = assert_json_ok(
+        &run_cli([
+            "map",
+            "register-build",
+            v1_s,
+            "--map",
+            map_s,
+            "--label",
+            "v1",
+            "--json",
+        ]),
+        "map register-build",
+    );
+    assert!(!reg_j["pe_sha256"].as_str().unwrap_or("").is_empty());
+
+    // 2. set-name, note, list, show, history.
+    let set_j = assert_json_ok(
+        &run_cli([
+            "map",
+            "set-name",
+            v1_s,
+            "entry_alpha",
+            "FixtureAlphaRenamed",
+            "--map",
+            map_s,
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "tester",
+            "--batch",
+            "seed-1",
+            "--evidence",
+            "fixture-export",
+            "--json",
+        ]),
+        "map set-name",
+    );
+    let eid = set_j["entity_id"].as_i64().unwrap();
+
+    assert_json_ok(
+        &run_cli([
+            "map",
+            "note",
+            v1_s,
+            "entry_alpha",
+            "Root fixture entry point",
+            "--map",
+            map_s,
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "tester",
+            "--batch",
+            "seed-1",
+            "--json",
+        ]),
+        "map note",
+    );
+
+    let list_j = assert_json_ok(
+        &run_cli(["map", "list", "--map", map_s, "--pe", v1_s, "--json"]),
+        "map list",
+    );
+    assert_eq!(list_j.as_array().map(Vec::len), Some(1));
+    assert_eq!(list_j[0]["name"].as_str(), Some("FixtureAlphaRenamed"));
+
+    let show_j = assert_json_ok(
+        &run_cli([
+            "map",
+            "show",
+            "--entity",
+            &eid.to_string(),
+            "--map",
+            map_s,
+            "--json",
+        ]),
+        "map show",
+    );
+    assert_eq!(show_j["notes"].as_array().map(Vec::len), Some(1));
+
+    let hist_j = assert_json_ok(
+        &run_cli(["map", "history", "--map", map_s, "--batch", "seed-1", "--json"]),
+        "map history",
+    );
+    assert_eq!(hist_j.as_array().map(Vec::len), Some(1));
+
+    // 3. export-symbols & clean-room export-jsonl.
+    let sym_j = assert_json_ok(
+        &run_cli([
+            "map",
+            "export-symbols",
+            v1_s,
+            "--map",
+            map_s,
+            "--min-confidence",
+            "confirmed",
+        ]),
+        "map export-symbols",
+    );
+    assert!(sym_j
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|v| v.as_str() == Some("FixtureAlphaRenamed")));
+
+    let clean_jsonl = assert_ok(
+        &run_cli(["map", "export-jsonl", "--map", map_s, "--clean-room"]),
+        "map export-jsonl --clean-room",
+    );
+    assert!(clean_jsonl.contains("FixtureAlphaRenamed"));
+    assert!(!clean_jsonl.contains("anchors"));
+
+    // Fail-closed leak check: note containing Ghidra-C idiom must refuse --clean-room export.
+    let leaky_map = dir.join("leaky.map.sqlite3");
+    let leaky_s = leaky_map.to_str().unwrap();
+    assert_json_ok(
+        &run_cli([
+            "map",
+            "set-name",
+            v1_s,
+            "entry_alpha",
+            "LeakyCheckTarget",
+            "--map",
+            leaky_s,
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "tester",
+            "--batch",
+            "leak-1",
+            "--json",
+        ]),
+        "leaky map set-name",
+    );
+    assert_json_ok(
+        &run_cli([
+            "map",
+            "note",
+            v1_s,
+            "entry_alpha",
+            "Suspicious snippet: val = CONCAT44(hi, lo);",
+            "--map",
+            leaky_s,
+            "--confidence",
+            "ai_guess",
+            "--agent",
+            "tester",
+            "--batch",
+            "leak-1",
+            "--json",
+        ]),
+        "leaky map note",
+    );
+    let leak_out = run_cli(["map", "export-jsonl", "--map", leaky_s, "--clean-room"]);
+    assert!(
+        !leak_out.status.success(),
+        "export-jsonl --clean-room must refuse Ghidra-C idioms"
+    );
+    let leak_stderr = String::from_utf8_lossy(&leak_out.stderr);
+    assert!(
+        leak_stderr.contains("ghidra_intrinsic"),
+        "expected ghidra_intrinsic in stderr, got: {leak_stderr}"
+    );
+
+    // 4. reloc --carry-over populates v2 build as carried_over.
+    let reloc_j = assert_json_ok(
+        &run_cli([
+            "reloc",
+            v1_s,
+            v2_s,
+            "--use-exports",
+            "--carry-over",
+            map_s,
+            "--batch",
+            "reloc-v1-v2",
+            "--json",
+        ]),
+        "reloc --carry-over",
+    );
+    assert_eq!(reloc_j["carry_over"]["carried_over"].as_u64(), Some(1));
+
+    let v2_syms = assert_json_ok(
+        &run_cli([
+            "map",
+            "list",
+            "--map",
+            map_s,
+            "--pe",
+            v2_s,
+            "--min-confidence",
+            "carried_over",
+            "--json",
+        ]),
+        "map list v2",
+    );
+    assert_eq!(v2_syms.as_array().map(Vec::len), Some(1));
+    assert_eq!(v2_syms[0]["effective_confidence"].as_str(), Some("carried_over"));
+
+    // 5. --map overlay shows renamed symbol in `funcs` and note in `dump`.
+    let funcs_j = assert_json_ok(
+        &run_cli([
+            "funcs",
+            v1_s,
+            "--map",
+            map_s,
+            "--filter",
+            "FixtureAlphaRenamed",
+            "--json",
+        ]),
+        "funcs --map overlay",
+    );
+    assert!(!funcs_j["functions"].as_array().unwrap().is_empty());
+
+    let dump_j = assert_json_ok(
+        &run_cli([
+            "dump",
+            v1_s,
+            "entry_alpha",
+            "hook_chained_cold",
+            "--map",
+            map_s,
+            "--raw-bytes",
+            "--json",
+        ]),
+        "dump --json",
+    );
+    assert_eq!(dump_j["mode"].as_str(), Some("asm"));
+    assert_eq!(dump_j["count"].as_u64(), Some(2));
+    assert_eq!(dump_j["functions"][0]["name"].as_str(), Some("FixtureAlphaRenamed"));
+    assert!(dump_j["functions"][0]["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n.as_str().unwrap_or("").contains("Root fixture entry point")));
+    assert_eq!(dump_j["functions"][1]["has_cold_chunks"].as_bool(), Some(true));
+
+    let dump_txt = assert_ok(
+        &run_cli(["dump", v1_s, "hook_chained_cold", "--map", map_s]),
+        "dump text",
+    );
+    assert!(dump_txt.contains("cold chunk"));
+
+    // 6. --mode c and --mode both fail cleanly explaining Milestone 2 worker requirement.
+    for m in ["c", "both"] {
+        let out = run_cli(["dump", v1_s, "entry_alpha", "--mode", m]);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Milestone 2"), "unexpected stderr: {stderr}");
+    }
+
+    // 7. Packed section fails closed unless --force-packed is passed.
+    let mut bytes = fs::read(&v1).unwrap();
+    let e_lfanew = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    let num_sections = u16::from_le_bytes(bytes[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
+    let opt_size = u16::from_le_bytes(bytes[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+    let sec_base = e_lfanew + 24 + opt_size;
+    for i in 0..num_sections {
+        let off = sec_base + i * 40;
+        if std::str::from_utf8(&bytes[off..off + 8])
+            .unwrap_or("")
+            .trim_end_matches('\0')
+            == ".text"
+        {
+            bytes[off..off + 8].copy_from_slice(b"UPX0\0\0\0\0");
+            break;
+        }
+    }
+    let packed = dir.join("packed.dll");
+    fs::write(&packed, &bytes).unwrap();
+    let packed_fail = run_cli(["dump", packed.to_str().unwrap(), "entry_alpha"]);
+    assert!(!packed_fail.status.success());
+    let packed_ok = assert_ok(
+        &run_cli(["dump", packed.to_str().unwrap(), "entry_alpha", "--force-packed"]),
+        "dump --force-packed",
+    );
+    assert!(packed_ok.contains("entry_alpha"));
+
+    // 8. rollback removes reloc-v1-v2 carry-over batch.
+    let rb_j = assert_json_ok(
+        &run_cli([
+            "map",
+            "rollback",
+            "--batch",
+            "reloc-v1-v2",
+            "--map",
+            map_s,
+            "--agent",
+            "tester",
+            "--json",
+        ]),
+        "map rollback",
+    );
+    assert_eq!(rb_j["anchors_reverted"].as_u64(), Some(1));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
 
 

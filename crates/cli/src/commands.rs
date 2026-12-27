@@ -15,8 +15,10 @@ use addrlib::{
     PluginScanReport, ScanOptions,
 };
 use db::{
-    ingest_bundle_json, write_cache_db_direct, CacheDb, DbError,
+    ingest_bundle_json, write_cache_db_direct, AddNoteRequest, CacheDb, CarryOverRequest,
+    CarryOverSummary, DbError, MapConfidence, MapDb, MapEntityKind, SetNameRequest,
 };
+use decomp::{disassemble_function, render_disasm_text, DumpError, DumpOptions};
 use export::{
     check_clean_room_leaks, export_dot, export_html, export_mermaid_calls, export_mermaid_rtti,
     export_safe_summary_json, export_safe_summary_markdown, CallMapBundle, DiagramOptions,
@@ -52,9 +54,10 @@ use trace::{
 };
 
 use crate::args::{
-    parse_u32_auto, AddrlibCheckArgs, CalleesArgs, CallersArgs, Command, DbArgs, ExportArgs,
-    FuncsArgs, GlobalOpts, HookArgs, InfoArgs, MergeTraceArgs, PathArgs, RelocArgs, RttiArgs,
-    ScanContractsArgs, SigArgs, UnwindDumpArgs, UpdateCheckArgs, VcallArgs, XrefsArgs,
+    parse_u32_auto, AddrlibCheckArgs, CalleesArgs, CallersArgs, Command, DbArgs, DumpArgs,
+    ExportArgs, FuncsArgs, GlobalOpts, HookArgs, InfoArgs, MapArgs, MergeTraceArgs, PathArgs,
+    RelocArgs, RttiArgs, ScanContractsArgs, SigArgs, UnwindDumpArgs, UpdateCheckArgs, VcallArgs,
+    XrefsArgs,
 };
 use crate::format::{
     display_name, escape_display_string, fmt_eh_kind, fmt_hex_bytes, fmt_opt_rva, fmt_rva,
@@ -208,6 +211,18 @@ impl AnalysisContext {
         guard.check(&format!("after scanning RTTI for `{}`", pe_path.display()))?;
 
         let mut symbols = pe.symbol_table();
+        if let Some(map_path) = &global.map {
+            let map_db = MapDb::open_readonly(map_path).map_err(|e| {
+                format!("failed to open map DB `{}`: {e}", map_path.display())
+            })?;
+            let sha = pe.sha256_hex();
+            for (rva, name, _) in map_db
+                .symbols_for_build(&sha, MapConfidence::AiGuess)
+                .map_err(|e| format!("failed to read map DB `{}`: {e}", map_path.display()))?
+            {
+                symbols.insert(rva, name);
+            }
+        }
         for sym_path in &global.symbols {
             symbols.load_file(sym_path).map_err(|e| {
                 format!(
@@ -600,6 +615,8 @@ pub fn execute(
         Command::UpdateCheck(args) => cmd_update_check(&args, global, guard),
         Command::Export(args) => cmd_export(&args, global, guard),
         Command::Db(args) => cmd_db(&args, global, guard),
+        Command::Map(args) => cmd_map(&args, global, guard),
+        Command::Dump(args) => cmd_dump(&args, global, guard),
     }
 }
 
@@ -3593,6 +3610,8 @@ fn cmd_sig(
 struct RelocCommandOutput {
     reloc: RelocReport,
     hook_portfolio: Option<HookPortfolioReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    carry_over: Option<CarryOverSummary>,
 }
 
 fn collect_overlay_hints(symbols: &SymbolTable) -> BTreeMap<u32, String> {
@@ -3639,6 +3658,7 @@ fn cmd_reloc(
 
     let new_global = GlobalOpts {
         symbols: args.new_symbols.clone(),
+        map: global.map.clone(),
         addrlib: None,
         max_ram: global.max_ram,
         max_disk: global.max_disk,
@@ -3661,6 +3681,8 @@ fn cmd_reloc(
     } else {
         BTreeMap::new()
     };
+
+    let old_sha256 = args.carry_over.as_ref().map(|_| old_ctx.pe.sha256_hex());
 
     let pre_hooks = match &hook_specs {
         Some(specs) => precompute_old_hooks(&old_ctx.pe, &old_ctx.graph, &old_ctx.rtti, specs),
@@ -3775,6 +3797,15 @@ fn cmd_reloc(
         }
     }
 
+    let new_meta_for_map = args.carry_over.as_ref().map(|_| {
+        (
+            new_pe.sha256_hex(),
+            new_pe.image_base,
+            new_pe.timestamp,
+            new_pe.size_of_image,
+        )
+    });
+
     // Release staged snapshots and full new PE before building output buffers.
     drop(old_prepared);
     drop(new_rtti_for_hooks);
@@ -3783,9 +3814,48 @@ fn cmd_reloc(
     drop(new_graph);
     drop(new_pe);
 
+    let carry_over = if let (Some(map_path), Some(old_sha), Some((new_sha, new_ib, new_ts, new_sz))) =
+        (&args.carry_over, old_sha256, new_meta_for_map)
+    {
+        let mut map_db = MapDb::open_or_create(map_path)?;
+        let old_p: String = old_sha.chars().take(12).collect();
+        let new_p: String = new_sha.chars().take(12).collect();
+        let batch_id = args
+            .batch
+            .clone()
+            .unwrap_or_else(|| format!("reloc:{old_p}->{new_p}"));
+        let agent_id = args
+            .agent
+            .clone()
+            .unwrap_or_else(|| "callscope".to_string());
+        let new_label = args.new_label.clone().unwrap_or_else(|| {
+            args.new_pe
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("new_build")
+                .to_string()
+        });
+        let req = CarryOverRequest {
+            old_pe_sha256: old_sha,
+            new_pe_sha256: new_sha,
+            new_label,
+            new_image_base: new_ib,
+            new_timestamp: new_ts,
+            new_size_of_image: new_sz,
+            min_score: args.min_score_bp as f64 / 10_000.0,
+            include_ai_guess: args.include_ai_guess,
+            agent_id,
+            batch_id,
+        };
+        Some(map_db.apply_reloc_carry_over(&req, &reloc_report)?)
+    } else {
+        None
+    };
+
     let payload = RelocCommandOutput {
         reloc: reloc_report,
         hook_portfolio,
+        carry_over,
     };
 
     if global.json {
@@ -3878,6 +3948,24 @@ fn cmd_reloc(
             s.vtable_target_changed_count
         ),
     );
+    if let Some(co) = &payload.carry_over {
+        write_kv(
+            &mut out,
+            "Map Carry-Over",
+            format!(
+                "carried={} (ai_guess={}), unchanged={}, skipped(confirmed={}, ai_guess={}, low_score={}, non_matched={}, unmapped_old={}), batch={}",
+                co.carried_over,
+                co.carried_ai_guess,
+                co.unchanged,
+                co.skipped_confirmed,
+                co.skipped_ai_guess,
+                co.skipped_low_score,
+                co.skipped_non_matched,
+                co.skipped_unmapped_old,
+                co.batch_id
+            ),
+        );
+    }
 
     write_section(
         &mut out,
@@ -5396,6 +5484,7 @@ fn cmd_update_check(
     let old_symbol_hints = collect_overlay_hints(&old_ctx.symbols);
     let new_global = GlobalOpts {
         symbols: args.new_symbols.clone(),
+        map: global.map.clone(),
         addrlib: args.new_addrlib.clone(),
         max_ram: global.max_ram,
         max_disk: global.max_disk,
@@ -7512,6 +7601,565 @@ fn cmd_db(
             Ok(CommandOutcome::ok(tbl.render()))
         }
     }
+}
+
+// ============================================================================
+// 20. map
+// ============================================================================
+
+struct PeBuildMeta {
+    sha256: String,
+    label: String,
+    image_base: u64,
+    timestamp: u32,
+    size_of_image: u32,
+}
+
+fn default_build_label(pe_path: &Path, label_opt: Option<&str>) -> String {
+    if let Some(l) = label_opt {
+        return l.to_string();
+    }
+    pe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn read_pe_build_meta(pe_path: &Path, label_opt: Option<&str>) -> Result<PeBuildMeta, CommandError> {
+    let pe = Pe64::open(pe_path)
+        .map_err(|e| format!("failed to load PE `{}`: {e}", pe_path.display()))?;
+    Ok(PeBuildMeta {
+        sha256: pe.sha256_hex(),
+        label: default_build_label(pe_path, label_opt),
+        image_base: pe.image_base,
+        timestamp: pe.timestamp,
+        size_of_image: pe.size_of_image,
+    })
+}
+
+fn resolve_pe_meta_and_rva(
+    pe_path: &Path,
+    target: &str,
+    label_opt: Option<&str>,
+    map_path: &Path,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<(PeBuildMeta, u32), CommandError> {
+    let trimmed = target.trim();
+    if let Some(hex_body) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X")) {
+        let val = u64::from_str_radix(hex_body, 16)
+            .map_err(|_| format!("invalid hex target `{target}`"))?;
+        let pe = Pe64::open(pe_path)
+            .map_err(|e| format!("failed to load PE `{}`: {e}", pe_path.display()))?;
+        let rva_u64 = if val >= pe.image_base {
+            val - pe.image_base
+        } else {
+            val
+        };
+        let rva = u32::try_from(rva_u64)
+            .map_err(|_| format!("target `{target}` exceeds 32-bit RVA range"))?;
+        let meta = PeBuildMeta {
+            sha256: pe.sha256_hex(),
+            label: default_build_label(pe_path, label_opt),
+            image_base: pe.image_base,
+            timestamp: pe.timestamp,
+            size_of_image: pe.size_of_image,
+        };
+        return Ok((meta, rva));
+    }
+
+    let mut load_global = global.clone();
+    load_global.map = if map_path.exists() {
+        Some(map_path.to_path_buf())
+    } else {
+        None
+    };
+    let ctx = AnalysisContext::load_without_vcalls(pe_path, &load_global, guard)?;
+    let rva = resolve_target(
+        &ctx.pe,
+        &ctx.graph,
+        &ctx.rtti,
+        &ctx.symbols,
+        ctx.addrlib.as_ref(),
+        target,
+    )?;
+    let meta = PeBuildMeta {
+        sha256: ctx.pe.sha256_hex(),
+        label: default_build_label(pe_path, label_opt),
+        image_base: ctx.pe.image_base,
+        timestamp: ctx.pe.timestamp,
+        size_of_image: ctx.pe.size_of_image,
+    };
+    Ok((meta, rva))
+}
+
+fn cmd_map(
+    args: &MapArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    match args {
+        MapArgs::Init { map, game } => {
+            let db = MapDb::init(map, game.as_deref())?;
+            let meta = db.meta()?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&serde_json::json!({
+                    "map": map.display().to_string(),
+                    "journal_mode": db.journal_mode()?,
+                    "meta": meta,
+                }))?));
+            }
+            let mut out = String::new();
+            write_section(&mut out, "Map Initialized");
+            write_kv(&mut out, "Path", map.display().to_string());
+            write_kv(&mut out, "Schema", meta.get("map_schema").cloned().unwrap_or_default());
+            if let Some(g) = meta.get("game_id") {
+                write_kv(&mut out, "Game", g.clone());
+            }
+            write_kv(&mut out, "Journal Mode", db.journal_mode()?);
+            Ok(CommandOutcome::ok(out))
+        }
+        MapArgs::RegisterBuild { map, pe, label } => {
+            let meta = read_pe_build_meta(pe, label.as_deref())?;
+            let mut db = MapDb::open_or_create(map)?;
+            let rec = db.register_build(
+                &meta.label,
+                &meta.sha256,
+                meta.image_base,
+                meta.timestamp,
+                meta.size_of_image,
+            )?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&rec)?));
+            }
+            let mut out = String::new();
+            write_section(&mut out, "Build Registered");
+            write_kv(&mut out, "Build ID", rec.build_id);
+            write_kv(&mut out, "Label", rec.label);
+            write_kv(&mut out, "SHA-256", rec.pe_sha256);
+            write_kv(&mut out, "ImageBase", format!("0x{:x}", rec.image_base));
+            write_kv(&mut out, "SizeOfImage", format!("0x{:x}", rec.size_of_image));
+            Ok(CommandOutcome::ok(out))
+        }
+        MapArgs::SetName {
+            map,
+            pe,
+            target,
+            name,
+            kind,
+            signature,
+            confidence,
+            agent,
+            batch,
+            evidence,
+            label,
+            force,
+        } => {
+            let kind = MapEntityKind::parse(kind)?;
+            let confidence = MapConfidence::parse(confidence)?;
+            let (meta, rva) =
+                resolve_pe_meta_and_rva(pe, target, label.as_deref(), map, global, guard)?;
+            let mut db = MapDb::open_or_create(map)?;
+            let outcome = db.set_name(&SetNameRequest {
+                pe_sha256: meta.sha256,
+                build_label: Some(meta.label),
+                image_base: meta.image_base,
+                timestamp: meta.timestamp,
+                size_of_image: meta.size_of_image,
+                rva,
+                kind,
+                name: name.clone(),
+                signature: signature.clone(),
+                confidence,
+                agent_id: agent.clone(),
+                batch_id: batch.clone(),
+                evidence_ref: evidence.clone(),
+                force: *force,
+            })?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&outcome)?));
+            }
+            Ok(CommandOutcome::ok(format!(
+                "[{}] entity {} {} -> `{}` ({}) [build={} batch={}]\n",
+                outcome.action,
+                outcome.entity_id,
+                outcome.rva_hex,
+                outcome.name,
+                outcome.confidence,
+                outcome.build_id,
+                batch
+            )))
+        }
+        MapArgs::Note {
+            map,
+            pe,
+            target,
+            entity,
+            body,
+            kind,
+            confidence,
+            agent,
+            batch,
+            evidence,
+            label,
+        } => {
+            let kind = MapEntityKind::parse(kind)?;
+            let confidence = MapConfidence::parse(confidence)?;
+            let req = if let Some(eid) = entity {
+                AddNoteRequest {
+                    entity_id: Some(*eid),
+                    pe_sha256: None,
+                    build_label: None,
+                    image_base: 0,
+                    timestamp: 0,
+                    size_of_image: 0,
+                    rva: None,
+                    kind,
+                    body: body.clone(),
+                    confidence,
+                    agent_id: agent.clone(),
+                    batch_id: batch.clone(),
+                    evidence_ref: evidence.clone(),
+                }
+            } else {
+                let pe_path = pe
+                    .as_ref()
+                    .ok_or_else(|| "`map note` requires `<pe> <target>` or `--entity <id>`".to_string())?;
+                let tgt = target
+                    .as_deref()
+                    .ok_or_else(|| "`map note` requires `<pe> <target>` or `--entity <id>`".to_string())?;
+                let (meta, rva) =
+                    resolve_pe_meta_and_rva(pe_path, tgt, label.as_deref(), map, global, guard)?;
+                AddNoteRequest {
+                    entity_id: None,
+                    pe_sha256: Some(meta.sha256),
+                    build_label: Some(meta.label),
+                    image_base: meta.image_base,
+                    timestamp: meta.timestamp,
+                    size_of_image: meta.size_of_image,
+                    rva: Some(rva),
+                    kind,
+                    body: body.clone(),
+                    confidence,
+                    agent_id: agent.clone(),
+                    batch_id: batch.clone(),
+                    evidence_ref: evidence.clone(),
+                }
+            };
+            let mut db = MapDb::open_or_create(map)?;
+            let note = db.add_note(&req)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&note)?));
+            }
+            Ok(CommandOutcome::ok(format!(
+                "Added note #{} on entity {} ({}, batch={})\n",
+                note.note_id, note.entity_id, note.confidence, note.batch_id
+            )))
+        }
+        MapArgs::List {
+            map,
+            pe,
+            min_confidence,
+            limit,
+        } => {
+            let db = MapDb::open_readonly(map)?;
+            let sha = match pe {
+                Some(pe_path) => Some(read_pe_build_meta(pe_path, None)?.sha256),
+                None => None,
+            };
+            let min_c = match min_confidence {
+                Some(raw) => Some(MapConfidence::parse(raw)?),
+                None => None,
+            };
+            let entries = db.list_entries(sha.as_deref(), min_c, *limit)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&entries)?));
+            }
+            let mut out = String::new();
+            let _ = writeln!(out, "Map Entries ({}):", entries.len());
+            if !entries.is_empty() {
+                let mut tbl = Table::new(&[
+                    ("ID", Align::Right),
+                    ("Kind", Align::Left),
+                    ("RVA", Align::Left),
+                    ("Name", Align::Left),
+                    ("Conf", Align::Left),
+                    ("Agent", Align::Left),
+                    ("Batch", Align::Left),
+                ]);
+                for e in &entries {
+                    tbl.push_row([
+                        e.entity_id.to_string(),
+                        e.kind.to_string(),
+                        e.rva_hex.clone().unwrap_or_else(|| "-".to_string()),
+                        e.name.clone(),
+                        e.effective_confidence.to_string(),
+                        e.agent_id.clone(),
+                        e.batch_id.clone(),
+                    ]);
+                }
+                out.push_str(&tbl.render());
+            }
+            Ok(CommandOutcome::ok(out))
+        }
+        MapArgs::Show {
+            map,
+            pe,
+            target,
+            entity,
+        } => {
+            let db = MapDb::open_readonly(map)?;
+            let detail = if let Some(eid) = entity {
+                db.show_entity(*eid)?
+            } else {
+                let pe_path = pe
+                    .as_ref()
+                    .ok_or_else(|| "`map show` requires `<pe> <target>` or `--entity <id>`".to_string())?;
+                let tgt = target
+                    .as_deref()
+                    .ok_or_else(|| "`map show` requires `<pe> <target>` or `--entity <id>`".to_string())?;
+                let (meta, rva) =
+                    resolve_pe_meta_and_rva(pe_path, tgt, None, map, global, guard)?;
+                db.show_by_anchor(&meta.sha256, rva)?
+            };
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&detail)?));
+            }
+            let mut out = String::new();
+            write_section(&mut out, &format!("Entity #{}", detail.entity_id));
+            write_kv(&mut out, "Kind", detail.kind.to_string());
+            write_kv(
+                &mut out,
+                "Name",
+                detail.name.clone().unwrap_or_else(|| "-".to_string()),
+            );
+            if let Some(sig) = &detail.signature {
+                write_kv(&mut out, "Signature", sig.clone());
+            }
+            if let Some(conf) = detail.claim_confidence {
+                write_kv(&mut out, "Confidence", conf.to_string());
+            }
+            if let Some(st) = &detail.status {
+                write_kv(&mut out, "Status", st.clone());
+            }
+            if !detail.anchors.is_empty() {
+                let _ = writeln!(out, "Anchors ({}):", detail.anchors.len());
+                for a in &detail.anchors {
+                    let _ = writeln!(
+                        out,
+                        "  {} ({}) {} [{} {} batch={}]",
+                        a.build_label, a.build_id, a.rva_hex, a.confidence, a.status, a.batch_id
+                    );
+                }
+            }
+            if !detail.notes.is_empty() {
+                let _ = writeln!(out, "Notes ({}):", detail.notes.len());
+                for n in &detail.notes {
+                    let _ = writeln!(
+                        out,
+                        "  #{} [{} {}] {}",
+                        n.note_id, n.confidence, n.agent_id, n.body
+                    );
+                }
+            }
+            if !detail.history.is_empty() {
+                let _ = writeln!(out, "History ({}):", detail.history.len());
+                for h in &detail.history {
+                    let _ = writeln!(
+                        out,
+                        "  #{} {} {} -> {} ({}, batch={})",
+                        h.id,
+                        h.action,
+                        h.prev_name.as_deref().unwrap_or("-"),
+                        h.new_name,
+                        h.new_confidence,
+                        h.batch_id
+                    );
+                }
+            }
+            Ok(CommandOutcome::ok(out))
+        }
+        MapArgs::History {
+            map,
+            entity,
+            batch,
+            limit,
+        } => {
+            let db = MapDb::open_readonly(map)?;
+            let rows = db.history(*entity, batch.as_deref(), *limit)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&rows)?));
+            }
+            let mut out = String::new();
+            let _ = writeln!(out, "Claim History ({}):", rows.len());
+            if !rows.is_empty() {
+                let mut tbl = Table::new(&[
+                    ("ID", Align::Right),
+                    ("Entity", Align::Right),
+                    ("Action", Align::Left),
+                    ("Prev", Align::Left),
+                    ("New", Align::Left),
+                    ("Conf", Align::Left),
+                    ("Batch", Align::Left),
+                ]);
+                for r in &rows {
+                    tbl.push_row([
+                        r.id.to_string(),
+                        r.entity_id.to_string(),
+                        r.action.clone(),
+                        r.prev_name.clone().unwrap_or_else(|| "-".to_string()),
+                        r.new_name.clone(),
+                        r.new_confidence.to_string(),
+                        r.batch_id.clone(),
+                    ]);
+                }
+                out.push_str(&tbl.render());
+            }
+            Ok(CommandOutcome::ok(out))
+        }
+        MapArgs::Rollback { map, batch, agent } => {
+            let mut db = MapDb::open_or_create(map)?;
+            let summary = db.rollback_batch(batch, agent)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&summary)?));
+            }
+            Ok(CommandOutcome::ok(format!(
+                "Rolled back batch `{}`: claims_reverted={}, anchors_reverted={}, notes_retracted={}\n",
+                summary.batch_id,
+                summary.claims_reverted,
+                summary.anchors_reverted,
+                summary.notes_retracted
+            )))
+        }
+        MapArgs::ExportSymbols {
+            map,
+            pe,
+            min_confidence,
+        } => {
+            let min_c = MapConfidence::parse(min_confidence)?;
+            let meta = read_pe_build_meta(pe, None)?;
+            let db = MapDb::open_readonly(map)?;
+            let syms = db.symbols_for_build(&meta.sha256, min_c)?;
+            let mut obj: BTreeMap<String, String> = BTreeMap::new();
+            for (rva, name, _) in syms {
+                obj.insert(format!("0x{rva:x}"), name);
+            }
+            Ok(CommandOutcome::ok(to_pretty_json(&obj)?))
+        }
+        MapArgs::ExportJsonl { map, clean_room } => {
+            let db = MapDb::open_readonly(map)?;
+            let jsonl = db.export_jsonl(*clean_room)?;
+            if *clean_room {
+                let leaks = check_clean_room_leaks(&jsonl);
+                if !leaks.is_empty() {
+                    return Err(CommandError::Message(format!(
+                        "refusing to emit clean-room JSONL: detected {} potential leak(s): {}",
+                        leaks.len(),
+                        leaks.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+                    )));
+                }
+            }
+            Ok(CommandOutcome::ok(jsonl))
+        }
+    }
+}
+
+// ============================================================================
+// 21. dump
+// ============================================================================
+
+#[derive(Serialize)]
+struct DumpCommandOutput {
+    mode: String,
+    count: usize,
+    functions: Vec<decomp::DisassembledFunction>,
+}
+
+fn cmd_dump(
+    args: &DumpArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let mode = args.mode.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "asm" => {}
+        "c" | "both" => {
+            return Err(CommandError::Message(format!(
+                "`dump --mode {mode}` requires the native C++ decompiler worker (Milestone 2 `callscope-decomp`), which is not installed yet; use `--mode asm` for labeled Intel-syntax disassembly"
+            )));
+        }
+        other => {
+            return Err(CommandError::Message(format!(
+                "invalid `--mode` value `{other}` for `dump` (supported: asm; upcoming Milestone 2: c, both)"
+            )));
+        }
+    }
+
+    let ctx = AnalysisContext::load(&args.pe, global, guard)?;
+    let map_info = match &global.map {
+        Some(map_path) => {
+            let db = MapDb::open_readonly(map_path).map_err(|e| {
+                format!("failed to open map DB `{}`: {e}", map_path.display())
+            })?;
+            Some((db, ctx.pe.sha256_hex()))
+        }
+        None => None,
+    };
+
+    let opts = DumpOptions {
+        max_insns: args.max_insns,
+        include_raw_bytes: args.raw_bytes,
+        force_packed: args.force_packed,
+    };
+
+    let mut functions = Vec::with_capacity(args.targets.len());
+    for target in &args.targets {
+        let rva = resolve_target(
+            &ctx.pe,
+            &ctx.graph,
+            &ctx.rtti,
+            &ctx.symbols,
+            ctx.addrlib.as_ref(),
+            target,
+        )?;
+        let mut dis = disassemble_function(
+            &ctx.pe,
+            &ctx.graph,
+            &ctx.rtti,
+            &ctx.symbols,
+            rva,
+            &opts,
+        )
+        .map_err(|e: DumpError| CommandError::Message(e.to_string()))?;
+
+        if let Some((db, sha)) = &map_info {
+            let notes = db.notes_for_anchor(sha, dis.primary_rva)?;
+            for n in notes {
+                dis.notes
+                    .push(format!("[{} | {}] {}", n.confidence, n.agent_id, n.body));
+            }
+        }
+        functions.push(dis);
+    }
+
+    if global.json {
+        let payload = DumpCommandOutput {
+            mode,
+            count: functions.len(),
+            functions,
+        };
+        return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+    }
+
+    let mut out = String::new();
+    for (i, f) in functions.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&render_disasm_text(f));
+    }
+    Ok(CommandOutcome::ok(out))
 }
 
 #[cfg(test)]
