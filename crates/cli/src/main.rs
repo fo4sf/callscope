@@ -12,9 +12,55 @@ use std::io::{self, Write as _};
 use std::process::ExitCode;
 
 use args::{format_help, parse_args, CliAction};
+use commands::CommandError;
+use pe64::{MemoryGuard, MemoryLimitSpec};
 
-fn run() -> Result<ExitCode, String> {
-    let action = parse_args(env::args().skip(1))?;
+fn resolve_runtime_guard(global: &args::GlobalOpts) -> Result<MemoryGuard, String> {
+    let spec = match global.max_ram {
+        Some(s) => s,
+        None => match env::var("CALLSCOPE_MAX_RAM") {
+            Ok(raw) if !raw.trim().is_empty() => MemoryLimitSpec::parse(&raw)
+                .map_err(|e| format!("invalid CALLSCOPE_MAX_RAM env var: {e}"))?,
+            _ => MemoryLimitSpec::Auto,
+        },
+    };
+
+    let threads = match global.threads {
+        Some(n) => Some(n),
+        None => match env::var("CALLSCOPE_THREADS") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim();
+                if trimmed.eq_ignore_ascii_case("auto") {
+                    None
+                } else {
+                    let n = trimmed.parse::<usize>().map_err(|_| {
+                        format!("invalid CALLSCOPE_THREADS env var `{raw}` (expected >= 1 or `auto`)")
+                    })?;
+                    if n == 0 {
+                        return Err("CALLSCOPE_THREADS must be >= 1 (or `auto`)".to_string());
+                    }
+                    Some(n)
+                }
+            }
+            _ => None,
+        },
+    };
+
+    let low_ram = global.low_ram
+        || env::var("CALLSCOPE_LOW_RAM")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+
+    Ok(MemoryGuard::from_options(
+        spec,
+        threads,
+        low_ram,
+        global.strict_max_ram,
+    ))
+}
+
+fn run() -> Result<ExitCode, CommandError> {
+    let action = parse_args(env::args().skip(1)).map_err(CommandError::Message)?;
     match action {
         CliAction::Help(topic) => {
             println!("{}", format_help(topic.as_deref()));
@@ -25,27 +71,39 @@ fn run() -> Result<ExitCode, String> {
             Ok(ExitCode::SUCCESS)
         }
         CliAction::Run { global, command } => {
-            let outcome = commands::execute(*command, &global)?;
+            let guard = resolve_runtime_guard(&global).map_err(CommandError::Message)?;
+            let eff_threads = guard.effective_threads();
+            let _ = rayon::ThreadPoolBuilder::new()
+                .num_threads(eff_threads)
+                .build_global();
+
+            let outcome = commands::execute(*command, &global, &guard)?;
             if let Some(out_path) = &global.out {
                 if let Some(parent) = out_path.parent() {
                     if !parent.as_os_str().is_empty() {
                         fs::create_dir_all(parent).map_err(|e| {
-                            format!("failed to create directory `{}`: {e}", parent.display())
+                            CommandError::Message(format!(
+                                "failed to create directory `{}`: {e}",
+                                parent.display()
+                            ))
                         })?;
                     }
                 }
                 fs::write(out_path, &outcome.output).map_err(|e| {
-                    format!("failed to write output `{}`: {e}", out_path.display())
+                    CommandError::Message(format!(
+                        "failed to write output `{}`: {e}",
+                        out_path.display()
+                    ))
                 })?;
             } else {
                 let mut stdout = io::stdout().lock();
                 stdout
                     .write_all(outcome.output.as_bytes())
-                    .map_err(|e| format!("failed to write to stdout: {e}"))?;
+                    .map_err(|e| CommandError::Message(format!("failed to write to stdout: {e}")))?;
                 if !outcome.output.ends_with('\n') {
-                    stdout
-                        .write_all(b"\n")
-                        .map_err(|e| format!("failed to write newline to stdout: {e}"))?;
+                    stdout.write_all(b"\n").map_err(|e| {
+                        CommandError::Message(format!("failed to write newline to stdout: {e}"))
+                    })?;
                 }
             }
             Ok(ExitCode::from(outcome.exit_code))
@@ -56,9 +114,13 @@ fn run() -> Result<ExitCode, String> {
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
-        Err(msg) => {
+        Err(CommandError::Message(msg)) => {
             eprintln!("error: {msg}");
             ExitCode::FAILURE
+        }
+        Err(CommandError::MemoryLimit(exc)) => {
+            eprintln!("error: {exc}");
+            ExitCode::from(3)
         }
     }
 }

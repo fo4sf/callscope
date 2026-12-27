@@ -510,3 +510,51 @@ fn fixture_v2_callgraph_reflects_inlined_mid_beta_and_shifted_vtable_slot() {
         .iter()
         .any(|c| c.caller_rva == export_rva(entry, "dispatch_all")));
 }
+
+#[test]
+fn chunked_low_ram_callgraph_matches_fast_build_bit_for_bit() {
+    let manifest = load_manifest();
+    for key in ["v1", "v2"] {
+        let (pe, fast) = open_fixture(&manifest, key);
+
+        let balanced = CallGraph::build_with_options(
+            &pe,
+            &graph::GraphBuildOptions {
+                batch_size: Some(4),
+                sequential: false,
+            },
+        );
+        let low_ram = CallGraph::build_with_options(
+            &pe,
+            &graph::GraphBuildOptions {
+                batch_size: Some(3),
+                sequential: true,
+            },
+        );
+
+        for (label, other) in [("balanced", &balanced), ("low_ram", &low_ram)] {
+            assert_eq!(fast.functions, other.functions, "{key}/{label}: functions differ");
+            assert_eq!(fast.call_edges, other.call_edges, "{key}/{label}: call_edges differ");
+            assert_eq!(
+                fast.indirect_calls, other.indirect_calls,
+                "{key}/{label}: indirect_calls differ"
+            );
+            assert_eq!(fast.data_xrefs, other.data_xrefs, "{key}/{label}: data_xrefs differ");
+            assert_eq!(
+                fast.data_ptr_xrefs, other.data_ptr_xrefs,
+                "{key}/{label}: data_ptr_xrefs differ"
+            );
+            assert_eq!(
+                fast.intra_branches, other.intra_branches,
+                "{key}/{label}: intra_branches differ"
+            );
+            assert_eq!(fast.icf_groups, other.icf_groups, "{key}/{label}: icf_groups differ");
+            assert_eq!(
+                fast.masked_icf_groups, other.masked_icf_groups,
+                "{key}/{label}: masked_icf_groups differ"
+            );
+            assert_eq!(fast.summary(), other.summary(), "{key}/{label}: summary differs");
+        }
+    }
+}
+

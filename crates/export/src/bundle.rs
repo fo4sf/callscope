@@ -323,6 +323,18 @@ impl CallMapBundle {
         serde_json::to_string_pretty(self)
     }
 
+    /// Stream this bundle as compact JSON directly into `writer` (avoids buffering a giant
+    /// multi-hundred-MB `String` in RAM on large binaries).
+    pub fn write_json<W: std::io::Write>(&self, writer: W) -> Result<(), serde_json::Error> {
+        serde_json::to_writer(writer, self)
+    }
+
+    /// Stream this bundle as pretty-printed JSON directly into `writer` (avoids buffering a
+    /// giant multi-hundred-MB `String` in RAM on large binaries).
+    pub fn write_json_pretty<W: std::io::Write>(&self, writer: W) -> Result<(), serde_json::Error> {
+        serde_json::to_writer_pretty(writer, self)
+    }
+
     /// Deserialize a [`CallMapBundle`] from JSON.
     pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
         serde_json::from_str(s)

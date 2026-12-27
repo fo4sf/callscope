@@ -471,6 +471,34 @@ impl AddrLibDiffReport {
     }
 }
 
+/// Compact pre-extracted metadata for an old [`AddrLib`] against its [`Pe64`] image,
+/// allowing callers (e.g. staged low-RAM `update-check`) to drop `old_pe` completely
+/// before loading `new_pe` from disk.
+#[derive(Debug, Clone)]
+pub struct OldAddrLibSnapshot {
+    pub module_name: String,
+    pub game_version: [u32; 4],
+    /// `(id, old_rva, old_symbol, old_section)` in deterministic ascending ID order.
+    pub entries: Vec<(u64, u32, Option<String>, Option<String>)>,
+}
+
+impl OldAddrLibSnapshot {
+    /// Capture lightweight per-ID symbol and section names from `old_pe` + `old_lib`.
+    pub fn capture(old_pe: &Pe64, old_lib: &AddrLib) -> Self {
+        let mut entries = Vec::with_capacity(old_lib.id_to_rva.len());
+        for (&id, &old_rva) in &old_lib.id_to_rva {
+            let old_symbol = first_export_name(old_pe, old_rva);
+            let old_section = old_pe.section_of_rva(old_rva).map(|s| s.name.clone());
+            entries.push((id, old_rva, old_symbol, old_section));
+        }
+        Self {
+            module_name: old_lib.module_name.clone(),
+            game_version: old_lib.game_version,
+            entries,
+        }
+    }
+}
+
 /// Diff two Address Libraries across two PE32+ builds, partitioning IDs into `added`, `removed`,
 /// `moved`, and `unchanged` buckets sorted deterministically by ID.
 pub fn diff_addrlibs(
@@ -479,14 +507,27 @@ pub fn diff_addrlibs(
     new_pe: &Pe64,
     new_lib: &AddrLib,
 ) -> AddrLibDiffReport {
+    let snap = OldAddrLibSnapshot::capture(old_pe, old_lib);
+    diff_addrlibs_from_snapshot(&snap, new_pe, new_lib)
+}
+
+/// Diff a pre-captured [`OldAddrLibSnapshot`] against `(new_pe, new_lib)` without needing
+/// `old_pe` resident in memory.
+pub fn diff_addrlibs_from_snapshot(
+    old_snap: &OldAddrLibSnapshot,
+    new_pe: &Pe64,
+    new_lib: &AddrLib,
+) -> AddrLibDiffReport {
     let mut added = Vec::new();
     let mut removed = Vec::new();
     let mut moved = Vec::new();
     let mut unchanged = Vec::new();
+    let mut old_ids = std::collections::HashSet::with_capacity(old_snap.entries.len());
 
-    for (&id, &old_rva) in &old_lib.id_to_rva {
-        let old_symbol = first_export_name(old_pe, old_rva);
-        let old_section = old_pe.section_of_rva(old_rva).map(|s| s.name.clone());
+    for (id, old_rva, old_symbol, old_section) in &old_snap.entries {
+        let id = *id;
+        let old_rva = *old_rva;
+        old_ids.insert(id);
 
         if let Some(&new_rva) = new_lib.id_to_rva.get(&id) {
             let new_symbol = first_export_name(new_pe, new_rva);
@@ -503,9 +544,9 @@ pub fn diff_addrlibs(
                 old_rva: Some(old_rva),
                 new_rva: Some(new_rva),
                 delta: Some(delta),
-                old_symbol,
+                old_symbol: old_symbol.clone(),
                 new_symbol,
-                old_section,
+                old_section: old_section.clone(),
                 new_section,
             };
             if delta == 0 {
@@ -520,16 +561,16 @@ pub fn diff_addrlibs(
                 old_rva: Some(old_rva),
                 new_rva: None,
                 delta: None,
-                old_symbol,
+                old_symbol: old_symbol.clone(),
                 new_symbol: None,
-                old_section,
+                old_section: old_section.clone(),
                 new_section: None,
             });
         }
     }
 
     for (&id, &new_rva) in &new_lib.id_to_rva {
-        if !old_lib.id_to_rva.contains_key(&id) {
+        if !old_ids.contains(&id) {
             let new_symbol = first_export_name(new_pe, new_rva);
             let new_section = new_pe.section_of_rva(new_rva).map(|s| s.name.clone());
             added.push(DiffEntry {
@@ -547,9 +588,9 @@ pub fn diff_addrlibs(
     }
 
     AddrLibDiffReport {
-        old_module_name: old_lib.module_name.clone(),
-        old_version: old_lib.game_version,
-        old_count: old_lib.len(),
+        old_module_name: old_snap.module_name.clone(),
+        old_version: old_snap.game_version,
+        old_count: old_snap.entries.len(),
         new_module_name: new_lib.module_name.clone(),
         new_version: new_lib.game_version,
         new_count: new_lib.len(),

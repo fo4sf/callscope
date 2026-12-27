@@ -37,22 +37,22 @@ flowchart LR
     REL --> EXP["export\ncallmap.v1, HTML5, DOT,\nMermaid, safe summary"]
     TR --> EXP
     AL --> EXP
-    EXP --> CLI["cli\nStandalone callscope binary\n(17 subcommands)"]
+    EXP --> CLI["cli\nStandalone callscope binary\n(18 subcommands)"]
     EXP --> PY1["scripts/callmap_sqlite.py\nIndexed SQLite cache"]
     EXP --> PY2["scripts/c2scope_odl_bridge.py\nc2scope & odl bridge"]
 ```
 
 | Component | Path | Responsibility |
 | :--- | :--- | :--- |
-| **`pe64`** | `crates/pe64` | Pure-Rust Win64 PE32+ parser: sections, standard & delay imports, exports, `DIR64` relocs, `.pdata`/`.xdata` unwind decoder, global `UNW_FLAG_CHAININFO` cold-chunk inversion, EH handler classification (`CxxFrameHandler3`, `CxxFrameHandler4`, `CScopeTable`), ASCII/UTF-16LE string scanner, and multi-format `SymbolTable` overlay loader (`JSON`, `c2builds`, `JSONL`, `CSV`). |
-| **`graph`** | `crates/graph` | Parallel `iced-x86` x86-64 function decoder covering `.pdata` chunks + inferred non-`.pdata` leaves, direct/tail/import call edges with transparent thunk unwrapping, non-IAT indirect call classification (`VtableSlot`, `RipMem`, `RegDirect`, `OtherMem`), RIP-relative data/string/code-addr-taken xrefs, `DIR64` pointer xrefs, intra-function branches, and exact + RIP-masked ICF clustering. |
+| **`pe64`** | `crates/pe64` | Pure-Rust Win64 PE32+ parser: sections, standard & delay imports, exports, `DIR64` relocs, `.pdata`/`.xdata` unwind decoder, global `UNW_FLAG_CHAININFO` cold-chunk inversion, EH handler classification (`CxxFrameHandler3`, `CxxFrameHandler4`, `CScopeTable`), ASCII/UTF-16LE string scanner, multi-format `SymbolTable` overlay loader (`JSON`, `c2builds`, `JSONL`, `CSV`), and cross-platform hardware RAM detection + adaptive `MemoryProfile`/`MemoryGuard` (`memory.rs`). |
+| **`graph`** | `crates/graph` | Parallel or chunked low-RAM `iced-x86` x86-64 function decoder (`GraphBuildOptions`) covering `.pdata` chunks + inferred non-`.pdata` leaves, direct/tail/import call edges with transparent thunk unwrapping, non-IAT indirect call classification (`VtableSlot`, `RipMem`, `RegDirect`, `OtherMem`), RIP-relative data/string/code-addr-taken xrefs, `DIR64` pointer xrefs, intra-function branches, and exact + RIP-masked ICF clustering. |
 | **`rtti`** | `crates/rtti` | MSVC x64 RTTI (`RTTICompleteObjectLocator`, `TypeDescriptor`, `RTTIClassHierarchyDescriptor`, `RTTIBaseClassDescriptor`) scanner, RTTI name demangler, primary & secondary MI vtable recovery, `_purecall` stub detection, `this`-adjustor thunk decoding (`add`/`sub`/`lea rcx` + `jmp`), ctor/dtor identification, per-slot override matrices, and static `VcallResolution` (`ExactLocal`, `HierarchyNarrowed`, `SlotWide`). |
 | **`hookaudit`** | `crates/hookaudit` | Automated hook-site safety auditor: 5-byte `rel32` and 14-byte `abs64` stolen-byte analysis, RIP-relative relocation patching, branch-into-stolen-bytes hazards, `.xdata` prologue overlap/split checks, LTCG non-standard register liveness, hotpatch padding & near code-cave feasibility, ranked strategies (`IatHook`, `VtableSwap`, `CallsitePatch`, `InlineDetour5B`, `InlineDetour14B`), single-callsite audit, and verified-unique masked byte signatures with ICF anchor suggestions. |
-| **`reloc`** | `crates/reloc` | 3-wave stripped/hinted cross-build binary relocation (`ExactAnchor` -> `StructuralFingerprint` -> `CallgraphPropagation`), `InlinedIntoCallers` and `Ambiguous` classification, RTTI vtable slot diffing (`Inserted`, `Removed`, `SlotShifted`, `TargetChanged`), and hook portfolio re-auditing (`Safe`, `PrologueChanged`, `VtableSlotShifted`, `InlinedIntoCallers`, `Ambiguous`, `Unmatched`, `UnsafeOnNewBuild`). |
+| **`reloc`** | `crates/reloc` | 3-wave stripped/hinted cross-build binary relocation (`ExactAnchor` -> `StructuralFingerprint` -> `CallgraphPropagation`) with compact 256-bit streaming RIP-masked digests and staged `PreparedRelocBinary` low-RAM mode (releasing `old_pe` + `old_graph` before loading `new_pe`), `InlinedIntoCallers` and `Ambiguous` classification, RTTI vtable slot diffing (`Inserted`, `Removed`, `SlotShifted`, `TargetChanged`), and hook portfolio re-auditing. |
 | **`trace`** | `crates/trace` | Native Windows `MDMP` minidump parser (`ThreadListStream`, `ModuleListStream`, `MemoryListStream`, `ExceptionStream`, `Memory64ListStream`), true `.pdata`/`.xdata` virtual stack unwinder with call-graph edge verification and rejected stale-pointer diagnostics, plus `trace.edge.v1` JSONL dynamic trace fusion onto the static call graph with runtime RTTI `rcx_col_rva` annotation. |
-| **`addrlib`** | `crates/addrlib` | Address Library v2 (`HEADER_V2` delta-compressed) and v5 (`HEADER_V5` dense `[u32]`) binary reader/writer, PE/`.pdata`/RTTI/vtable cross-validator catching mid-function, out-of-image, duplicate-RVA, non-code, and ICF-aliased IDs, cross-build diffing, C++/CommonLib plugin contract scanner (`scanner.rs`), fail-closed declarative `callscope.contract.v1` verifier (27 explicit `RefuseStep` codes), and symbolic C++17 `constexpr` guard header emitter. |
-| **`export`** | `crates/export` | Unified `callmap.v1` JSON bundle serializer, Graphviz DOT and Mermaid (`flowchart LR` + `classDiagram`) exporters, self-contained zero-CDN single-file HTML5 explorer (6 interactive tabs + SVG call neighborhood graph), and zero-address redacted Markdown/JSON exporter (`D-PIP-34` policy) + `check_clean_room_leaks` auditor. |
-| **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all 17 subcommands (`info`..`export`, plus `scan-contracts` and `update-check`) with plain-English summaries, terminal tables, `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
+| **`addrlib`** | `crates/addrlib` | Address Library v2 (`HEADER_V2` delta-compressed) and v5 (`HEADER_V5` dense `[u32]`) binary reader/writer, PE/`.pdata`/RTTI/vtable cross-validator catching mid-function, out-of-image, duplicate-RVA, non-code, and ICF-aliased IDs, cross-build diffing (including staged `OldAddrLibSnapshot`), C++/CommonLib plugin contract scanner (`scanner.rs`), fail-closed declarative `callscope.contract.v1` verifier (27 explicit `RefuseStep` codes), and symbolic C++17 `constexpr` guard header emitter. |
+| **`export`** | `crates/export` | Unified `callmap.v1` streaming JSON bundle serializer (`write_json_pretty`), Graphviz DOT and Mermaid (`flowchart LR` + `classDiagram`) exporters, self-contained zero-CDN single-file HTML5 explorer (6 interactive tabs + SVG call neighborhood graph), and zero-address redacted Markdown/JSON exporter (`D-PIP-34` policy) + `check_clean_room_leaks` auditor. |
+| **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all 18 subcommands (`sysinfo`, `info`..`export`, `scan-contracts`, `update-check`) with hardware-aware adaptive memory scaling (`--max-ram`, `--low-ram`, `--threads`), plain-English summaries, terminal tables, `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
 | **`scripts/`** | `scripts/` | 100% Python 3.12 stdlib companion tools: `callmap_sqlite.py` (indexed SQLite cache + read-only SQL helper), `c2scope_odl_bridge.py` (`c2builds` & `odl/pdb_reader` symbol converters + zero-leak `c2scope`/`odl` diagnostic router), and `test_scripts.py` (`unittest` suite). |
 
 ---
@@ -73,6 +73,7 @@ Pre-built Windows (`callscope.exe`, statically linked against the MSVC CRT so no
 Get-FileHash .\callscope-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256
 Expand-Archive .\callscope-*-x86_64-pc-windows-msvc.zip -DestinationPath .\callscope
 .\callscope\callscope.exe --version
+.\callscope\callscope.exe sysinfo
 .\callscope\callscope.exe info "C:\Path\To\Target.exe"
 ```
 
@@ -81,6 +82,7 @@ Expand-Archive .\callscope-*-x86_64-pc-windows-msvc.zip -DestinationPath .\calls
 sha256sum -c SHA256SUMS.txt --ignore-missing
 tar -xzf callscope-*-x86_64-unknown-linux-gnu.tar.gz
 ./callscope-*-x86_64-unknown-linux-gnu/callscope --version
+./callscope-*-x86_64-unknown-linux-gnu/callscope sysinfo
 ```
 
 **Submit test results (humans & AI agents):** Follow [`TESTING.md`](TESTING.md) and post timings, peak RAM, errors, or `--safe-summary-md` output on **[Issue #1 (Real-Binary Test Results)](https://github.com/fo4sf/callscope/issues/1)** or in **[GitHub Discussions](https://github.com/fo4sf/callscope/discussions)** (please do not attach proprietary binaries, `.dmp` dumps, or raw hex addresses).
@@ -113,7 +115,7 @@ cargo build --release --bin callscope
 
 ---
 
-## Global Options & Target Specifiers
+## Global Options, Hardware Scaling & Target Specifiers
 
 Global options are accepted before or after any subcommand:
 
@@ -121,6 +123,10 @@ Global options are accepted before or after any subcommand:
 | :--- | :--- |
 | `--symbols <file>` | Load a symbol overlay file (`JSON` address map, `c2scope` `tools/c2builds/*.json`, JSON array, `JSONL`, or `CSV`/`TSV`). Repeatable. |
 | `--addrlib <versionlib.bin>` | Load an Address Library v2 or v5 binary to enable `id:<N>` target resolution and overlay naming. |
+| `--max-ram <budget>` | Memory target/cap: `auto` (default — scans host/container RAM and sets `min(50% total, available - OS reserve)`), bare GiB (`8`, `16`), suffixed size (`16G`, `4096M`, `1.5GB`), percentage (`75%`), or `unlimited`. Also reads `CALLSCOPE_MAX_RAM`. Explicit caps abort cleanly with exit code `3` if live RSS exceeds the limit. |
+| `--low-ram` | Force low-memory execution profile (chunked call-graph decoding, sequential passes, staged dual-PE relocation dropping `old_pe` + `old_graph` before opening `new_pe`, and streaming JSON export — slower, much lower peak RAM, bit-for-bit identical results). Also reads `CALLSCOPE_LOW_RAM=1`. |
+| `--strict-max-ram` | Fail closed with exit code `3` on pre-flight estimates and live RSS even under `--max-ram auto`. Without this flag, weak machines under `auto` automatically step down to `balanced`/`low-ram` instead of refusing large `.exe` files. |
+| `--threads <N\|auto>` | Override worker thread count (`auto` uses all logical CPU threads in `fast` mode — e.g. 32 threads on a 16-core/32-thread desktop — and automatically caps threads in `balanced`/`low-ram` profiles). Also reads `CALLSCOPE_THREADS`. |
 | `--json` | Emit structured JSON instead of human-readable tables. |
 | `--out <file>` | Write primary output to `<file>` instead of stdout (automatically enables `--json` when `<file>` ends with `.json`). |
 | `-h`, `--help` | Show top-level or per-subcommand help (`callscope <subcommand> --help`). |
@@ -134,12 +140,18 @@ Target arguments (`<target>`, `<from>`, `<to>`, `--root`, `--func`, `--hook-targ
 
 ---
 
-## Complete 17-Subcommand CLI Reference
+## Complete 18-Subcommand CLI Reference
 
-### 1. `info` — PE32+, `.pdata`/`.xdata`, RTTI & Call-Graph Overview
+### 0. `sysinfo` — Hardware RAM, CPU Threads & Active Memory Budget
+```bash
+callscope sysinfo
+callscope sysinfo --max-ram 75% --threads 16 --json
+```
+
+### 1. `info` — PE32+, `.pdata`/`.xdata`, RTTI, Call-Graph & Memory Overview
 ```bash
 callscope info fixtures/build/fixture_v1.dll
-callscope info fixtures/build/fixture_v1.dll --json
+callscope info fixtures/build/fixture_v1.dll --low-ram --json
 ```
 
 ### 2. `funcs` — List & Filter Discovered Functions

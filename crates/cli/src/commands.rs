@@ -1,4 +1,4 @@
-//! Target resolution and execution of all 15 `callscope` subcommands.
+//! Target resolution and execution of all 18 `callscope` subcommands.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -6,27 +6,31 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use addrlib::{
-    diff_addrlibs, generate_cpp_guard_header, scan_plugin_sources, validate_addrlib,
-    verify_contracts, AddrLib, AddrLibDiffReport, AddrLibFormat, AddrLibIssue,
-    AddrLibValidationReport, ContractManifest, ContractReport, IssueSeverity, PluginScanReport,
-    ScanOptions,
+    diff_addrlibs, diff_addrlibs_from_snapshot, generate_cpp_guard_header, scan_plugin_sources,
+    validate_addrlib, verify_contracts, AddrLib, AddrLibDiffReport, AddrLibFormat, AddrLibIssue,
+    AddrLibValidationReport, ContractManifest, ContractReport, IssueSeverity, OldAddrLibSnapshot,
+    PluginScanReport, ScanOptions,
 };
 use export::{
     check_clean_room_leaks, export_dot, export_html, export_mermaid_calls, export_mermaid_rtti,
     export_safe_summary_json, export_safe_summary_markdown, CallMapBundle, DiagramOptions,
 };
 use graph::{
-    CallEdge, CallGraph, CallGraphSummary, CallKind, DataPtrXref, DataXref, IndirectKind,
-    ReachableNode, XrefKind,
+    CallEdge, CallGraph, CallGraphSummary, CallKind, DataPtrXref, DataXref, GraphBuildOptions,
+    IndirectKind, ReachableNode, XrefKind,
 };
 use hookaudit::{
     audit_callsite, audit_function, generate_signature_with_rtti, parse_pattern,
     scan_parsed_pattern, CallsiteAuditReport, DetourAudit, HookAuditReport, SignatureOptions,
     StrategyKind, StrategyTargets, Verdict,
 };
-use pe64::{EhKind, Pe64, PeSummary, SectionInfo, SymbolTable, UnwindInfo};
+use pe64::{
+    format_bytes, EhKind, MemoryBudgetSnapshot, MemoryGuard, MemoryLimitExceeded, MemoryProfile,
+    Pe64, PeSummary, SectionInfo, SymbolTable, UnwindInfo,
+};
 use reloc::{
-    relocate_binaries, relocate_hooks, HookPortfolioReport, HookRelocVerdict, HookSpec,
+    precompute_old_hooks, relocate_binaries, relocate_hooks, relocate_hooks_with_precomputed_old,
+    relocate_prepared, HookPortfolioReport, HookRelocVerdict, HookSpec, PreparedRelocBinary,
     RelocOptions, RelocReport, RelocStatus, VtableDiff, VtableSlotStatus,
 };
 use rtti::{
@@ -51,6 +55,26 @@ use crate::format::{
     fmt_section_perms, fmt_signed_hex, fmt_va, opt_symbol_name, truncate_str, write_kv,
     write_section, Align, Table,
 };
+
+/// Error returned by CLI command execution, distinguishing memory budget limits (exit code 3)
+/// from general CLI/parse/I/O errors (exit code 1).
+#[derive(Debug)]
+pub enum CommandError {
+    Message(String),
+    MemoryLimit(MemoryLimitExceeded),
+}
+
+impl From<String> for CommandError {
+    fn from(s: String) -> Self {
+        Self::Message(s)
+    }
+}
+
+impl From<MemoryLimitExceeded> for CommandError {
+    fn from(e: MemoryLimitExceeded) -> Self {
+        Self::MemoryLimit(e)
+    }
+}
 
 /// Result of running a CLI subcommand, pairing rendered output with an exit code.
 #[derive(Debug, Clone)]
@@ -79,30 +103,72 @@ pub struct AnalysisContext {
     pub rtti: RttiIndex,
     pub symbols: SymbolTable,
     pub addrlib: Option<AddrLib>,
+    pub profile: MemoryProfile,
 }
 
 impl AnalysisContext {
-    pub fn load(pe_path: &Path, global: &GlobalOpts) -> Result<Self, String> {
-        Self::load_with_vcalls(pe_path, global, true)
+    pub fn load(
+        pe_path: &Path,
+        global: &GlobalOpts,
+        guard: &MemoryGuard,
+    ) -> Result<Self, CommandError> {
+        Self::load_with_vcalls(pe_path, global, true, guard)
     }
 
-    pub fn load_without_vcalls(pe_path: &Path, global: &GlobalOpts) -> Result<Self, String> {
-        Self::load_with_vcalls(pe_path, global, false)
+    pub fn load_without_vcalls(
+        pe_path: &Path,
+        global: &GlobalOpts,
+        guard: &MemoryGuard,
+    ) -> Result<Self, CommandError> {
+        Self::load_with_vcalls(pe_path, global, false, guard)
     }
 
     pub fn load_with_vcalls(
         pe_path: &Path,
         global: &GlobalOpts,
         resolve_vcalls: bool,
-    ) -> Result<Self, String> {
+        guard: &MemoryGuard,
+    ) -> Result<Self, CommandError> {
+        Self::load_with_profile(pe_path, global, resolve_vcalls, guard, None)
+    }
+
+    pub fn load_with_profile(
+        pe_path: &Path,
+        global: &GlobalOpts,
+        resolve_vcalls: bool,
+        guard: &MemoryGuard,
+        profile_override: Option<MemoryProfile>,
+    ) -> Result<Self, CommandError> {
+        let detected_profile = guard.check_pe_file(
+            &format!("before loading PE `{}`", pe_path.display()),
+            pe_path,
+            2,
+        )?;
+        let profile = profile_override.unwrap_or(detected_profile);
+        if profile_override.is_none() && profile != MemoryProfile::Fast {
+            eprintln!(
+                "[memory] using `{profile}` profile for `{}` (chunked decode; trading speed for lower peak RAM)",
+                pe_path.display()
+            );
+        }
+
         let pe = Pe64::open(pe_path)
             .map_err(|e| format!("failed to load PE `{}`: {e}", pe_path.display()))?;
-        let graph = CallGraph::build(&pe);
+        guard.check(&format!("after loading PE `{}`", pe_path.display()))?;
+
+        let graph = CallGraph::build_with_options(&pe, &GraphBuildOptions::for_profile(profile));
+        guard.check(&format!(
+            "after building call graph for `{}`",
+            pe_path.display()
+        ))?;
+
         let rtti = if resolve_vcalls {
             RttiIndex::scan(&pe, &graph)
         } else {
             RttiIndex::scan_without_vcalls(&pe, &graph)
         };
+        guard.check(&format!("after scanning RTTI for `{}`", pe_path.display()))?;
+
         let mut symbols = pe.symbol_table();
         for sym_path in &global.symbols {
             symbols.load_file(sym_path).map_err(|e| {
@@ -118,12 +184,14 @@ impl AnalysisContext {
             })?),
             None => None,
         };
+        guard.check("after loading symbols/addrlib")?;
         Ok(Self {
             pe,
             graph,
             rtti,
             symbols,
             addrlib,
+            profile,
         })
     }
 
@@ -462,26 +530,31 @@ fn split_bracket_selector(s: &str) -> (&str, Option<&str>) {
     (s, None)
 }
 
-/// Dispatch a parsed [`Command`] with [`GlobalOpts`].
-pub fn execute(command: Command, global: &GlobalOpts) -> Result<CommandOutcome, String> {
+/// Dispatch a parsed [`Command`] with [`GlobalOpts`] and active [`MemoryGuard`].
+pub fn execute(
+    command: Command,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
     match command {
-        Command::Info(args) => cmd_info(&args, global),
-        Command::Funcs(args) => cmd_funcs(&args, global),
-        Command::Callers(args) => cmd_callers(&args, global),
-        Command::Callees(args) => cmd_callees(&args, global),
-        Command::Path(args) => cmd_path(&args, global),
-        Command::Xrefs(args) => cmd_xrefs(&args, global),
-        Command::Rtti(args) => cmd_rtti(&args, global),
-        Command::Vcall(args) => cmd_vcall(&args, global),
-        Command::Hook(args) => cmd_hook(&args, global),
-        Command::Sig(args) => cmd_sig(&args, global),
-        Command::Reloc(args) => cmd_reloc(&args, global),
-        Command::UnwindDump(args) => cmd_unwind_dump(&args, global),
-        Command::MergeTrace(args) => cmd_merge_trace(&args, global),
-        Command::AddrlibCheck(args) => cmd_addrlib_check(&args, global),
-        Command::ScanContracts(args) => cmd_scan_contracts(&args, global),
-        Command::UpdateCheck(args) => cmd_update_check(&args, global),
-        Command::Export(args) => cmd_export(&args, global),
+        Command::Sysinfo => cmd_sysinfo(global, guard),
+        Command::Info(args) => cmd_info(&args, global, guard),
+        Command::Funcs(args) => cmd_funcs(&args, global, guard),
+        Command::Callers(args) => cmd_callers(&args, global, guard),
+        Command::Callees(args) => cmd_callees(&args, global, guard),
+        Command::Path(args) => cmd_path(&args, global, guard),
+        Command::Xrefs(args) => cmd_xrefs(&args, global, guard),
+        Command::Rtti(args) => cmd_rtti(&args, global, guard),
+        Command::Vcall(args) => cmd_vcall(&args, global, guard),
+        Command::Hook(args) => cmd_hook(&args, global, guard),
+        Command::Sig(args) => cmd_sig(&args, global, guard),
+        Command::Reloc(args) => cmd_reloc(&args, global, guard),
+        Command::UnwindDump(args) => cmd_unwind_dump(&args, global, guard),
+        Command::MergeTrace(args) => cmd_merge_trace(&args, global, guard),
+        Command::AddrlibCheck(args) => cmd_addrlib_check(&args, global, guard),
+        Command::ScanContracts(args) => cmd_scan_contracts(&args, global, guard),
+        Command::UpdateCheck(args) => cmd_update_check(&args, global, guard),
+        Command::Export(args) => cmd_export(&args, global, guard),
     }
 }
 
@@ -501,6 +574,33 @@ fn write_artifact_file(path: &Path, content: &str) -> Result<usize, String> {
     fs::write(path, content)
         .map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
     Ok(content.len())
+}
+
+fn write_bundle_json_streaming(path: &Path, bundle: &CallMapBundle) -> Result<usize, String> {
+    use std::io::{BufWriter, Write as _};
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!("failed to create directory `{}`: {e}", parent.display())
+            })?;
+        }
+    }
+    let file = fs::File::create(path)
+        .map_err(|e| format!("failed to create `{}`: {e}", path.display()))?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    bundle
+        .write_json_pretty(&mut writer)
+        .map_err(|e| format!("failed to serialize callmap.v1 bundle to `{}`: {e}", path.display()))?;
+    writer
+        .flush()
+        .map_err(|e| format!("failed to flush `{}`: {e}", path.display()))?;
+    let bytes = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+    Ok(bytes)
+}
+
+fn pe_file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 // ============================================================================
@@ -644,6 +744,150 @@ fn resolve_json_rva(v: &Value, ctx: &AnalysisContext, idx: usize) -> Result<u32,
 }
 
 // ============================================================================
+// 0. sysinfo
+// ============================================================================
+
+#[derive(Serialize)]
+struct SysinfoOutput {
+    schema: &'static str,
+    version: &'static str,
+    os: &'static str,
+    arch: &'static str,
+    plain_english_summary: String,
+    memory: MemoryBudgetSnapshot,
+}
+
+fn render_memory_budget_section(out: &mut String, snap: &MemoryBudgetSnapshot) {
+    write_section(out, "Memory & Hardware Budget");
+    match (snap.system_total_bytes, snap.system_available_bytes) {
+        (Some(tot), Some(avail)) => {
+            write_kv(
+                out,
+                "System RAM",
+                format!("{} total / {} available", format_bytes(tot), format_bytes(avail)),
+            );
+        }
+        _ => write_kv(out, "System RAM", "unavailable on this platform"),
+    }
+    if let Some(cg) = snap.cgroup_limit_bytes {
+        write_kv(out, "Container Limit", format_bytes(cg));
+    }
+    write_kv(
+        out,
+        "Active --max-ram",
+        format!(
+            "{} (mode: {}, enforcement: {})",
+            snap.effective_limit_human,
+            snap.mode,
+            if snap.strict {
+                "strict"
+            } else if snap.mode == "auto" {
+                "adaptive (auto-scales to low-ram instead of refusing)"
+            } else if snap.mode == "unlimited" {
+                "off"
+            } else {
+                "live-rss cap"
+            }
+        ),
+    );
+    write_kv(out, "Execution Profile", snap.profile.to_string());
+    write_kv(
+        out,
+        "Worker Threads",
+        format!(
+            "{} active / {} CPU threads detected",
+            snap.effective_threads, snap.cpu_threads
+        ),
+    );
+    match (snap.process_rss_bytes, snap.process_peak_rss_bytes) {
+        (Some(rss), Some(peak)) => write_kv(
+            out,
+            "Process RSS",
+            format!("{} current / {} peak", format_bytes(rss), format_bytes(peak)),
+        ),
+        (Some(rss), None) => write_kv(out, "Process RSS", format_bytes(rss)),
+        _ => {}
+    }
+}
+
+fn format_guard_progress_line(
+    prefix: &str,
+    guard: &MemoryGuard,
+    profile: MemoryProfile,
+) -> String {
+    let snap = guard.snapshot_for_profile(profile);
+    match (snap.system_total_bytes, snap.system_available_bytes) {
+        (Some(tot), Some(avail)) => format!(
+            "[{prefix}] memory budget: {} (mode: {}, profile: {}, system {} total / {} avail, {} threads)",
+            snap.effective_limit_human,
+            snap.mode,
+            snap.profile,
+            format_bytes(tot),
+            format_bytes(avail),
+            snap.effective_threads
+        ),
+        _ => format!(
+            "[{prefix}] memory budget: {} (mode: {}, profile: {}, {} threads)",
+            snap.effective_limit_human, snap.mode, snap.profile, snap.effective_threads
+        ),
+    }
+}
+
+fn cmd_sysinfo(
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let snap = guard.snapshot();
+    let plain_english_summary = match (snap.system_total_bytes, snap.system_available_bytes) {
+        (Some(tot), Some(avail)) => format!(
+            "Detected {} of system RAM ({} available) and {} logical CPU thread(s). \
+             Active callscope memory target is {} (mode: {}, profile: {}), using {} worker thread(s). \
+             Large executables automatically step down to balanced/low-ram chunked & staged execution on tighter systems instead of being refused.",
+            format_bytes(tot),
+            format_bytes(avail),
+            snap.cpu_threads,
+            snap.effective_limit_human,
+            snap.mode,
+            snap.profile,
+            snap.effective_threads,
+        ),
+        _ => format!(
+            "Detected {} logical CPU thread(s) (OS memory query unavailable). \
+             Active callscope memory target is {} (mode: {}, profile: {}), using {} worker thread(s).",
+            snap.cpu_threads,
+            snap.effective_limit_human,
+            snap.mode,
+            snap.profile,
+            snap.effective_threads,
+        ),
+    };
+
+    let payload = SysinfoOutput {
+        schema: "callscope.sysinfo.v1",
+        version: env!("CARGO_PKG_VERSION"),
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        plain_english_summary,
+        memory: snap,
+    };
+
+    if global.json {
+        return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+    }
+
+    let mut out = String::new();
+    write_section(&mut out, "Plain-English Summary");
+    let _ = writeln!(out, "  {}", payload.plain_english_summary);
+    render_memory_budget_section(&mut out, &payload.memory);
+    write_kv(
+        &mut out,
+        "Override Flags",
+        "--max-ram auto|16G|4096M|75%|unlimited, --low-ram, --strict-max-ram, --threads N (or CALLSCOPE_MAX_RAM / CALLSCOPE_LOW_RAM / CALLSCOPE_THREADS)",
+    );
+    Ok(CommandOutcome::ok(out))
+}
+
+// ============================================================================
 // 1. info
 // ============================================================================
 
@@ -657,10 +901,15 @@ struct InfoOutput {
     sections: Vec<SectionInfo>,
     graph: CallGraphSummary,
     rtti: RttiSummary,
+    memory: MemoryBudgetSnapshot,
 }
 
-fn cmd_info(args: &InfoArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+fn cmd_info(
+    args: &InfoArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load(&args.pe, global, guard)?;
     let pe_sum = ctx.pe.summary();
     let graph_sum = ctx.graph.summary();
     let rtti_sum = ctx.rtti.summary();
@@ -688,6 +937,7 @@ fn cmd_info(args: &InfoArgs, global: &GlobalOpts) -> Result<CommandOutcome, Stri
         eprintln!("warning: {w}");
     }
 
+    let memory = guard.snapshot_for_profile(ctx.profile);
     let payload = InfoOutput {
         binary: args.pe.display().to_string(),
         pe: pe_sum.clone(),
@@ -697,6 +947,7 @@ fn cmd_info(args: &InfoArgs, global: &GlobalOpts) -> Result<CommandOutcome, Stri
         sections: ctx.pe.sections.clone(),
         graph: graph_sum.clone(),
         rtti: rtti_sum.clone(),
+        memory: memory.clone(),
     };
 
     if global.json {
@@ -864,6 +1115,8 @@ fn cmd_info(args: &InfoArgs, global: &GlobalOpts) -> Result<CommandOutcome, Stri
         ),
     );
 
+    render_memory_budget_section(&mut out, &payload.memory);
+
     Ok(CommandOutcome::ok(out))
 }
 
@@ -900,8 +1153,12 @@ struct FuncsOutput {
     functions: Vec<FuncRow>,
 }
 
-fn cmd_funcs(args: &FuncsArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
+fn cmd_funcs(
+    args: &FuncsArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global, guard)?;
     let filter_lower = args.filter.as_ref().map(|f| f.to_ascii_lowercase());
 
     let mut rows = Vec::new();
@@ -1091,8 +1348,12 @@ struct CallersOutput {
     vtable_slots: Vec<VtableSlotRef>,
 }
 
-fn cmd_callers(args: &CallersArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
+fn cmd_callers(
+    args: &CallersArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global, guard)?;
     let target_rva = ctx.resolve(&args.target)?;
 
     let mut direct_callers = Vec::new();
@@ -1306,8 +1567,12 @@ struct CalleesOutput {
     indirect_sites: Vec<IndirectSiteRow>,
 }
 
-fn cmd_callees(args: &CalleesArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+fn cmd_callees(
+    args: &CalleesArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load(&args.pe, global, guard)?;
     let target_rva = ctx.resolve(&args.target)?;
 
     let reachable: Vec<ReachableNode> = ctx.graph.callees(target_rva, args.depth);
@@ -1492,8 +1757,12 @@ struct PathOutput {
     paths: Vec<PathEntry>,
 }
 
-fn cmd_path(args: &PathArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load_with_vcalls(&args.pe, global, args.trace.is_some())?;
+fn cmd_path(
+    args: &PathArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load_with_vcalls(&args.pe, global, args.trace.is_some(), guard)?;
     let from_rva = ctx.resolve(&args.from)?;
     let to_rva = ctx.resolve(&args.to)?;
 
@@ -1793,8 +2062,12 @@ fn format_xref_row(x: &DataXref, ctx: &AnalysisContext) -> XrefEntryRow {
     }
 }
 
-fn cmd_xrefs(args: &XrefsArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
+fn cmd_xrefs(
+    args: &XrefsArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global, guard)?;
 
     if let Some(substr) = &args.string_substr {
         let raw_hits = ctx.graph.string_xrefs_ci(&ctx.pe, substr);
@@ -2054,8 +2327,12 @@ fn parse_slot_index_arg(s: &str) -> Result<usize, String> {
     }
 }
 
-fn cmd_rtti(args: &RttiArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
+fn cmd_rtti(
+    args: &RttiArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global, guard)?;
 
     // Mode 1: --overrides <class> <slot>
     if let Some((cls_name, slot_str)) = &args.overrides {
@@ -2357,8 +2634,12 @@ fn parse_vcall_slot_offset(rtti: &RttiIndex, raw: &str) -> Result<u32, String> {
     }
 }
 
-fn cmd_vcall(args: &VcallArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+fn cmd_vcall(
+    args: &VcallArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load(&args.pe, global, guard)?;
 
     let slot_offset_filter = match &args.slot {
         Some(s) => Some(parse_vcall_slot_offset(&ctx.rtti, s)?),
@@ -2531,8 +2812,12 @@ fn cmd_vcall(args: &VcallArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
 // 9. hook
 // ============================================================================
 
-fn cmd_hook(args: &HookArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load_with_vcalls(&args.pe, global, args.callsite)?;
+fn cmd_hook(
+    args: &HookArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load_with_vcalls(&args.pe, global, args.callsite, guard)?;
     let target_rva = ctx.resolve(&args.target)?;
 
     if args.callsite {
@@ -2960,8 +3245,12 @@ struct SigScanOutput {
     matches: Vec<SigScanHit>,
 }
 
-fn cmd_sig(args: &SigArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
+fn cmd_sig(
+    args: &SigArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global, guard)?;
 
     if let Some(pat_str) = &args.scan {
         let parsed = parse_pattern(pat_str)
@@ -3148,12 +3437,26 @@ fn collect_overlay_hints(symbols: &SymbolTable) -> BTreeMap<u32, String> {
     map
 }
 
-fn cmd_reloc(args: &RelocArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
+fn cmd_reloc(
+    args: &RelocArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let combined_pe_bytes = pe_file_size(&args.old_pe).saturating_add(pe_file_size(&args.new_pe));
+    let profile = guard.select_profile(combined_pe_bytes);
+    eprintln!("{}", format_guard_progress_line("reloc", guard, profile));
+
     let mut old_global = global.clone();
     old_global.symbols.extend(args.old_symbols.iter().cloned());
     let t_old = std::time::Instant::now();
     eprintln!("[reloc] loading old PE: {}...", args.old_pe.display());
-    let old_ctx = AnalysisContext::load_without_vcalls(&args.old_pe, &old_global)?;
+    let old_ctx = AnalysisContext::load_with_profile(
+        &args.old_pe,
+        &old_global,
+        false,
+        guard,
+        Some(profile),
+    )?;
     eprintln!(
         "[reloc] old PE ready ({} funcs, {} RTTI classes) in {:.2}s",
         old_ctx.graph.functions.len(),
@@ -3161,44 +3464,144 @@ fn cmd_reloc(args: &RelocArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
         t_old.elapsed().as_secs_f64()
     );
 
+    let old_symbol_hints = collect_overlay_hints(&old_ctx.symbols);
+    let hook_specs: Option<Vec<HookSpec>> = match &args.hooks {
+        Some(path) => Some(load_hook_specs(path, &old_ctx)?),
+        None => None,
+    };
+
     let new_global = GlobalOpts {
         symbols: args.new_symbols.clone(),
         addrlib: None,
+        max_ram: global.max_ram,
+        low_ram: global.low_ram,
+        strict_max_ram: global.strict_max_ram,
+        threads: global.threads,
         json: global.json,
         out: None,
     };
-    let t_new = std::time::Instant::now();
-    eprintln!("[reloc] loading new PE: {}...", args.new_pe.display());
-    let new_ctx = AnalysisContext::load_without_vcalls(&args.new_pe, &new_global)?;
-    eprintln!(
-        "[reloc] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
-        new_ctx.graph.functions.len(),
-        new_ctx.rtti.classes.len(),
-        t_new.elapsed().as_secs_f64()
-    );
 
-    let opts = RelocOptions {
-        use_export_names: args.use_exports,
-        old_symbol_hints: collect_overlay_hints(&old_ctx.symbols),
-        new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
-        progress: true,
-        ..RelocOptions::default()
+    // Precompute human-table labels for old functions only when human text output is requested,
+    // so staged mode can release `old_ctx` completely before loading `new_pe`.
+    let old_labels: BTreeMap<u32, String> = if !global.json && profile.staged_dual_pe() {
+        old_ctx
+            .graph
+            .functions
+            .iter()
+            .map(|f| (f.primary_rva, old_ctx.label(f.primary_rva)))
+            .collect()
+    } else {
+        BTreeMap::new()
     };
 
-    let reloc_report = relocate_binaries(
-        &old_ctx.pe,
-        &old_ctx.graph,
-        &old_ctx.rtti,
-        &new_ctx.pe,
-        &new_ctx.graph,
-        &new_ctx.rtti,
-        &opts,
-    );
+    let (old_ctx_opt, new_ctx, reloc_report, hook_portfolio) = if profile.staged_dual_pe() {
+        let pre_hooks = match &hook_specs {
+            Some(specs) => precompute_old_hooks(&old_ctx.pe, &old_ctx.graph, &old_ctx.rtti, specs),
+            None => Vec::new(),
+        };
+        let t_prep = std::time::Instant::now();
+        let old_prepared = PreparedRelocBinary::extract(
+            &old_ctx.pe,
+            &old_ctx.graph,
+            old_ctx.rtti,
+            profile.sequential_passes(),
+        );
+        drop(old_ctx.pe);
+        drop(old_ctx.graph);
+        drop(old_ctx.symbols);
+        drop(old_ctx.addrlib);
+        eprintln!(
+            "[reloc] staged old PE snapshot ({} funcs) in {:.2}s; released old PE before loading new PE",
+            old_prepared.function_count(),
+            t_prep.elapsed().as_secs_f64()
+        );
+        guard.check("after staging old PE for reloc")?;
 
-    let hook_portfolio = match &args.hooks {
-        Some(path) => {
-            let specs = load_hook_specs(path, &old_ctx)?;
-            Some(relocate_hooks(
+        let t_new = std::time::Instant::now();
+        eprintln!("[reloc] loading new PE: {}...", args.new_pe.display());
+        let new_ctx = AnalysisContext::load_with_profile(
+            &args.new_pe,
+            &new_global,
+            false,
+            guard,
+            Some(profile),
+        )?;
+        eprintln!(
+            "[reloc] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
+            new_ctx.graph.functions.len(),
+            new_ctx.rtti.classes.len(),
+            t_new.elapsed().as_secs_f64()
+        );
+
+        let new_prepared = PreparedRelocBinary::extract(
+            &new_ctx.pe,
+            &new_ctx.graph,
+            new_ctx.rtti.clone(),
+            profile.sequential_passes(),
+        );
+        let opts = RelocOptions {
+            use_export_names: args.use_exports,
+            old_symbol_hints,
+            new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
+            progress: true,
+            low_ram: profile.sequential_passes(),
+            ..RelocOptions::default()
+        };
+        let reloc_report = relocate_prepared(&old_prepared, &new_prepared, &opts);
+        drop(new_prepared);
+        guard.check("after staged relocation")?;
+
+        let hook_portfolio = hook_specs.as_ref().map(|specs| {
+            relocate_hooks_with_precomputed_old(
+                old_prepared.rtti(),
+                &pre_hooks,
+                &new_ctx.pe,
+                &new_ctx.graph,
+                &new_ctx.rtti,
+                &reloc_report,
+                specs,
+            )
+        });
+        (None, new_ctx, reloc_report, hook_portfolio)
+    } else {
+        let t_new = std::time::Instant::now();
+        eprintln!("[reloc] loading new PE: {}...", args.new_pe.display());
+        let new_ctx = AnalysisContext::load_with_profile(
+            &args.new_pe,
+            &new_global,
+            false,
+            guard,
+            Some(profile),
+        )?;
+        eprintln!(
+            "[reloc] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
+            new_ctx.graph.functions.len(),
+            new_ctx.rtti.classes.len(),
+            t_new.elapsed().as_secs_f64()
+        );
+
+        let opts = RelocOptions {
+            use_export_names: args.use_exports,
+            old_symbol_hints,
+            new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
+            progress: true,
+            low_ram: false,
+            ..RelocOptions::default()
+        };
+
+        let reloc_report = relocate_binaries(
+            &old_ctx.pe,
+            &old_ctx.graph,
+            &old_ctx.rtti,
+            &new_ctx.pe,
+            &new_ctx.graph,
+            &new_ctx.rtti,
+            &opts,
+        );
+        guard.check("after relocation")?;
+
+        let hook_portfolio = hook_specs.as_ref().map(|specs| {
+            relocate_hooks(
                 &old_ctx.pe,
                 &old_ctx.graph,
                 &old_ctx.rtti,
@@ -3206,10 +3609,10 @@ fn cmd_reloc(args: &RelocArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
                 &new_ctx.graph,
                 &new_ctx.rtti,
                 &reloc_report,
-                &specs,
-            ))
-        }
-        None => None,
+                specs,
+            )
+        });
+        (Some(old_ctx), new_ctx, reloc_report, hook_portfolio)
     };
 
     let payload = RelocCommandOutput {
@@ -3315,9 +3718,16 @@ fn cmd_reloc(args: &RelocArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
             Some(ns) => format!("{}->{}", m.old_size_bytes, ns),
             None => format!("{}->-", m.old_size_bytes),
         };
+        let old_label = match &old_ctx_opt {
+            Some(octx) => octx.label(m.old_rva),
+            None => old_labels
+                .get(&m.old_rva)
+                .cloned()
+                .unwrap_or_else(|| format!("sub_{:x}", m.old_rva)),
+        };
         ftbl.push_row([
             fmt_rva(m.old_rva),
-            old_ctx.label(m.old_rva),
+            old_label,
             fmt_opt_rva(m.new_rva),
             status_str,
             format!("{:.2}", m.confidence),
@@ -3453,8 +3863,12 @@ fn render_vtable_diff(out: &mut String, vd: &VtableDiff) {
 // 12. unwind-dump
 // ============================================================================
 
-fn cmd_unwind_dump(args: &UnwindDumpArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+fn cmd_unwind_dump(
+    args: &UnwindDumpArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load(&args.pe, global, guard)?;
     let dump = Minidump::open(&args.dump)
         .map_err(|e| format!("failed to parse minidump `{}`: {e}", args.dump.display()))?;
     let opts = UnwindOptions {
@@ -3644,8 +4058,12 @@ struct MergeTraceOutput {
     hook_coverage: Option<HookCoverageReport>,
 }
 
-fn cmd_merge_trace(args: &MergeTraceArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+fn cmd_merge_trace(
+    args: &MergeTraceArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load(&args.pe, global, guard)?;
     let trace_edges = parse_trace_jsonl_file(&args.trace)
         .map_err(|e| format!("failed to parse trace `{}`: {e}", args.trace.display()))?;
     let merged = merge_trace(&ctx.pe, &ctx.graph, &ctx.rtti, &trace_edges);
@@ -3958,8 +4376,9 @@ fn check_version_pins_against(
 fn cmd_addrlib_check(
     args: &AddrlibCheckArgs,
     global: &GlobalOpts,
-) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global)?;
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load_without_vcalls(&args.pe, global, guard)?;
     let lib = AddrLib::open(&args.versionlib).map_err(|e| {
         format!(
             "failed to load Address Library `{}`: {e}",
@@ -3971,6 +4390,11 @@ fn cmd_addrlib_check(
 
     let diff = match &args.diff {
         Some((new_pe_path, new_lib_path)) => {
+            guard.check_pe_file(
+                &format!("before loading diff PE `{}`", new_pe_path.display()),
+                new_pe_path,
+                2,
+            )?;
             let new_pe = Pe64::open(new_pe_path).map_err(|e| {
                 format!("failed to load new PE `{}`: {e}", new_pe_path.display())
             })?;
@@ -3980,6 +4404,7 @@ fn cmd_addrlib_check(
                     new_lib_path.display()
                 )
             })?;
+            guard.check("after loading diff PE for addrlib-check")?;
             Some(diff_addrlibs(&ctx.pe, &lib, &new_pe, &new_lib))
         }
         None => None,
@@ -4318,7 +4743,9 @@ struct ScanContractsOutput {
 fn cmd_scan_contracts(
     args: &ScanContractsArgs,
     global: &GlobalOpts,
-) -> Result<CommandOutcome, String> {
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    guard.check("before scanning plugin sources")?;
     let refs: Vec<&Path> = args.paths.iter().map(PathBuf::as_path).collect();
     let opts = ScanOptions {
         manifest_name: args.name.clone(),
@@ -4587,38 +5014,8 @@ struct UpdateCheckOutput {
 fn cmd_update_check(
     args: &UpdateCheckArgs,
     global: &GlobalOpts,
-) -> Result<CommandOutcome, String> {
-    let old_addrlib_path = args.old_addrlib.as_ref().or(global.addrlib.as_ref());
-    let mut old_global = global.clone();
-    old_global.addrlib = old_addrlib_path.cloned();
-    old_global.symbols.extend(args.old_symbols.iter().cloned());
-
-    let t_old = std::time::Instant::now();
-    eprintln!("[update-check] loading old PE: {}...", args.old_pe.display());
-    let old_ctx = AnalysisContext::load_without_vcalls(&args.old_pe, &old_global)?;
-    eprintln!(
-        "[update-check] old PE ready ({} funcs, {} RTTI classes) in {:.2}s",
-        old_ctx.graph.functions.len(),
-        old_ctx.rtti.classes.len(),
-        t_old.elapsed().as_secs_f64()
-    );
-
-    let new_global = GlobalOpts {
-        symbols: args.new_symbols.clone(),
-        addrlib: args.new_addrlib.clone(),
-        json: global.json,
-        out: None,
-    };
-    let t_new = std::time::Instant::now();
-    eprintln!("[update-check] loading new PE: {}...", args.new_pe.display());
-    let new_ctx = AnalysisContext::load_without_vcalls(&args.new_pe, &new_global)?;
-    eprintln!(
-        "[update-check] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
-        new_ctx.graph.functions.len(),
-        new_ctx.rtti.classes.len(),
-        t_new.elapsed().as_secs_f64()
-    );
-
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
     let old_name = args
         .old_pe
         .file_name()
@@ -4632,78 +5029,83 @@ fn cmd_update_check(
         .unwrap_or("new.exe")
         .to_string();
 
-    // 1. Optional Address Library validation & diffing.
-    let old_addrlib_validation = old_ctx
-        .addrlib
-        .as_ref()
-        .map(|lib| validate_addrlib(&old_ctx.pe, &old_ctx.graph, &old_ctx.rtti, lib));
-    let new_addrlib_validation = new_ctx
-        .addrlib
-        .as_ref()
-        .map(|lib| validate_addrlib(&new_ctx.pe, &new_ctx.graph, &new_ctx.rtti, lib));
-    let addrlib_diff = match (old_ctx.addrlib.as_ref(), new_ctx.addrlib.as_ref()) {
-        (Some(olib), Some(nlib)) => Some(diff_addrlibs(&old_ctx.pe, olib, &new_ctx.pe, nlib)),
-        _ => None,
-    };
+    let combined_pe_bytes = pe_file_size(&args.old_pe).saturating_add(pe_file_size(&args.new_pe));
+    let profile = guard.select_profile(combined_pe_bytes);
+    eprintln!(
+        "{}",
+        format_guard_progress_line("update-check", guard, profile)
+    );
 
-    // 2. Load/scan plugin contracts & check runtime version pins against new Address Library.
+    // Load/scan plugin contracts first (lightweight source/JSON only) so staged mode can resolve
+    // old contract RVAs and hook specs before dropping the old PE + CallGraph.
     let (manifest_opt, scan_report) = load_and_merge_contracts(
         args.contracts.as_deref(),
         &args.scan,
         args.variant,
         Some(&new_name),
     )?;
-    let version_pin_mismatches = new_ctx
-        .addrlib
-        .as_ref()
-        .map(|nlib| check_version_pins_against(scan_report.as_ref(), nlib.game_version))
-        .unwrap_or_default();
 
-    // 3. Verify contracts against new_pe + new_addrlib (when new_addrlib is supplied).
-    let new_contracts = match (manifest_opt.as_ref(), new_ctx.addrlib.as_ref()) {
-        (Some(manifest), Some(nlib)) => Some(verify_contracts(
-            &new_ctx.pe,
-            &new_ctx.graph,
-            &new_ctx.rtti,
-            nlib,
-            manifest,
-        )),
-        _ => None,
-    };
+    let old_addrlib_path = args.old_addrlib.as_ref().or(global.addrlib.as_ref());
+    let mut old_global = global.clone();
+    old_global.addrlib = old_addrlib_path.cloned();
+    old_global.symbols.extend(args.old_symbols.iter().cloned());
 
-    // 4. Cross-build relocation & RTTI vtable slot diffing.
-    let reloc_opts = RelocOptions {
-        use_export_names: args.use_exports,
-        old_symbol_hints: collect_overlay_hints(&old_ctx.symbols),
-        new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
-        progress: true,
-        ..RelocOptions::default()
-    };
-    let reloc_report = relocate_binaries(
-        &old_ctx.pe,
-        &old_ctx.graph,
-        &old_ctx.rtti,
-        &new_ctx.pe,
-        &new_ctx.graph,
-        &new_ctx.rtti,
-        &reloc_opts,
+    let t_old = std::time::Instant::now();
+    eprintln!("[update-check] loading old PE: {}...", args.old_pe.display());
+    let old_ctx = AnalysisContext::load_with_profile(
+        &args.old_pe,
+        &old_global,
+        false,
+        guard,
+        Some(profile),
+    )?;
+    eprintln!(
+        "[update-check] old PE ready ({} funcs, {} RTTI classes) in {:.2}s",
+        old_ctx.graph.functions.len(),
+        old_ctx.rtti.classes.len(),
+        t_old.elapsed().as_secs_f64()
     );
 
-    // 5. Build unified hook portfolio from explicit `--hooks` plus any hook-annotated contracts.
+    // 1. Old-side Address Library validation & compact diff snapshot.
+    let old_addrlib_validation = old_ctx
+        .addrlib
+        .as_ref()
+        .map(|lib| validate_addrlib(&old_ctx.pe, &old_ctx.graph, &old_ctx.rtti, lib));
+    let old_addrlib_snap = old_ctx
+        .addrlib
+        .as_ref()
+        .map(|lib| OldAddrLibSnapshot::capture(&old_ctx.pe, lib));
+
+    // Resolve old contract RVAs and ICF flags before potentially dropping old_ctx.
+    let mut contract_old_rvas: Vec<Option<u32>> = Vec::new();
+    let mut contract_old_is_icf: Vec<bool> = Vec::new();
+    if let Some(manifest) = &manifest_opt {
+        contract_old_rvas.reserve(manifest.functions.len());
+        contract_old_is_icf.reserve(manifest.functions.len());
+        for fc in &manifest.functions {
+            let old_rva = fc
+                .id
+                .and_then(|id| old_ctx.addrlib.as_ref().and_then(|lib| lib.rva_for_id(id)))
+                .or(fc.rva);
+            let is_icf = old_rva
+                .and_then(|r| old_ctx.graph.func_containing(r))
+                .is_some_and(|f| f.icf_group_id.is_some());
+            contract_old_rvas.push(old_rva);
+            contract_old_is_icf.push(is_icf);
+        }
+    }
+
+    // Build unified hook portfolio from explicit `--hooks` plus any hook-annotated contracts.
     let mut hook_specs: Vec<HookSpec> = match &args.hooks {
         Some(path) => load_hook_specs(path, &old_ctx)?,
         None => Vec::new(),
     };
     let mut seen_hook_rvas: BTreeSet<u32> = hook_specs.iter().map(|h| h.old_rva).collect();
     if let Some(manifest) = &manifest_opt {
-        for fc in &manifest.functions {
+        for (fc, &old_rva) in manifest.functions.iter().zip(contract_old_rvas.iter()) {
             if fc.require_hook_strategy.is_none() && fc.expected_slot_index.is_none() {
                 continue;
             }
-            let old_rva = fc
-                .id
-                .and_then(|id| old_ctx.addrlib.as_ref().and_then(|lib| lib.rva_for_id(id)))
-                .or(fc.rva);
             if let Some(rva) = old_rva {
                 if seen_hook_rvas.insert(rva) {
                     hook_specs.push(HookSpec {
@@ -4718,19 +5120,170 @@ fn cmd_update_check(
         }
     }
 
-    let hook_portfolio = if !hook_specs.is_empty() {
-        Some(relocate_hooks(
+    let old_symbol_hints = collect_overlay_hints(&old_ctx.symbols);
+    let new_global = GlobalOpts {
+        symbols: args.new_symbols.clone(),
+        addrlib: args.new_addrlib.clone(),
+        max_ram: global.max_ram,
+        low_ram: global.low_ram,
+        strict_max_ram: global.strict_max_ram,
+        threads: global.threads,
+        json: global.json,
+        out: None,
+    };
+
+    let (new_ctx, reloc_report, hook_portfolio) = if profile.staged_dual_pe() {
+        // Staged Balanced / LowRam path: precompute old hook audits & compact relocation snapshot,
+        // then DROP `old_ctx` (`old_pe` + `old_graph`) completely before opening `new_pe`!
+        let pre_hooks = if hook_specs.is_empty() {
+            Vec::new()
+        } else {
+            precompute_old_hooks(&old_ctx.pe, &old_ctx.graph, &old_ctx.rtti, &hook_specs)
+        };
+        let t_prep = std::time::Instant::now();
+        let old_prepared = PreparedRelocBinary::extract(
+            &old_ctx.pe,
+            &old_ctx.graph,
+            old_ctx.rtti,
+            profile.sequential_passes(),
+        );
+        drop(old_ctx.pe);
+        drop(old_ctx.graph);
+        drop(old_ctx.symbols);
+        drop(old_ctx.addrlib);
+        eprintln!(
+            "[update-check] staged old PE snapshot ({} funcs) in {:.2}s; released old PE before loading new PE",
+            old_prepared.function_count(),
+            t_prep.elapsed().as_secs_f64()
+        );
+        guard.check("after staging old PE for update-check")?;
+
+        let t_new = std::time::Instant::now();
+        eprintln!("[update-check] loading new PE: {}...", args.new_pe.display());
+        let new_ctx = AnalysisContext::load_with_profile(
+            &args.new_pe,
+            &new_global,
+            false,
+            guard,
+            Some(profile),
+        )?;
+        eprintln!(
+            "[update-check] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
+            new_ctx.graph.functions.len(),
+            new_ctx.rtti.classes.len(),
+            t_new.elapsed().as_secs_f64()
+        );
+
+        let new_prepared = PreparedRelocBinary::extract(
+            &new_ctx.pe,
+            &new_ctx.graph,
+            new_ctx.rtti.clone(),
+            profile.sequential_passes(),
+        );
+        let reloc_opts = RelocOptions {
+            use_export_names: args.use_exports,
+            old_symbol_hints,
+            new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
+            progress: true,
+            low_ram: profile.sequential_passes(),
+            ..RelocOptions::default()
+        };
+        let reloc_report = relocate_prepared(&old_prepared, &new_prepared, &reloc_opts);
+        drop(new_prepared);
+        guard.check("after staged relocation in update-check")?;
+
+        let hook_portfolio = if !hook_specs.is_empty() {
+            Some(relocate_hooks_with_precomputed_old(
+                old_prepared.rtti(),
+                &pre_hooks,
+                &new_ctx.pe,
+                &new_ctx.graph,
+                &new_ctx.rtti,
+                &reloc_report,
+                &hook_specs,
+            ))
+        } else {
+            None
+        };
+        (new_ctx, reloc_report, hook_portfolio)
+    } else {
+        // Fast path: full parallel feature extraction with both PEs resident.
+        let t_new = std::time::Instant::now();
+        eprintln!("[update-check] loading new PE: {}...", args.new_pe.display());
+        let new_ctx = AnalysisContext::load_with_profile(
+            &args.new_pe,
+            &new_global,
+            false,
+            guard,
+            Some(profile),
+        )?;
+        eprintln!(
+            "[update-check] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
+            new_ctx.graph.functions.len(),
+            new_ctx.rtti.classes.len(),
+            t_new.elapsed().as_secs_f64()
+        );
+
+        let reloc_opts = RelocOptions {
+            use_export_names: args.use_exports,
+            old_symbol_hints,
+            new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
+            progress: true,
+            low_ram: false,
+            ..RelocOptions::default()
+        };
+        let reloc_report = relocate_binaries(
             &old_ctx.pe,
             &old_ctx.graph,
             &old_ctx.rtti,
             &new_ctx.pe,
             &new_ctx.graph,
             &new_ctx.rtti,
-            &reloc_report,
-            &hook_specs,
-        ))
-    } else {
-        None
+            &reloc_opts,
+        );
+        guard.check("after relocation in update-check")?;
+
+        let hook_portfolio = if !hook_specs.is_empty() {
+            Some(relocate_hooks(
+                &old_ctx.pe,
+                &old_ctx.graph,
+                &old_ctx.rtti,
+                &new_ctx.pe,
+                &new_ctx.graph,
+                &new_ctx.rtti,
+                &reloc_report,
+                &hook_specs,
+            ))
+        } else {
+            None
+        };
+        drop(old_ctx);
+        (new_ctx, reloc_report, hook_portfolio)
+    };
+
+    // New-side Address Library validation, diff, version pins, and contracts.
+    let new_addrlib_validation = new_ctx
+        .addrlib
+        .as_ref()
+        .map(|lib| validate_addrlib(&new_ctx.pe, &new_ctx.graph, &new_ctx.rtti, lib));
+    let addrlib_diff = match (old_addrlib_snap.as_ref(), new_ctx.addrlib.as_ref()) {
+        (Some(osnap), Some(nlib)) => Some(diff_addrlibs_from_snapshot(osnap, &new_ctx.pe, nlib)),
+        _ => None,
+    };
+    let version_pin_mismatches = new_ctx
+        .addrlib
+        .as_ref()
+        .map(|nlib| check_version_pins_against(scan_report.as_ref(), nlib.game_version))
+        .unwrap_or_default();
+    let new_contracts = match (manifest_opt.as_ref(), new_ctx.addrlib.as_ref()) {
+        (Some(manifest), Some(nlib)) => Some(verify_contracts(
+            &new_ctx.pe,
+            &new_ctx.graph,
+            &new_ctx.rtti,
+            nlib,
+            manifest,
+        )),
+        _ => None,
     };
 
     // Fast lookup maps for impact classification.
@@ -4780,11 +5333,9 @@ fn cmd_update_check(
     let mut breaking_reasons: Vec<String> = Vec::new();
 
     if let Some(manifest) = &manifest_opt {
-        for fc in &manifest.functions {
-            let old_rva = fc
-                .id
-                .and_then(|id| old_ctx.addrlib.as_ref().and_then(|lib| lib.rva_for_id(id)))
-                .or(fc.rva);
+        for (idx, fc) in manifest.functions.iter().enumerate() {
+            let old_rva = contract_old_rvas.get(idx).copied().flatten();
+            let old_is_icf = contract_old_is_icf.get(idx).copied().unwrap_or(false);
             let new_addrlib_rva = fc
                 .id
                 .and_then(|id| new_ctx.addrlib.as_ref().and_then(|lib| lib.rva_for_id(id)));
@@ -4805,11 +5356,11 @@ fn cmd_update_check(
             let (status, safe, detail) = classify_function_impact(
                 fc,
                 old_rva,
+                old_is_icf,
                 new_addrlib_rva,
                 reloc_m,
                 new_cr,
                 hook_e,
-                &old_ctx,
                 &new_ctx,
             );
             if !safe {
@@ -5060,13 +5611,11 @@ fn cmd_update_check(
         }
     }
 
-    // 10. If NO contracts, hooks, or addrlibs were passed at all (raw PE-to-PE check), fail on
-    //     detected inlined functions or shifted/removed vtable slots so the verdict stays meaningful.
-    let raw_pe_only = manifest_opt.is_none()
-        && hook_portfolio.is_none()
-        && old_addrlib_validation.is_none()
-        && new_addrlib_validation.is_none();
-    if raw_pe_only {
+    // 10. If NO plugin scan, contract manifest, or hooks were passed (whole-binary check,
+    //     with or without Address Library files for symbol enrichment/diffing), fail on
+    //     detected inlined functions or shifted/removed vtable slots so the verdict stays accurate.
+    let whole_binary_check = manifest_opt.is_none() && hook_portfolio.is_none();
+    if whole_binary_check {
         if reloc_report.summary.inlined_count > 0 {
             breaking_reasons.push(format!(
                 "{} function(s) were inlined into callers on the new build",
@@ -5301,11 +5850,11 @@ fn cmd_update_check(
 fn classify_function_impact(
     fc: &addrlib::FunctionContract,
     old_rva: Option<u32>,
+    old_is_icf: bool,
     new_addrlib_rva: Option<u32>,
     reloc_m: Option<&reloc::FunctionMatch>,
     new_cr: Option<&addrlib::FunctionContractResult>,
     hook_e: Option<&reloc::HookRelocEntry>,
-    old_ctx: &AnalysisContext,
     new_ctx: &AnalysisContext,
 ) -> (String, bool, String) {
     // 1. Fail-closed contract verification on the new build takes highest priority.
@@ -5395,10 +5944,10 @@ fn classify_function_impact(
             }
             RelocStatus::Matched { wave, .. } => {
                 if let (Some(al_rva), Some(rel_rva)) = (new_addrlib_rva, m.new_rva) {
-                    let is_icf = old_rva
-                        .and_then(|r| old_ctx.graph.func_containing(r))
-                        .is_some_and(|f| f.icf_group_id.is_some());
-                    if fc.require_function_entry && al_rva != rel_rva && m.confidence >= 0.85 && !is_icf
+                    if fc.require_function_entry
+                        && al_rva != rel_rva
+                        && m.confidence >= 0.85
+                        && !old_is_icf
                     {
                         return (
                             "AddrlibRelocMismatch".to_string(),
@@ -5594,8 +6143,12 @@ struct ExportOutput {
     has_contract_report: bool,
 }
 
-fn cmd_export(args: &ExportArgs, global: &GlobalOpts) -> Result<CommandOutcome, String> {
-    let ctx = AnalysisContext::load(&args.pe, global)?;
+fn cmd_export(
+    args: &ExportArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let ctx = AnalysisContext::load(&args.pe, global, guard)?;
     let binary_name = args
         .pe
         .file_name()
@@ -5610,6 +6163,7 @@ fn cmd_export(args: &ExportArgs, global: &GlobalOpts) -> Result<CommandOutcome, 
         &ctx.rtti,
         &ctx.symbols,
     );
+    guard.check("after building callmap.v1 bundle")?;
 
     // Optional hook audits from --hook-targets (or from --hooks when no --reloc-with).
     let mut audited_rvas = BTreeSet::new();
@@ -5636,13 +6190,21 @@ fn cmd_export(args: &ExportArgs, global: &GlobalOpts) -> Result<CommandOutcome, 
 
     // Optional cross-build relocation (+ hook portfolio).
     if let Some(new_pe_path) = &args.reloc_with {
+        let reloc_profile = guard.check_pe_file(
+            &format!("before loading new PE `{}` for export reloc", new_pe_path.display()),
+            new_pe_path,
+            2,
+        )?;
         let new_pe = Pe64::open(new_pe_path)
             .map_err(|e| format!("failed to load new PE `{}`: {e}", new_pe_path.display()))?;
-        let new_graph = CallGraph::build(&new_pe);
+        let new_graph =
+            CallGraph::build_with_options(&new_pe, &GraphBuildOptions::for_profile(reloc_profile));
         let new_rtti = RttiIndex::scan_without_vcalls(&new_pe, &new_graph);
+        guard.check("after loading new PE for export reloc")?;
         let reloc_opts = RelocOptions {
             use_export_names: args.use_exports,
             old_symbol_hints: collect_overlay_hints(&ctx.symbols),
+            low_ram: reloc_profile.sequential_passes(),
             ..RelocOptions::default()
         };
         let reloc_report = relocate_binaries(
@@ -5669,6 +6231,7 @@ fn cmd_export(args: &ExportArgs, global: &GlobalOpts) -> Result<CommandOutcome, 
             bundle = bundle.with_hook_portfolio(portfolio);
         }
         bundle = bundle.with_reloc(reloc_report);
+        guard.check("after export relocation")?;
     }
 
     // Optional Win64 minidump unwind.
@@ -5739,13 +6302,18 @@ fn cmd_export(args: &ExportArgs, global: &GlobalOpts) -> Result<CommandOutcome, 
         diag_opts = diag_opts.with_max_nodes(max_nodes);
     }
 
+    // Release raw PE/graph/symbols before streaming large JSON/HTML exports to disk,
+    // retaining only `rtti` for optional `--mermaid-rtti`.
+    let rtti_for_mermaid = ctx.rtti;
+    drop(ctx.pe);
+    drop(ctx.graph);
+    drop(ctx.symbols);
+    drop(ctx.addrlib);
+
     let mut artifacts = Vec::new();
 
     if let Some(path) = &args.bundle {
-        let text = bundle
-            .to_json_pretty()
-            .map_err(|e| format!("failed to serialize callmap.v1 bundle: {e}"))?;
-        let bytes = write_artifact_file(path, &text)?;
+        let bytes = write_bundle_json_streaming(path, &bundle)?;
         artifacts.push(ExportedArtifact {
             kind: "bundle (callmap.v1)".to_string(),
             path: path.display().to_string(),
@@ -5788,7 +6356,7 @@ fn cmd_export(args: &ExportArgs, global: &GlobalOpts) -> Result<CommandOutcome, 
     }
 
     if let Some(path) = &args.mermaid_rtti {
-        let text = export_mermaid_rtti(&ctx.rtti, args.class_filter.as_deref());
+        let text = export_mermaid_rtti(&rtti_for_mermaid, args.class_filter.as_deref());
         let bytes = write_artifact_file(path, &text)?;
         artifacts.push(ExportedArtifact {
             kind: "mermaid-rtti".to_string(),
@@ -5802,10 +6370,10 @@ fn cmd_export(args: &ExportArgs, global: &GlobalOpts) -> Result<CommandOutcome, 
         let text = export_safe_summary_markdown(&bundle);
         let leaks = check_clean_room_leaks(&text);
         if !leaks.is_empty() {
-            return Err(format!(
+            return Err(CommandError::Message(format!(
                 "D-PIP-34 clean-room leak detected in safe summary Markdown: {}",
                 leaks.join("; ")
-            ));
+            )));
         }
         let bytes = write_artifact_file(path, &text)?;
         artifacts.push(ExportedArtifact {
@@ -5820,10 +6388,10 @@ fn cmd_export(args: &ExportArgs, global: &GlobalOpts) -> Result<CommandOutcome, 
         let text = export_safe_summary_json(&bundle);
         let leaks = check_clean_room_leaks(&text);
         if !leaks.is_empty() {
-            return Err(format!(
+            return Err(CommandError::Message(format!(
                 "D-PIP-34 clean-room leak detected in safe summary JSON: {}",
                 leaks.join("; ")
-            ));
+            )));
         }
         let bytes = write_artifact_file(path, &text)?;
         artifacts.push(ExportedArtifact {

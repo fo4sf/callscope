@@ -1,6 +1,7 @@
 //! Clean-room Win64 PE32+ parser, `.pdata`/`.xdata` unwind engine, string scanner,
 //! and symbol overlay for `callscope`.
 
+pub mod memory;
 pub mod strings;
 pub mod symbols;
 pub mod unwind;
@@ -12,6 +13,11 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+pub use memory::{
+    compute_auto_budget_bytes, current_process_memory_bytes, detect_system_memory,
+    detected_cpu_threads, format_bytes, MemoryBudgetSnapshot, MemoryGuard, MemoryLimitExceeded,
+    MemoryLimitSpec, MemoryProfile, SystemMemoryInfo, GIB, KIB, MIB,
+};
 pub use strings::StringLiteral;
 pub use symbols::SymbolTable;
 pub use unwind::{

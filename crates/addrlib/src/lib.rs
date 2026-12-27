@@ -21,8 +21,9 @@ pub use scanner::{
     ScannedVersionPin, PLUGIN_SCAN_SCHEMA, SCANNED_HOOK_PORTFOLIO_SCHEMA,
 };
 pub use validate::{
-    diff_addrlibs, validate_addrlib, AddrLibDiffReport, AddrLibIssue, AddrLibValidationReport,
-    DiffEntry, DiffStatus, IdKind, IssueSeverity, ValidatedIdEntry,
+    diff_addrlibs, diff_addrlibs_from_snapshot, validate_addrlib, AddrLibDiffReport, AddrLibIssue,
+    AddrLibValidationReport, DiffEntry, DiffStatus, IdKind, IssueSeverity, OldAddrLibSnapshot,
+    ValidatedIdEntry,
 };
 
 #[cfg(test)]

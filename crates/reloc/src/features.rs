@@ -40,9 +40,15 @@ pub(crate) struct FunctionFeatures {
     pub insn_count: u32,
     pub is_leaf_inferred: bool,
     pub is_thunk: bool,
-    pub masked_chunks: Vec<Vec<u8>>,
+    /// Number of executable chunks hashed into `masked_digest`.
+    pub masked_chunk_count: u32,
+    /// Total byte length across all RIP-masked chunks.
     pub masked_len: usize,
+    /// Primary 64-bit FNV-1a hash of chunk-segmented RIP-masked bytes (equal to `masked_digest[0]`).
     pub masked_hash: u64,
+    /// Compact 256-bit four-lane digest over chunk-segmented RIP-masked bytes (zero heap retention
+    /// of duplicated `.text` machine code).
+    pub masked_digest: [u64; 4],
     pub mnemonic_hist: BTreeMap<u16, u32>,
     pub mnemonic_bigrams: BTreeMap<u32, u32>,
     pub intra_branch_count: u32,
@@ -59,6 +65,15 @@ pub(crate) struct FunctionFeatures {
     pub constants: BTreeMap<u64, u32>,
 }
 
+/// True when two functions have identical non-empty chunk-segmented RIP-masked machine code.
+#[inline]
+pub(crate) fn exact_masked_equal(a: &FunctionFeatures, b: &FunctionFeatures) -> bool {
+    a.masked_len > 0
+        && a.masked_len == b.masked_len
+        && a.masked_chunk_count == b.masked_chunk_count
+        && a.masked_digest == b.masked_digest
+}
+
 /// Binary-wide feature index for all functions in one PE image.
 pub(crate) struct BinaryFeatures {
     pub by_rva: FastU32Map<FunctionFeatures>,
@@ -68,17 +83,33 @@ pub(crate) struct BinaryFeatures {
 impl BinaryFeatures {
     /// Extract features for every function in `graph` in parallel via `rayon`.
     pub(crate) fn extract(pe: &Pe64, graph: &CallGraph) -> Self {
-        let extracted: Vec<FunctionFeatures> = graph
-            .functions
-            .par_iter()
-            .map(|func| extract_function_features(pe, graph, func))
-            .collect();
+        Self::extract_with_options(pe, graph, false)
+    }
 
-        let mut by_rva = new_u32_map(extracted.len());
-        let mut ordered_rvas = Vec::with_capacity(extracted.len());
-        for feat in extracted {
-            ordered_rvas.push(feat.primary_rva);
-            by_rva.insert(feat.primary_rva, feat);
+    /// Extract features for every function in `graph`, optionally running sequentially
+    /// to avoid multi-thread scratch allocations and intermediate `Vec<FunctionFeatures>` spikes
+    /// on low-RAM machines.
+    pub(crate) fn extract_with_options(pe: &Pe64, graph: &CallGraph, sequential: bool) -> Self {
+        let count = graph.functions.len();
+        let mut by_rva = new_u32_map(count);
+        let mut ordered_rvas = Vec::with_capacity(count);
+
+        if sequential {
+            for func in &graph.functions {
+                let feat = extract_function_features(pe, graph, func);
+                ordered_rvas.push(feat.primary_rva);
+                by_rva.insert(feat.primary_rva, feat);
+            }
+        } else {
+            let extracted: Vec<FunctionFeatures> = graph
+                .functions
+                .par_iter()
+                .map(|func| extract_function_features(pe, graph, func))
+                .collect();
+            for feat in extracted {
+                ordered_rvas.push(feat.primary_rva);
+                by_rva.insert(feat.primary_rva, feat);
+            }
         }
         ordered_rvas.sort_unstable();
         Self {
@@ -177,20 +208,51 @@ pub(crate) fn canonical_import_key(imp: &graph::ResolvedImport) -> String {
     }
 }
 
-/// Deterministic 64-bit FNV-1a hash over chunk-segmented RIP-masked bytes.
-fn hash_masked_chunks(chunks: &[Vec<u8>]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for chunk in chunks {
-        for &b in &(chunk.len() as u32).to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
-        }
-        for &b in chunk {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0100_0000_01b3);
+/// Deterministic four-lane 256-bit streaming digest over chunk-segmented RIP-masked bytes.
+///
+/// Lane 0 matches the historical 64-bit FNV-1a `masked_hash`; lanes 1..3 use independent
+/// seeds, multipliers, and bit rotations so exact masked equality checks need zero retained
+/// `.text` buffers.
+struct MaskedDigest256 {
+    h0: u64,
+    h1: u64,
+    h2: u64,
+    h3: u64,
+}
+
+impl MaskedDigest256 {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            h0: 0xcbf2_9ce4_8422_2325,
+            h1: 0x9e37_79b9_7f4a_7c15,
+            h2: 0x243f_6a88_85a3_08d3,
+            h3: 0xb7e1_5162_8aed_2a6a,
         }
     }
-    h
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            let v = u64::from(b);
+            self.h0 ^= v;
+            self.h0 = self.h0.wrapping_mul(0x0100_0000_01b3);
+            self.h1 = (self.h1 ^ v).wrapping_mul(0x94d0_49bb_1331_11eb).rotate_left(13);
+            self.h2 = (self.h2 ^ v).wrapping_mul(0xbf58_476d_1ce4_e5b9).rotate_left(27);
+            self.h3 = (self.h3 ^ v).wrapping_mul(0x2545_f491_4f6c_dd1d).rotate_left(31);
+        }
+    }
+
+    #[inline]
+    fn write_chunk(&mut self, chunk: &[u8]) {
+        self.write_bytes(&(chunk.len() as u32).to_le_bytes());
+        self.write_bytes(chunk);
+    }
+
+    #[inline]
+    fn finish(self) -> [u64; 4] {
+        [self.h0, self.h1, self.h2, self.h3]
+    }
 }
 
 /// Extract all structural, mnemonic, CFG, unwind, import, string, and constant features
@@ -200,7 +262,8 @@ fn extract_function_features(
     graph: &CallGraph,
     func: &GraphFunction,
 ) -> FunctionFeatures {
-    let mut masked_chunks = Vec::with_capacity(func.chunks.len());
+    let mut digest = MaskedDigest256::new();
+    let mut masked_chunk_count = 0u32;
     let mut masked_len = 0usize;
     let mut mnemonic_hist: BTreeMap<u16, u32> = BTreeMap::new();
     let mut mnemonic_bigrams: BTreeMap<u32, u32> = BTreeMap::new();
@@ -213,7 +276,9 @@ fn extract_function_features(
         let chunk_va = pe.rva_to_va(chunk.start);
         let masked = mask_chunk_rip_bytes(bytes, chunk_va, pe.image_base, &func.chunks);
         masked_len += masked.len();
-        masked_chunks.push(masked);
+        masked_chunk_count = masked_chunk_count.saturating_add(1);
+        digest.write_chunk(&masked);
+        drop(masked);
 
         let mut decoder = Decoder::with_ip(64, bytes, chunk_va, DecoderOptions::NONE);
         let mut prev_mnem: Option<u16> = None;
@@ -276,7 +341,8 @@ fn extract_function_features(
         }
     }
 
-    let masked_hash = hash_masked_chunks(&masked_chunks);
+    let masked_digest = digest.finish();
+    let masked_hash = masked_digest[0];
 
     // Intra-function branches & approximate basic block count.
     let branches = graph.intra_branches_in(func.primary_rva);
@@ -362,9 +428,10 @@ fn extract_function_features(
         insn_count: func.insn_count,
         is_leaf_inferred: func.is_leaf_inferred,
         is_thunk: func.is_thunk,
-        masked_chunks,
+        masked_chunk_count,
         masked_len,
         masked_hash,
+        masked_digest,
         mnemonic_hist,
         mnemonic_bigrams,
         intra_branch_count,
@@ -569,11 +636,7 @@ pub(crate) fn structural_similarity(
     idf: &IdfTable,
 ) -> f64 {
     // Exact chunk-segmented RIP-masked byte equality (when semantically compatible).
-    if a.masked_len > 0
-        && a.masked_hash == b.masked_hash
-        && a.masked_chunks == b.masked_chunks
-        && !has_hard_semantic_conflict(a, b)
-    {
+    if exact_masked_equal(a, b) && !has_hard_semantic_conflict(a, b) {
         return 0.99;
     }
 

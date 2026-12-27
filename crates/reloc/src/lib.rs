@@ -7,12 +7,13 @@ pub mod matcher;
 pub mod vtable;
 
 pub use hook_reloc::{
-    relocate_hooks, HookPortfolioReport, HookPortfolioSummary, HookRelocEntry, HookRelocVerdict,
-    HookSpec, PrologueDiff, VtableShiftNotice,
+    precompute_old_hooks, relocate_hooks, relocate_hooks_with_precomputed_old, HookPortfolioReport,
+    HookPortfolioSummary, HookRelocEntry, HookRelocVerdict, HookSpec, PrecomputedOldHook,
+    PrologueDiff, VtableShiftNotice,
 };
 pub use matcher::{
-    relocate_binaries, AmbiguousCandidate, AnchorKind, FunctionMatch, MatchWave, RelocOptions,
-    RelocReport, RelocStatus, RelocSummary,
+    relocate_binaries, relocate_prepared, AmbiguousCandidate, AnchorKind, FunctionMatch, MatchWave,
+    PreparedRelocBinary, RelocOptions, RelocReport, RelocStatus, RelocSummary,
 };
 pub use vtable::{VtableDiff, VtableSlotDiff, VtableSlotStatus};
 

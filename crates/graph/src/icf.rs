@@ -106,50 +106,60 @@ fn materialize_masked_chunks(pe: &Pe64, func: &GraphFunction) -> Option<Vec<Vec<
 
 /// Build deterministic exact (`icf_groups`) and RIP-displacement-masked (`masked_icf_groups`)
 /// duplicate function clusters, ignoring trivial stubs (`<= TRIVIAL_ICF_MAX_BYTES` = 3 bytes).
-pub(crate) fn compute_icf_groups(pe: &Pe64, functions: &[GraphFunction]) -> IcfClusters {
-    // Pass 1: Hash exact and RIP-masked chunk bytes in parallel without retaining byte vectors.
-    let mut sigs: Vec<FuncHashSig> = functions
-        .par_iter()
-        .enumerate()
-        .filter_map(|(func_idx, func)| {
-            let total_len = func.size_bytes as usize;
-            if total_len <= TRIVIAL_ICF_MAX_BYTES {
-                return None;
-            }
-            let mut exact_h = Hash128::new();
-            let mut masked_h = Hash128::new();
-            exact_h.write_u64(func.chunks.len() as u64);
-            masked_h.write_u64(func.chunks.len() as u64);
+pub(crate) fn compute_icf_groups_with_options(
+    pe: &Pe64,
+    functions: &[GraphFunction],
+    sequential: bool,
+) -> IcfClusters {
+    let hash_one = |(func_idx, func): (usize, &GraphFunction)| -> Option<FuncHashSig> {
+        let total_len = func.size_bytes as usize;
+        if total_len <= TRIVIAL_ICF_MAX_BYTES {
+            return None;
+        }
+        let mut exact_h = Hash128::new();
+        let mut masked_h = Hash128::new();
+        exact_h.write_u64(func.chunks.len() as u64);
+        masked_h.write_u64(func.chunks.len() as u64);
 
-            let mut actual_len = 0usize;
-            for &chunk in &func.chunks {
-                let bytes = pe.slice_rva(chunk.start, chunk.len() as usize)?;
-                actual_len += bytes.len();
+        let mut actual_len = 0usize;
+        for &chunk in &func.chunks {
+            let bytes = pe.slice_rva(chunk.start, chunk.len() as usize)?;
+            actual_len += bytes.len();
 
-                exact_h.write_u64(bytes.len() as u64);
-                exact_h.write_bytes(bytes);
+            exact_h.write_u64(bytes.len() as u64);
+            exact_h.write_bytes(bytes);
 
-                let masked = mask_chunk_rip_bytes(
-                    bytes,
-                    pe.rva_to_va(chunk.start),
-                    pe.image_base,
-                    &func.chunks,
-                );
-                masked_h.write_u64(masked.len() as u64);
-                masked_h.write_bytes(&masked);
-            }
-            if actual_len <= TRIVIAL_ICF_MAX_BYTES {
-                return None;
-            }
-            Some(FuncHashSig {
-                func_idx,
-                primary_rva: func.primary_rva,
-                byte_len: actual_len,
-                exact_hash: exact_h.finish(),
-                masked_hash: masked_h.finish(),
-            })
+            let masked = mask_chunk_rip_bytes(
+                bytes,
+                pe.rva_to_va(chunk.start),
+                pe.image_base,
+                &func.chunks,
+            );
+            masked_h.write_u64(masked.len() as u64);
+            masked_h.write_bytes(&masked);
+        }
+        if actual_len <= TRIVIAL_ICF_MAX_BYTES {
+            return None;
+        }
+        Some(FuncHashSig {
+            func_idx,
+            primary_rva: func.primary_rva,
+            byte_len: actual_len,
+            exact_hash: exact_h.finish(),
+            masked_hash: masked_h.finish(),
         })
-        .collect();
+    };
+
+    // Pass 1: Hash exact and RIP-masked chunk bytes without retaining byte vectors.
+    let mut sigs: Vec<FuncHashSig> = if sequential {
+        functions.iter().enumerate().filter_map(hash_one).collect()
+    } else {
+        functions
+            .par_iter()
+            .enumerate()
+            .filter_map(hash_one)
+            .collect()
+    };
 
     // Pass 2: Sort digests in place (zero per-function bucket allocations) and verify runs >= 2.
     sigs.sort_unstable_by_key(|s| (s.byte_len, s.exact_hash.0, s.exact_hash.1));

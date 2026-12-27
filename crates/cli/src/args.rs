@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 
 use addrlib::RelocVariant;
+use pe64::MemoryLimitSpec;
 
 /// Global options accepted before or after any subcommand.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -11,6 +12,14 @@ pub struct GlobalOpts {
     pub symbols: Vec<PathBuf>,
     /// Address Library binary (`--addrlib <versionlib.bin>`).
     pub addrlib: Option<PathBuf>,
+    /// Optional memory ceiling (`--max-ram auto|8G|4096M|50%|unlimited`; falls back to `CALLSCOPE_MAX_RAM`, then `auto`).
+    pub max_ram: Option<MemoryLimitSpec>,
+    /// Force low-memory execution profile (`--low-ram`; also `CALLSCOPE_LOW_RAM=1`).
+    pub low_ram: bool,
+    /// Fail closed with exit code 3 if even auto/preflight budgets are exceeded (`--strict-max-ram`).
+    pub strict_max_ram: bool,
+    /// Optional worker thread override (`--threads <N|auto>`; falls back to `CALLSCOPE_THREADS`, then `auto`).
+    pub threads: Option<usize>,
     /// Emit structured JSON output instead of human-readable tables.
     pub json: bool,
     /// Write primary command output to `<file>` instead of stdout.
@@ -31,6 +40,7 @@ pub enum CliAction {
 /// All `callscope` subcommands with strongly typed arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
+    Sysinfo,
     Info(InfoArgs),
     Funcs(FuncsArgs),
     Callers(CallersArgs),
@@ -304,7 +314,7 @@ pub fn parse_usize_auto(s: &str, label: &str) -> Result<usize, String> {
     }
 }
 
-/// Try to consume a global option (`--symbols`, `--addrlib`, `--json`, `--out`).
+/// Try to consume a global option (`--symbols`, `--addrlib`, `--max-ram`, `--threads`, `--json`, `--out`).
 /// Returns `Ok(true)` if consumed, `Ok(false)` if not a global option.
 fn try_parse_global_flag(
     flag: &str,
@@ -321,6 +331,39 @@ fn try_parse_global_flag(
         "--addrlib" => {
             let val = cur.take_value("--addrlib", inline)?;
             global.addrlib = Some(PathBuf::from(val));
+            Ok(true)
+        }
+        "--max-ram" => {
+            let val = cur.take_value("--max-ram", inline)?;
+            global.max_ram = Some(MemoryLimitSpec::parse(&val)?);
+            Ok(true)
+        }
+        "--threads" => {
+            let val = cur.take_value("--threads", inline)?;
+            let trimmed = val.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                global.threads = None;
+            } else {
+                let n = parse_usize_auto(trimmed, "--threads")?;
+                if n == 0 {
+                    return Err("`--threads` must be >= 1 (or `auto`)".to_string());
+                }
+                global.threads = Some(n);
+            }
+            Ok(true)
+        }
+        "--low-ram" => {
+            if inline.is_some() {
+                return Err("`--low-ram` does not accept a value".to_string());
+            }
+            global.low_ram = true;
+            Ok(true)
+        }
+        "--strict-max-ram" => {
+            if inline.is_some() {
+                return Err("`--strict-max-ram` does not accept a value".to_string());
+            }
+            global.strict_max_ram = true;
             Ok(true)
         }
         "--json" => {
@@ -392,6 +435,7 @@ where
     }
 
     let command = match subcmd.as_str() {
+        "sysinfo" => parse_sysinfo(&mut cur, &mut global)?,
         "info" => parse_info(&mut cur, &mut global)?,
         "funcs" => parse_funcs(&mut cur, &mut global)?,
         "callers" => parse_callers(&mut cur, &mut global)?,
@@ -446,6 +490,27 @@ fn require_no_extra_positionals(
         ));
     }
     Ok(())
+}
+
+fn parse_sysinfo(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut literal = false;
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline, cur, global)? {
+                continue;
+            }
+            return Err(format!("unknown option `{tok}` for `sysinfo`"));
+        }
+        pos.push(tok);
+    }
+    require_no_extra_positionals("sysinfo", &pos, 0)?;
+    Ok(Command::Sysinfo)
 }
 
 fn parse_info(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
@@ -1398,11 +1463,18 @@ fn parse_export(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command,
 /// Render top-level or per-subcommand usage help text.
 pub fn format_help(subcommand: Option<&str>) -> String {
     match subcommand {
+        Some("sysinfo") => "\
+callscope sysinfo [--max-ram <budget>] [--threads <N|auto>] [--json]
+
+Inspect detected host/container RAM (total & available), logical CPU threads,
+live process RSS, and the effective `--max-ram` budget computed from hardware
+or explicit override (`auto`, `16G`, `4096M`, `75%`, `unlimited`)."
+            .to_string(),
         Some("info") => "\
 callscope info <pe> [global options]
 
 Display PE32+ image headers, sections, .pdata/.xdata/cold-chunk summary,
-MSVC x64 RTTI/vtable summary, and static call-graph summary."
+MSVC x64 RTTI/vtable summary, static call-graph summary, and active memory budget."
             .to_string(),
         Some("funcs") => "\
 callscope funcs <pe> [--filter <pat>] [--cold-only] [--leaf-only] [--icf-only] [--limit N]
@@ -1541,6 +1613,12 @@ USAGE:
 GLOBAL OPTIONS:
   --symbols <file>           Load symbol overlay (JSON/JSONL/CSV; repeatable)
   --addrlib <versionlib.bin> Load Address Library v2/v5 for id:<N> target resolution
+  --max-ram <budget>         Memory target/cap: auto (default, scales to host RAM), 16G, 4096M, 75%, unlimited
+                             (also reads CALLSCOPE_MAX_RAM; weak machines scale down automatically under auto)
+  --low-ram                  Force low-memory execution profile (chunked decode, staged dual-PE reloc,
+                             sequential passes — slower, lower peak RAM, identical output; also CALLSCOPE_LOW_RAM=1)
+  --strict-max-ram           Fail closed with exit code 3 before/during analysis if auto or explicit budget is exceeded
+  --threads <N|auto>         Worker threads (default: auto / scales to hardware; also CALLSCOPE_THREADS)
   --json                     Emit structured JSON output
   --out <file>               Write output to file instead of stdout (auto-enables --json for *.json)
   -h, --help                 Show help (global or per-subcommand)
@@ -1553,6 +1631,7 @@ TARGET SPECIFIERS (<target>, <from>, <to>):
   entry_alpha                PE export, loaded symbol, dll!import, or Class::method / Class::slot_N
 
 SUBCOMMANDS:
+  sysinfo        Show detected system RAM, CPU threads, live RSS, active profile, and --max-ram budget
   info           PE32+ summary, sections, .pdata/.xdata, RTTI, and graph overview
   funcs          List functions with filters (--filter, --cold-only, --leaf-only, --icf-only)
   callers        Direct/tail callers, addr_taken_by, data_ptrs_to, and vtable slots
@@ -1585,6 +1664,10 @@ mod tests {
     fn parses_global_flags_before_and_after_subcommand() {
         let act = parse_args([
             "--json",
+            "--max-ram",
+            "16G",
+            "--low-ram",
+            "--strict-max-ram",
             "--symbols",
             "a.json",
             "funcs",
@@ -1592,6 +1675,7 @@ mod tests {
             "--symbols=b.csv",
             "--addrlib",
             "v.bin",
+            "--threads=16",
             "--cold-only",
             "--limit=10",
             "--out",
@@ -1602,6 +1686,10 @@ mod tests {
         match act {
             CliAction::Run { global, command } => {
                 assert!(global.json);
+                assert_eq!(global.max_ram, Some(MemoryLimitSpec::Bytes(16 * pe64::GIB)));
+                assert!(global.low_ram);
+                assert!(global.strict_max_ram);
+                assert_eq!(global.threads, Some(16));
                 assert_eq!(global.symbols, vec![PathBuf::from("a.json"), PathBuf::from("b.csv")]);
                 assert_eq!(global.addrlib, Some(PathBuf::from("v.bin")));
                 assert_eq!(global.out, Some(PathBuf::from("out.json")));

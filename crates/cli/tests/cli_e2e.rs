@@ -1763,5 +1763,242 @@ void install() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn e2e_sysinfo_max_ram_low_ram_scaling_and_strict_enforcement() {
+    let dir = temp_dir("memory_scaling");
+    let manifest = load_manifest();
+    let v1 = fixture("fixture_v1.dll");
+    let v2 = fixture("fixture_v2.dll");
+    let v1_lib = fixture("fixture_v1.versionlib.bin");
+    let mut v2_entries = std::collections::BTreeMap::new();
+    v2_entries.insert(1001, manifest_rva(&manifest, "v2", "exports", "entry_alpha"));
+    v2_entries.insert(1003, manifest_rva(&manifest, "v2", "exports", "leaf_gamma"));
+    v2_entries.insert(1013, manifest_rva(&manifest, "v2", "exports", "hook_clean_frame"));
+    let v2_addrlib = AddrLib::from_entries(
+        AddrLibFormat::V5,
+        [2, 0, 0, 0],
+        "fixture_v2.dll",
+        8,
+        v2_entries,
+    );
+    let v2_lib = dir.join("fixture_v2.versionlib.bin");
+    fs::write(&v2_lib, v2_addrlib.encode_v5().unwrap()).unwrap();
+    let v1_s = v1.to_str().unwrap();
+    let v2_s = v2.to_str().unwrap();
+
+    // 1. `sysinfo` human + JSON reports detected RAM, CPU threads, active budget, and profile.
+    let sys_txt = assert_ok(&run_cli(["sysinfo"]), "sysinfo human");
+    assert!(sys_txt.contains("Plain-English Summary"));
+    assert!(sys_txt.contains("Memory & Hardware Budget"));
+    assert!(sys_txt.contains("Execution Profile"));
+
+    let sys_json = assert_json_ok(&run_cli(["sysinfo", "--json"]), "sysinfo json");
+    assert_eq!(sys_json["schema"].as_str(), Some("callscope.sysinfo.v1"));
+    assert_eq!(sys_json["memory"]["mode"].as_str(), Some("auto"));
+    assert!(
+        sys_json["memory"]["system_total_bytes"].as_u64().unwrap_or(0) > 0,
+        "system_total_bytes must be detected"
+    );
+    assert!(
+        sys_json["memory"]["cpu_threads"].as_u64().unwrap_or(0) >= 1,
+        "cpu_threads must be >= 1"
+    );
+
+    // 2. Explicit CLI overrides (`--max-ram 75% --threads 2 --low-ram`) and env var overrides.
+    let sys_override = assert_json_ok(
+        &run_cli([
+            "sysinfo",
+            "--max-ram",
+            "75%",
+            "--threads",
+            "2",
+            "--low-ram",
+            "--json",
+        ]),
+        "sysinfo override",
+    );
+    assert_eq!(sys_override["memory"]["mode"].as_str(), Some("75%"));
+    assert_eq!(sys_override["memory"]["profile"].as_str(), Some("low-ram"));
+    assert_eq!(sys_override["memory"]["effective_threads"].as_u64(), Some(2));
+
+    let env_out = Command::new(bin_path())
+        .args(["sysinfo", "--json"])
+        .env("CALLSCOPE_MAX_RAM", "50%")
+        .env("CALLSCOPE_LOW_RAM", "1")
+        .env("CALLSCOPE_THREADS", "2")
+        .output()
+        .expect("spawn sysinfo with env vars");
+    let sys_env = assert_json_ok(&env_out, "sysinfo env overrides");
+    assert_eq!(sys_env["memory"]["mode"].as_str(), Some("50%"));
+    assert_eq!(sys_env["memory"]["profile"].as_str(), Some("low-ram"));
+    assert_eq!(sys_env["memory"]["effective_threads"].as_u64(), Some(2));
+
+    // 3. `info` fast vs `--low-ram`: identical PE/graph/RTTI results, profile recorded accurately.
+    let info_human = assert_ok(&run_cli(["info", v1_s]), "info human");
+    assert!(info_human.contains("Memory & Hardware Budget"));
+    let info_fast = assert_json_ok(&run_cli(["info", v1_s, "--json"]), "info fast json");
+    let info_low_out = run_cli(["info", v1_s, "--low-ram", "--json"]);
+    let info_low = assert_json_ok(&info_low_out, "info low-ram json");
+    assert_eq!(info_low["memory"]["profile"].as_str(), Some("low-ram"));
+    assert_eq!(info_fast["pe"], info_low["pe"]);
+    assert_eq!(info_fast["graph"], info_low["graph"]);
+    assert_eq!(info_fast["rtti"], info_low["rtti"]);
+
+    // 4. `reloc` fast vs `--low-ram`: staged drop of old PE produces bit-for-bit identical report!
+    let reloc_fast = assert_json_ok(&run_cli(["reloc", v1_s, v2_s, "--json"]), "reloc fast");
+    let reloc_low_out = run_cli(["reloc", v1_s, v2_s, "--low-ram", "--json"]);
+    let reloc_low = assert_json_ok(&reloc_low_out, "reloc low-ram");
+    assert_eq!(
+        reloc_fast, reloc_low,
+        "`reloc --low-ram` staged execution must produce identical output to fast mode"
+    );
+    let reloc_low_stderr = String::from_utf8_lossy(&reloc_low_out.stderr);
+    assert!(
+        reloc_low_stderr.contains("released old PE before loading new PE"),
+        "expected staged old PE release log on stderr, got:\n{reloc_low_stderr}"
+    );
+
+    // 5. `update-check` fast vs `--low-ram` (with both old + new addrlib + `--scan`): identical output!
+    let uc_scan_dir = dir.join("uc_plugins");
+    let uc_plugin = uc_scan_dir.join("DemoPlugin").join("src");
+    fs::create_dir_all(&uc_plugin).unwrap();
+    fs::write(
+        uc_plugin.join("main.cpp"),
+        r#"
+constexpr REL::Version kRuntime{ 1, 0, 0, 0 };
+void init() { auto a = REL::ID(1003).offset(); auto b = REL::ID(1002).offset(); }
+"#,
+    )
+    .unwrap();
+    let uc_fast_out = run_cli([
+        "update-check",
+        v1_s,
+        v2_s,
+        "--old-addrlib",
+        v1_lib.to_str().unwrap(),
+        "--new-addrlib",
+        v2_lib.to_str().unwrap(),
+        "--scan",
+        uc_scan_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    let uc_low_out = run_cli([
+        "update-check",
+        v1_s,
+        v2_s,
+        "--old-addrlib",
+        v1_lib.to_str().unwrap(),
+        "--new-addrlib",
+        v2_lib.to_str().unwrap(),
+        "--scan",
+        uc_scan_dir.to_str().unwrap(),
+        "--low-ram",
+        "--json",
+    ]);
+    assert_eq!(
+        uc_fast_out.status.code(),
+        Some(2),
+        "expected ACTION_REQUIRED exit code 2, stderr:\n{}",
+        String::from_utf8_lossy(&uc_fast_out.stderr)
+    );
+    assert_eq!(uc_fast_out.status.code(), uc_low_out.status.code());
+    let uc_fast: Value = serde_json::from_slice(&uc_fast_out.stdout).expect("uc_fast json");
+    let uc_low: Value = serde_json::from_slice(&uc_low_out.stdout).expect("uc_low json");
+    assert_eq!(
+        uc_fast, uc_low,
+        "`update-check --low-ram` staged execution must match fast mode identically"
+    );
+    let uc_low_stderr = String::from_utf8_lossy(&uc_low_out.stderr);
+    assert!(
+        uc_low_stderr.contains("released old PE before loading new PE"),
+        "expected staged old PE release log in update-check stderr, got:\n{uc_low_stderr}"
+    );
+    // Whole-binary update-check with --old-addrlib (no --scan) must still flag inlines/vtable shifts.
+    let uc_whole_out = run_cli([
+        "update-check",
+        v1_s,
+        v2_s,
+        "--old-addrlib",
+        v1_lib.to_str().unwrap(),
+        "--low-ram",
+        "--json",
+    ]);
+    assert_eq!(uc_whole_out.status.code(), Some(2));
+    let uc_whole: Value = serde_json::from_slice(&uc_whole_out.stdout).expect("uc_whole json");
+    assert_eq!(uc_whole["verdict"].as_str(), Some("ACTION_REQUIRED"));
+    assert_eq!(uc_whole["passed"].as_bool(), Some(false));
+
+    // 6. Streaming `--bundle` export under `--low-ram` matches fast export identically.
+    let bundle_fast = dir.join("fast.callmap.json");
+    let bundle_low = dir.join("low.callmap.json");
+    assert_ok(
+        &run_cli([
+            "export",
+            v1_s,
+            "--bundle",
+            bundle_fast.to_str().unwrap(),
+            "--json",
+        ]),
+        "export bundle fast",
+    );
+    assert_ok(
+        &run_cli([
+            "export",
+            v1_s,
+            "--bundle",
+            bundle_low.to_str().unwrap(),
+            "--low-ram",
+            "--json",
+        ]),
+        "export bundle low-ram",
+    );
+    let b_fast_raw = fs::read_to_string(&bundle_fast).unwrap();
+    let b_low_raw = fs::read_to_string(&bundle_low).unwrap();
+    assert_eq!(b_fast_raw, b_low_raw, "streaming low-ram bundle JSON must match fast mode");
+    let parsed_bundle = CallMapBundle::from_json(&b_low_raw).expect("valid streamed callmap.v1");
+    assert_eq!(parsed_bundle.schema, CALLMAP_SCHEMA_V1);
+
+    // 7. Explicit `--max-ram 1B` exits cleanly with code 3 and writes no partial `--out` file.
+    let blocked_out_path = dir.join("should_not_exist.json");
+    let capped_out = run_cli([
+        "info",
+        v1_s,
+        "--max-ram",
+        "1B",
+        "--out",
+        blocked_out_path.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        capped_out.status.code(),
+        Some(3),
+        "explicit --max-ram 1B breach must exit with code 3; stderr:\n{}",
+        String::from_utf8_lossy(&capped_out.stderr)
+    );
+    let cap_err = String::from_utf8_lossy(&capped_out.stderr);
+    assert!(cap_err.contains("memory limit exceeded"));
+    assert!(cap_err.contains("--low-ram"));
+    assert!(
+        !blocked_out_path.exists(),
+        "no partial --out file should be written on memory limit abort"
+    );
+
+    // 8. `--strict-max-ram` preflight exits cleanly with code 3 before loading.
+    let strict_out = run_cli([
+        "info",
+        v1_s,
+        "--max-ram",
+        "100B",
+        "--strict-max-ram",
+    ]);
+    assert_eq!(
+        strict_out.status.code(),
+        Some(3),
+        "--strict-max-ram preflight breach must exit with code 3"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
 
 

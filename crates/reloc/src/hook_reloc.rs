@@ -181,6 +181,38 @@ impl HookPortfolioReport {
     }
 }
 
+/// Compact pre-computed old-build audit context for one [`HookSpec`].
+///
+/// Computing these records before dropping the old [`Pe64`] and [`CallGraph`] lets staged
+/// low-RAM relocation release the old binary completely before opening the new binary while
+/// producing an identical [`HookPortfolioReport`].
+#[derive(Debug, Clone)]
+pub struct PrecomputedOldHook {
+    pub old_audit: HookAuditReport,
+    pub old_import: Option<pe64::ImportEntry>,
+    pub owner_primary_rva: Option<u32>,
+}
+
+/// Pre-audit a hook portfolio against the old binary so `old_pe` and `old_graph` can be
+/// dropped before loading the new binary in low-RAM mode.
+pub fn precompute_old_hooks(
+    old_pe: &Pe64,
+    old_graph: &CallGraph,
+    old_rtti: &RttiIndex,
+    portfolio: &[HookSpec],
+) -> Vec<PrecomputedOldHook> {
+    portfolio
+        .iter()
+        .map(|spec| PrecomputedOldHook {
+            old_audit: audit_function(old_pe, old_graph, old_rtti, spec.old_rva),
+            old_import: old_pe.import_at_iat(spec.old_rva).cloned(),
+            owner_primary_rva: old_graph
+                .func_containing(spec.old_rva)
+                .map(|f| f.primary_rva),
+        })
+        .collect()
+}
+
 /// Re-audit an existing hook portfolio across builds using `reloc_report` and `hookaudit::audit_function`.
 #[allow(clippy::too_many_arguments)]
 pub fn relocate_hooks(
@@ -193,17 +225,39 @@ pub fn relocate_hooks(
     reloc_report: &RelocReport,
     portfolio: &[HookSpec],
 ) -> HookPortfolioReport {
+    let precomputed = precompute_old_hooks(old_pe, old_graph, old_rtti, portfolio);
+    relocate_hooks_with_precomputed_old(
+        old_rtti,
+        &precomputed,
+        new_pe,
+        new_graph,
+        new_rtti,
+        reloc_report,
+        portfolio,
+    )
+}
+
+/// Re-audit an existing hook portfolio using pre-computed old-build hook audits (staged low-RAM path).
+#[allow(clippy::too_many_arguments)]
+pub fn relocate_hooks_with_precomputed_old(
+    old_rtti: &RttiIndex,
+    precomputed_old: &[PrecomputedOldHook],
+    new_pe: &Pe64,
+    new_graph: &CallGraph,
+    new_rtti: &RttiIndex,
+    reloc_report: &RelocReport,
+    portfolio: &[HookSpec],
+) -> HookPortfolioReport {
     let mut entries = Vec::with_capacity(portfolio.len());
     let mut summary = HookPortfolioSummary {
         total: portfolio.len(),
         ..HookPortfolioSummary::default()
     };
 
-    for spec in portfolio {
+    for (spec, old_ctx) in portfolio.iter().zip(precomputed_old.iter()) {
         let entry = relocate_single_hook(
-            old_pe,
-            old_graph,
             old_rtti,
+            old_ctx.clone(),
             new_pe,
             new_graph,
             new_rtti,
@@ -227,20 +281,19 @@ pub fn relocate_hooks(
 
 #[allow(clippy::too_many_arguments)]
 fn relocate_single_hook(
-    old_pe: &Pe64,
-    old_graph: &CallGraph,
     old_rtti: &RttiIndex,
+    old_ctx: PrecomputedOldHook,
     new_pe: &Pe64,
     new_graph: &CallGraph,
     new_rtti: &RttiIndex,
     reloc_report: &RelocReport,
     spec: &HookSpec,
 ) -> HookRelocEntry {
-    let old_audit = audit_function(old_pe, old_graph, old_rtti, spec.old_rva);
+    let old_audit = old_ctx.old_audit;
     let effective_strategy = spec.strategy.or(old_audit.recommended_strategy);
 
     // Special case: direct PE IAT slot target (`spec.old_rva` is in `.idata`/`.rdata` IAT).
-    if let Some(old_imp) = old_pe.import_at_iat(spec.old_rva) {
+    if let Some(ref old_imp) = old_ctx.old_import {
         return relocate_iat_hook(
             old_imp,
             old_audit,
@@ -255,10 +308,10 @@ fn relocate_single_hook(
     // Look up the target (or its owning function if mid-function) in `reloc_report`.
     let (fmatch, mid_offset) = if let Some(m) = reloc_report.match_for_old(spec.old_rva) {
         (Some(m), 0u32)
-    } else if let Some(owner) = old_graph.func_containing(spec.old_rva) {
+    } else if let Some(owner_primary) = old_ctx.owner_primary_rva {
         (
-            reloc_report.match_for_old(owner.primary_rva),
-            spec.old_rva.saturating_sub(owner.primary_rva),
+            reloc_report.match_for_old(owner_primary),
+            spec.old_rva.saturating_sub(owner_primary),
         )
     } else {
         (None, 0u32)

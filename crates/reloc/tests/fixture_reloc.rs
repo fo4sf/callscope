@@ -8,8 +8,9 @@ use graph::CallGraph;
 use hookaudit::{StrategyKind, Verdict};
 use pe64::Pe64;
 use reloc::{
-    relocate_binaries, relocate_hooks, HookPortfolioReport, HookRelocVerdict, HookSpec, MatchWave,
-    RelocOptions, RelocReport, RelocStatus, VtableSlotStatus,
+    precompute_old_hooks, relocate_binaries, relocate_hooks, relocate_hooks_with_precomputed_old,
+    relocate_prepared, HookPortfolioReport, HookRelocVerdict, HookSpec, MatchWave,
+    PreparedRelocBinary, RelocOptions, RelocReport, RelocStatus, VtableSlotStatus,
 };
 use rtti::RttiIndex;
 use serde_json::Value;
@@ -666,3 +667,89 @@ fn hook_portfolio_reauditor_classifies_all_fixture_expectations() {
     assert_eq!(report.summary, parsed.summary);
     assert_eq!(report.entries.len(), parsed.entries.len());
 }
+
+#[test]
+fn staged_low_ram_reloc_and_hook_portfolio_match_standard_identically() {
+    let (old_pe, old_graph, old_rtti, new_pe, new_graph, new_rtti, manifest) = load_fixtures();
+
+    let portfolio = vec![
+        HookSpec {
+            name: "entry_alpha".to_string(),
+            old_rva: manifest_rva(&manifest, "v1", "exports", "entry_alpha"),
+            strategy: Some(StrategyKind::InlineDetour5B),
+            expected_vtable_class: None,
+            expected_slot_index: None,
+        },
+        HookSpec {
+            name: "mid_beta".to_string(),
+            old_rva: manifest_rva(&manifest, "v1", "exports", "mid_beta"),
+            strategy: Some(StrategyKind::InlineDetour5B),
+            expected_vtable_class: None,
+            expected_slot_index: None,
+        },
+        HookSpec {
+            name: "BaseA::compute".to_string(),
+            old_rva: old_rtti
+                .vtables
+                .iter()
+                .find(|v| v.class_name == "BaseA" && v.subobject_offset == 0)
+                .expect("BaseA primary vtable")
+                .slots[2]
+                .func_rva,
+            strategy: Some(StrategyKind::VtableSwap),
+            expected_vtable_class: Some("BaseA".to_string()),
+            expected_slot_index: Some(2),
+        },
+    ];
+
+    // Standard fast path with both PEs live simultaneously.
+    let fast_reloc = relocate_binaries(
+        &old_pe,
+        &old_graph,
+        &old_rtti,
+        &new_pe,
+        &new_graph,
+        &new_rtti,
+        &RelocOptions::default(),
+    );
+    let fast_hooks = relocate_hooks(
+        &old_pe,
+        &old_graph,
+        &old_rtti,
+        &new_pe,
+        &new_graph,
+        &new_rtti,
+        &fast_reloc,
+        &portfolio,
+    );
+
+    // Staged low-RAM path: precompute old hooks & PreparedRelocBinary, DROP old_pe + old_graph
+    // completely before extracting new_prepared and matching with `low_ram: true`.
+    let (old_prepared, precomputed_old_hooks) = {
+        let pre_hooks = precompute_old_hooks(&old_pe, &old_graph, &old_rtti, &portfolio);
+        let prep = PreparedRelocBinary::extract(&old_pe, &old_graph, old_rtti, true);
+        drop(old_pe);
+        drop(old_graph);
+        (prep, pre_hooks)
+    };
+
+    let new_prepared = PreparedRelocBinary::extract(&new_pe, &new_graph, new_rtti.clone(), true);
+    let low_ram_opts = RelocOptions {
+        low_ram: true,
+        ..RelocOptions::default()
+    };
+    let staged_reloc = relocate_prepared(&old_prepared, &new_prepared, &low_ram_opts);
+    let staged_hooks = relocate_hooks_with_precomputed_old(
+        old_prepared.rtti(),
+        &precomputed_old_hooks,
+        &new_pe,
+        &new_graph,
+        &new_rtti,
+        &staged_reloc,
+        &portfolio,
+    );
+
+    assert_eq!(fast_reloc, staged_reloc, "staged low-RAM RelocReport must match fast path identically");
+    assert_eq!(fast_hooks, staged_hooks, "staged low-RAM HookPortfolioReport must match fast path identically");
+}
+

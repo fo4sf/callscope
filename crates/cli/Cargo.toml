@@ -18,5 +18,6 @@ reloc = { workspace = true }
 trace = { workspace = true }
 addrlib = { workspace = true }
 export = { workspace = true }
+rayon = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

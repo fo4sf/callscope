@@ -327,7 +327,7 @@ fn bound_inferred_leaf(
 /// plus all inferred non-`.pdata` leaf functions seeded from `.pdata` direct calls/jumps,
 /// entry point, exports, unwind handlers, executable `DIR64` data pointers, and transitive
 /// calls/jumps from discovered leaves.
-pub(crate) fn discover_all_functions(pe: &Pe64) -> Vec<RawFuncSpec> {
+pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -> Vec<RawFuncSpec> {
     let mut specs: Vec<RawFuncSpec> = pe
         .functions
         .iter()
@@ -396,20 +396,31 @@ pub(crate) fn discover_all_functions(pe: &Pe64) -> Vec<RawFuncSpec> {
         }
     }
 
-    // Seed 5: Parallel scan of all `.pdata` function chunks for direct `call rel32`,
-    // external `jmp rel32`, and `lea reg, [rip+exec]` targets (e.g. `inferred_leaf_helper`, `BaseA::BaseA`).
-    let pdata_targets: Vec<u32> = pe
-        .functions
-        .par_iter()
-        .flat_map_iter(|f| {
-            f.chunks
-                .iter()
-                .flat_map(|&chunk| scan_chunk_for_leaf_targets(pe, &f.chunks, chunk))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    for target_rva in pdata_targets {
-        consider_candidate(target_rva, &mut candidate_set);
+    // Seed 5: Scan all `.pdata` function chunks for direct `call rel32`, external `jmp rel32`,
+    // and `lea reg, [rip+exec]` targets (sequential in low-RAM mode to avoid accumulating one giant
+    // intermediate vector across all threads).
+    if sequential {
+        for f in &pe.functions {
+            for &chunk in &f.chunks {
+                for target_rva in scan_chunk_for_leaf_targets(pe, &f.chunks, chunk) {
+                    consider_candidate(target_rva, &mut candidate_set);
+                }
+            }
+        }
+    } else {
+        let pdata_targets: Vec<u32> = pe
+            .functions
+            .par_iter()
+            .flat_map_iter(|f| {
+                f.chunks
+                    .iter()
+                    .flat_map(|&chunk| scan_chunk_for_leaf_targets(pe, &f.chunks, chunk))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for target_rva in pdata_targets {
+            consider_candidate(target_rva, &mut candidate_set);
+        }
     }
 
     // Add initial candidates to `known_starts` BEFORE bounding so adjacent leaves clamp each other accurately.
@@ -885,18 +896,32 @@ pub(crate) fn decode_function(
     }
 }
 
-/// Resolve transitive chains of transparent JMP/IAT thunks with cycle protection.
-pub(crate) fn resolve_thunks(
-    decoded: &[DecodedFunction],
+/// Resolve transitive chains of transparent JMP/IAT thunks with cycle protection
+/// from a sparse map of immediate thunks (allowing decoded function batches to be dropped
+/// before thunk resolution).
+pub(crate) fn resolve_thunks_map(
+    raw_map: &HashMap<u32, ImmediateThunk>,
 ) -> HashMap<u32, ThunkTarget> {
+    let ref_map: HashMap<u32, &ImmediateThunk> =
+        raw_map.iter().map(|(&rva, t)| (rva, t)).collect();
+    resolve_thunks_ref_map(&ref_map)
+}
+
+/// Resolve transitive chains of transparent JMP/IAT thunks with cycle protection.
+pub(crate) fn resolve_thunks(decoded: &[DecodedFunction]) -> HashMap<u32, ThunkTarget> {
     let raw_map: HashMap<u32, &ImmediateThunk> = decoded
         .iter()
         .filter_map(|d| d.raw_thunk.as_ref().map(|t| (d.primary_rva, t)))
         .collect();
+    resolve_thunks_ref_map(&raw_map)
+}
 
+fn resolve_thunks_ref_map(
+    raw_map: &HashMap<u32, &ImmediateThunk>,
+) -> HashMap<u32, ThunkTarget> {
     let mut resolved = HashMap::with_capacity(raw_map.len());
 
-    for (&start_rva, &imm) in &raw_map {
+    for (&start_rva, &imm) in raw_map {
         match imm {
             ImmediateThunk::IatJump(imp) => {
                 resolved.insert(start_rva, ThunkTarget::Import(imp.clone()));
@@ -906,7 +931,7 @@ pub(crate) fn resolve_thunks(
                 displacement,
             } => {
                 // Unwrap if the adjustor's target is itself a transparent direct JMP thunk.
-                let final_target = unwrap_direct_target(*target_rva, &raw_map);
+                let final_target = unwrap_direct_target(*target_rva, raw_map);
                 resolved.insert(
                     start_rva,
                     ThunkTarget::ThisAdjustor {
