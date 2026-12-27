@@ -8,6 +8,8 @@
 //! - **Wave 3 (`CallgraphPropagation`):** iterative fixed-point propagation across matched
 //!   callers, direct/tail callees, `addr_taken_by`, aligned `data_ptr_xref` tables, thunks,
 //!   and RTTI class context.
+//! - **Position:** lookalikes, such as wrappers that differ only in a vtable slot, are matched by
+//!   their place in the call sequences of matched callers and between matched neighbours.
 //! - **Post-Pass:** `InlinedIntoCallers` detection + `Ambiguous` near-tie classification.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -870,7 +872,7 @@ fn relocate_views(
     wave2_structural_matching(old, new, &idf, opts, &held, true, &mut state);
     match_by_call_order(old, new, &idf, &mut state);
     wave3_callgraph_propagation(old, new, &idf, opts, &held, &mut state);
-    match_by_call_order(old, new, &idf, &mut state);
+    match_by_position(old, new, &idf, &mut state);
     commit_weak_pairs(weak, old, new, &mut state);
     wave2_structural_matching(old, new, &idf, opts, &held, false, &mut state);
     let none = new_u32_map(0);
@@ -890,7 +892,7 @@ fn relocate_views(
     let t_w3 = std::time::Instant::now();
     match_by_call_order(old, new, &idf, &mut state);
     wave3_callgraph_propagation(old, new, &idf, opts, &none, &mut state);
-    if match_by_call_order(old, new, &idf, &mut state) > 0 {
+    if match_by_position(old, new, &idf, &mut state) > 0 {
         wave3_callgraph_propagation(old, new, &idf, opts, &none, &mut state);
     }
     post_wave3_same_rva_exact_tiebreaker(old, new, &mut state);
@@ -1852,6 +1854,9 @@ fn wave1_unique_masked_signatures(
 /// Largest call-sequence alignment, in cells (old calls x new calls).
 const MAX_ALIGN_CELLS: usize = 1 << 20;
 
+/// Most functions between two matched neighbours that are aligned by address order.
+const MAX_ADDRESS_GAP: usize = 256;
+
 /// Signature matches that are unique by their bytes, but only because of a small number such as a
 /// vtable slot: other functions have the same shape, so the slot may simply have shifted onto them.
 type WeakPair = (u32, u32);
@@ -1896,7 +1901,7 @@ fn match_by_call_order(
             .filter_map(|(caller, cm)| {
                 let a = old.relational.call_seq.get(caller)?;
                 let b = new.relational.call_seq.get(&cm.new_rva)?;
-                Some(call_order_votes(a, b, old.features, new.features, idf, state))
+                Some(call_order_votes(a, b, old, new, idf, state))
             })
             .flatten_iter()
             .collect();
@@ -1948,8 +1953,8 @@ fn match_by_call_order(
 fn call_order_votes(
     a: &[u32],
     b: &[u32],
-    old_feats: &BinaryFeatures,
-    new_feats: &BinaryFeatures,
+    old: &PreparedRelocView<'_>,
+    new: &PreparedRelocView<'_>,
     idf: &IdfTable,
     state: &MatchState,
 ) -> Vec<(u32, u32)> {
@@ -1971,24 +1976,8 @@ fn call_order_votes(
         .filter(|&(i, o)| once_a.get(o) == Some(&Some(i)))
         .filter_map(|(i, &o)| Some((i, (*once_b.get(&state.mapped_new(o)?)?)?)))
         .collect();
-    let mut tails: Vec<usize> = Vec::new();
-    let mut prev: Vec<Option<usize>> = Vec::with_capacity(anchors.len());
-    for (k, &(_, j)) in anchors.iter().enumerate() {
-        let pos = tails.partition_point(|&t| anchors[t].1 < j);
-        prev.push(pos.checked_sub(1).map(|p| tails[p]));
-        if pos == tails.len() {
-            tails.push(k);
-        } else {
-            tails[pos] = k;
-        }
-    }
-    let mut chain = vec![(a.len(), b.len())];
-    let mut cur = tails.last().copied();
-    while let Some(k) = cur {
-        chain.push(anchors[k]);
-        cur = prev[k];
-    }
-    chain.reverse();
+    let mut chain = longest_increasing(&anchors);
+    chain.push((a.len(), b.len()));
 
     let mut votes = Vec::new();
     let (mut i0, mut j0) = (0, 0);
@@ -1998,18 +1987,154 @@ fn call_order_votes(
         let gb: Vec<u32> =
             b[j0..j1].iter().copied().filter(|&n| !state.is_new_matched(n)).collect();
         (i0, j0) = (i1 + 1, j1 + 1);
-        align_calls(&ga, &gb, old_feats, new_feats, idf, &mut votes);
+        align_functions(&ga, &gb, |o, n| pair_score(o, n, old, new, idf, state), &mut votes);
     }
     votes
 }
 
-/// Align two call sequences and vote for the pairs that every best alignment contains.
-fn align_calls(
+/// Longest run of pairs that increases on both sides. `pairs` is sorted by its first value.
+fn longest_increasing(pairs: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = Vec::with_capacity(pairs.len());
+    for (k, &(_, j)) in pairs.iter().enumerate() {
+        let pos = tails.partition_point(|&t| pairs[t].1 < j);
+        prev.push(pos.checked_sub(1).map(|p| tails[p]));
+        if pos == tails.len() {
+            tails.push(k);
+        } else {
+            tails[pos] = k;
+        }
+    }
+    let mut run = Vec::with_capacity(tails.len());
+    let mut cur = tails.last().copied();
+    while let Some(k) = cur {
+        run.push(pairs[k]);
+        cur = prev[k];
+    }
+    run.reverse();
+    run
+}
+
+/// Match rows of lookalikes by their order in the file, between matched neighbours that kept
+/// their order. Areas from which a function moved away, or into which one moved, are skipped.
+fn match_by_address_order(
+    old: &PreparedRelocView<'_>,
+    new: &PreparedRelocView<'_>,
+    idf: &IdfTable,
+    state: &mut MatchState,
+) -> usize {
+    let (a, b) = (&old.features.ordered_rvas, &new.features.ordered_rvas);
+    let anchors: Vec<(usize, usize)> = a
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &o)| Some((i, b.binary_search(&state.mapped_new(o)?).ok()?)))
+        .collect();
+    let votes: Vec<(u32, u32)> = longest_increasing(&anchors)
+        .par_windows(2)
+        .flat_map_iter(|w| {
+            let (ga, gb) = (&a[w[0].0 + 1..w[1].0], &b[w[0].1 + 1..w[1].1]);
+            let mut votes = Vec::new();
+            if ga.len().max(gb.len()) <= MAX_ADDRESS_GAP
+                && !ga.iter().any(|&o| state.is_old_matched(o))
+                && !gb.iter().any(|&n| state.is_new_matched(n))
+            {
+                let score = |o, n| pair_score(o, n, old, new, idf, state);
+                align_functions(ga, gb, score, &mut votes);
+            }
+            votes
+        })
+        .collect();
+    let mut committed = 0;
+    for (o, n) in votes {
+        let (Some(of), Some(nf)) = (old.features.get(o), new.features.get(n)) else {
+            continue;
+        };
+        // Order alone proves nothing: identical twins without any link stay ambiguous.
+        if !exact_masked_equal(of, nf) || !share_a_link(o, n, old, new, state) {
+            continue;
+        }
+        let evidence = "same position between matched neighbours".to_string();
+        let wave = MatchWave::CallgraphPropagation;
+        committed += usize::from(state.try_commit(o, n, wave, None, 0.9, evidence));
+    }
+    committed
+}
+
+/// Alternate between call order and address order until neither finds more.
+fn match_by_position(
+    old: &PreparedRelocView<'_>,
+    new: &PreparedRelocView<'_>,
+    idf: &IdfTable,
+    state: &mut MatchState,
+) -> usize {
+    let mut total = match_by_call_order(old, new, idf, state);
+    for _round in 0..8 {
+        let found = match_by_address_order(old, new, idf, state);
+        if found == 0 {
+            break;
+        }
+        total += found + match_by_call_order(old, new, idf, state);
+    }
+    total
+}
+
+/// How well two functions fit in an alignment; 0 if the evidence speaks against the pair.
+fn pair_score(
+    o: u32,
+    n: u32,
+    old: &PreparedRelocView<'_>,
+    new: &PreparedRelocView<'_>,
+    idf: &IdfTable,
+    state: &MatchState,
+) -> u32 {
+    let (Some(of), Some(nf)) = (old.features.get(o), new.features.get(n)) else {
+        return 0;
+    };
+    // Equal bytes only break ties: when slots shift, a neighbour has the old bytes.
+    let score = if exact_masked_equal(of, nf) {
+        16
+    } else if of.shape_hash == nf.shape_hash {
+        15
+    } else if structural_similarity(of, nf, idf) >= 0.6 {
+        10
+    } else {
+        return 0;
+    };
+    if has_hard_semantic_conflict(of, nf)
+        || has_rtti_class_conflict(o, n, old.rtti, new.rtti)
+        || callers_disagree(o, n, old.relational, new.relational, state)
+        || callees_disagree(o, n, old.relational, new.relational, state)
+    {
+        return 0;
+    }
+    // Wrappers look alike, so compare the one function that each of them calls.
+    let only_callee = |rel: &RelationalIndex, f| match rel.callees.get(&f).map(Vec::as_slice) {
+        Some(&[(c, _)]) => Some(c),
+        _ => None,
+    };
+    if let (Some(oc), Some(nc)) = (only_callee(old.relational, o), only_callee(new.relational, n)) {
+        if state.mapped_new(oc).is_none() {
+            if state.is_new_matched(nc) {
+                return 0;
+            }
+            if let (Some(of), Some(nf)) = (old.features.get(oc), new.features.get(nc)) {
+                if of.shape_hash != nf.shape_hash
+                    && (has_hard_semantic_conflict(of, nf)
+                        || structural_similarity(of, nf, idf) < 0.75)
+                {
+                    return 0;
+                }
+            }
+        }
+    }
+    score
+}
+
+/// Align two rows of functions and vote for the pairs that every best alignment contains.
+fn align_functions(
     a: &[u32],
     b: &[u32],
-    old_feats: &BinaryFeatures,
-    new_feats: &BinaryFeatures,
-    idf: &IdfTable,
+    pair_score: impl Fn(u32, u32) -> u32,
     votes: &mut Vec<(u32, u32)>,
 ) {
     let (n, m) = (a.len(), b.len());
@@ -2017,24 +2142,8 @@ fn align_calls(
     if cells == 0 || cells > MAX_ALIGN_CELLS {
         return;
     }
-    let mut score = vec![0u32; cells];
-    for (x, &o) in a.iter().enumerate() {
-        for (y, &c) in b.iter().enumerate() {
-            let (Some(of), Some(nf)) = (old_feats.get(o), new_feats.get(c)) else {
-                continue;
-            };
-            // Equal bytes only break ties: when slots shift, a neighbour has the old bytes.
-            score[x * m + y] = if exact_masked_equal(of, nf) {
-                16
-            } else if of.shape_hash == nf.shape_hash {
-                15
-            } else if cells <= 1024 && structural_similarity(of, nf, idf) >= 0.6 {
-                10
-            } else {
-                0
-            };
-        }
-    }
+    let score: Vec<u32> =
+        a.iter().flat_map(|&o| b.iter().map(move |&c| (o, c))).map(|(o, c)| pair_score(o, c)).collect();
     // Best score before and after each position.
     let w = m + 1;
     let mut pre = vec![0u32; (n + 1) * w];
@@ -2086,6 +2195,54 @@ fn callers_disagree(
         .peekable();
     expected.peek().is_some()
         && !expected.any(|e| actual.binary_search_by_key(&e, |&(c, _)| c).is_ok())
+}
+
+/// True if the old function calls a matched function that the new function does not call.
+fn callees_disagree(
+    o: u32,
+    n: u32,
+    old_rel: &RelationalIndex,
+    new_rel: &RelationalIndex,
+    state: &MatchState,
+) -> bool {
+    let actual = new_rel.callees.get(&n).map_or(&[][..], Vec::as_slice);
+    old_rel
+        .callees
+        .get(&o)
+        .into_iter()
+        .flatten()
+        .filter_map(|&(c, _)| state.mapped_new(c))
+        .any(|e| actual.binary_search_by_key(&e, |&(c, _)| c).is_err())
+}
+
+/// True if a caller or callee ties the two functions together: one that is already matched, or
+/// a single callee of the same shape.
+fn share_a_link(
+    o: u32,
+    n: u32,
+    old: &PreparedRelocView<'_>,
+    new: &PreparedRelocView<'_>,
+    state: &MatchState,
+) -> bool {
+    let list = |map: &FastU32Map<Vec<(u32, CallKind)>>, f| -> Vec<u32> {
+        map.get(&f).into_iter().flatten().map(|&(c, _)| c).collect()
+    };
+    let shares = |a: &[u32], b: &[u32]| {
+        a.iter().filter_map(|&c| state.mapped_new(c)).any(|c| b.contains(&c))
+    };
+    let (oc, nc) = (list(&old.relational.callees, o), list(&new.relational.callees, n));
+    if shares(&oc, &nc)
+        || shares(&list(&old.relational.callers, o), &list(&new.relational.callers, n))
+    {
+        return true;
+    }
+    let ([oc], [nc]) = (&oc[..], &nc[..]) else {
+        return false;
+    };
+    match (old.features.get(*oc), new.features.get(*nc)) {
+        (Some(a), Some(b)) => a.shape_hash == b.shape_hash,
+        _ => false,
+    }
 }
 
 /// Commit signature matches that no caller contradicts.
@@ -2275,11 +2432,12 @@ fn wave2_structural_matching(
         });
 
         let mut committed = 0usize;
-        for (old_rva, new_rva, score) in mutual {
-            if lookalikes.contains_key(&old_rva)
-                && callers_disagree(old_rva, new_rva, old.relational, new.relational, state)
-            {
-                continue;
+        for (old_rva, new_rva, mut score) in mutual {
+            if lookalikes.contains_key(&old_rva) {
+                if callers_disagree(old_rva, new_rva, old.relational, new.relational, state) {
+                    continue;
+                }
+                score = score.min(0.85);
             }
             if state.try_commit(
                 old_rva,
@@ -3711,16 +3869,18 @@ mod large_index_tests {
             BinaryFeatures { by_rva, ordered_rvas: (first..first + count).collect() }
         };
         let (old, new) = (feats(100, 50, 5), feats(200, 49, 5));
-        let idf = IdfTable::build(&old, &new);
+        let score = |a: &BinaryFeatures, b: &BinaryFeatures, o, n| {
+            15 + u32::from(exact_masked_equal(a.get(o).unwrap(), b.get(n).unwrap()))
+        };
         let mut votes = Vec::new();
-        align_calls(&old.ordered_rvas, &new.ordered_rvas, &old, &new, &idf, &mut votes);
+        align_functions(&old.ordered_rvas, &new.ordered_rvas, |o, n| score(&old, &new, o, n), &mut votes);
         let expected: Vec<(u32, u32)> = (0..5).map(|k| (100 + k, 200 + k)).collect();
         assert_eq!(votes, expected);
 
         // One more lookalike without any other hint: several alignments are equally good.
         let new = feats(200, 80, 6);
         votes.clear();
-        align_calls(&old.ordered_rvas, &new.ordered_rvas, &old, &new, &idf, &mut votes);
+        align_functions(&old.ordered_rvas, &new.ordered_rvas, |o, n| score(&old, &new, o, n), &mut votes);
         assert!(votes.is_empty(), "{votes:?}");
     }
 
