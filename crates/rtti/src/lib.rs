@@ -351,6 +351,18 @@ impl Default for RttiScanOptions {
     }
 }
 
+/// A narrowed root class scope optionally constrained to a specific subobject vtable offset
+/// inside that root class (e.g. `subobject_offset: Some(0)` distinguishes a primary base
+/// vtable from an unrelated secondary base vtable in derived multiple-inheritance classes).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NarrowedRoot {
+    /// Demangled root class name.
+    pub class_name: String,
+    /// Optional subobject vtable offset within `class_name` (`None` = any vtable of `class_name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subobject_offset: Option<u32>,
+}
+
 /// Static resolution result for a single [`graph::IndirectKind::VtableSlot`] call/jump site.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VcallResolution {
@@ -374,6 +386,10 @@ pub struct VcallResolution {
     /// eligible root when multiple local hints or converging branches narrow the call site).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub narrowed_classes: Vec<String>,
+    /// Exact narrowed root scopes preserving per-root subobject vtable offsets so on-demand
+    /// expansion, trace merging, and SQLite queries never leak unrelated MI secondary vtables.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub narrowed_roots: Vec<NarrowedRoot>,
     /// Distinct candidate target implementations grouped by `(class_name, subobject_offset, resolved_target_rva)`.
     /// May be truncated or empty on large binaries when `candidates_truncated == true`.
     pub candidates: Vec<VcallCandidate>,
@@ -396,11 +412,34 @@ impl VcallResolution {
     pub fn narrowed_root_classes(&self) -> Vec<&str> {
         if !self.narrowed_classes.is_empty() {
             self.narrowed_classes.iter().map(String::as_str).collect()
+        } else if !self.narrowed_roots.is_empty() {
+            let mut out = Vec::new();
+            for r in &self.narrowed_roots {
+                if !out.contains(&r.class_name.as_str()) {
+                    out.push(r.class_name.as_str());
+                }
+            }
+            out
         } else if let Some(single) = self.narrowed_class.as_deref() {
             vec![single]
         } else {
             Vec::new()
         }
+    }
+
+    /// Return exact per-root narrowed scopes (preserving subobject vtable offsets when present,
+    /// or falling back to unconstrained `subobject_offset: None` for older bundles).
+    pub fn narrowed_root_scopes(&self) -> Vec<NarrowedRoot> {
+        if !self.narrowed_roots.is_empty() {
+            return self.narrowed_roots.clone();
+        }
+        self.narrowed_root_classes()
+            .into_iter()
+            .map(|name| NarrowedRoot {
+                class_name: name.to_string(),
+                subobject_offset: None,
+            })
+            .collect()
     }
 
     /// Return the sorted, deduplicated list of distinct `resolved_target_rva`s among inline `candidates`.
@@ -945,7 +984,8 @@ impl RttiIndex {
     }
 
     /// Return the full candidate list for `vc`, expanding truncated `SlotWide` or
-    /// single/multi-root `HierarchyNarrowed` entries on demand.
+    /// single/multi-root `HierarchyNarrowed` entries on demand while preserving per-root
+    /// subobject vtable offsets.
     pub fn vcall_candidates(&self, vc: &VcallResolution) -> Vec<VcallCandidate> {
         if !vc.candidates_truncated {
             return vc.candidates.clone();
@@ -953,16 +993,18 @@ impl RttiIndex {
         match vc.confidence {
             VcallConfidence::SlotWide => self.slot_wide_candidates(vc.slot_index),
             VcallConfidence::HierarchyNarrowed => {
-                let root_indices: Vec<usize> = vc
-                    .narrowed_root_classes()
+                let root_scopes: Vec<(usize, Option<u32>)> = vc
+                    .narrowed_root_scopes()
                     .into_iter()
-                    .filter_map(|name| self.class_index_by_name(name))
+                    .filter_map(|scope| {
+                        self.class_index_by_name(&scope.class_name)
+                            .map(|idx| (idx, scope.subobject_offset))
+                    })
                     .collect();
-                if !root_indices.is_empty() {
+                if !root_scopes.is_empty() {
                     return vcall::hierarchy_candidates_for_classes(
                         &self.classes,
-                        &root_indices,
-                        None,
+                        &root_scopes,
                         vc.slot_index,
                     );
                 }
@@ -978,21 +1020,43 @@ impl RttiIndex {
             .any(|vt| vt.slots.get(slot_index).is_some_and(|s| !s.is_pure_stub))
     }
 
-    fn class_in_any_root_hierarchy(&self, mangled_class_name: &str, roots: &[&ClassInfo]) -> bool {
-        if roots.iter().any(|r| r.mangled_name == mangled_class_name) {
-            return true;
+    fn vtable_matches_any_root_scope(
+        &self,
+        vt: &VtableInfo,
+        scopes: &[(&ClassInfo, Option<u32>)],
+    ) -> bool {
+        let Some(cls) = self.class_by_name(&vt.mangled_class_name) else {
+            return false;
+        };
+        for &(root, off_opt) in scopes {
+            let is_root = cls.mangled_name == root.mangled_name;
+            let in_hierarchy = is_root
+                || cls
+                    .bases
+                    .iter()
+                    .skip(1)
+                    .any(|b| b.mangled_name == root.mangled_name);
+            if !in_hierarchy {
+                continue;
+            }
+            match off_opt {
+                Some(off) => {
+                    if vcall::find_corresponding_vtable(cls, root, is_root, off)
+                        .is_some_and(|cv| cv.vtable_rva == vt.vtable_rva)
+                    {
+                        return true;
+                    }
+                }
+                None => return true,
+            }
         }
-        self.class_by_name(mangled_class_name).is_some_and(|cls| {
-            cls.bases
-                .iter()
-                .skip(1)
-                .any(|b| roots.iter().any(|r| b.mangled_name == r.mangled_name))
-        })
+        false
     }
 
     /// Return the sorted, deduplicated demangled class names whose slot at `vc.slot_index`
     /// legitimately dispatches to `target_rva` (direct or via adjustor thunk), applying the
-    /// exact same multi-root hierarchy and pure-stub exclusion rules as virtual call resolution.
+    /// exact same multi-root hierarchy, per-root subobject offset, and pure-stub exclusion
+    /// rules as virtual call resolution.
     pub fn vcall_matching_classes(&self, vc: &VcallResolution, target_rva: u32) -> Vec<String> {
         let mut matched: Vec<String> = vc
             .candidates
@@ -1034,12 +1098,15 @@ impl RttiIndex {
                 }
             }
             VcallConfidence::HierarchyNarrowed => {
-                let roots: Vec<&ClassInfo> = vc
-                    .narrowed_root_classes()
+                let scopes: Vec<(&ClassInfo, Option<u32>)> = vc
+                    .narrowed_root_scopes()
                     .into_iter()
-                    .filter_map(|name| self.class_by_name(name))
+                    .filter_map(|scope| {
+                        self.class_by_name(&scope.class_name)
+                            .map(|cls| (cls, scope.subobject_offset))
+                    })
                     .collect();
-                if !roots.is_empty() {
+                if !scopes.is_empty() {
                     for &(vt_idx, slot_pos) in pairs {
                         let Some(vt) = self.vtables.get(vt_idx as usize) else {
                             continue;
@@ -1050,7 +1117,7 @@ impl RttiIndex {
                         if slot.index != vc.slot_index || slot.is_pure_stub {
                             continue;
                         }
-                        if self.class_in_any_root_hierarchy(&vt.mangled_class_name, &roots) {
+                        if self.vtable_matches_any_root_scope(vt, &scopes) {
                             matched.push(vt.class_name.clone());
                         }
                     }
@@ -1799,7 +1866,7 @@ mod tests {
             }
         };
 
-        let classes = vec![
+        let mut classes = vec![
             mk_cls("RootA", None, 0x2000, 0x1000, false),
             mk_cls("DerA0", Some("RootA"), 0x2010, 0x1010, false),
             mk_cls("DerA1", Some("RootA"), 0x2020, 0x1020, false),
@@ -1807,6 +1874,26 @@ mod tests {
             mk_cls("DerB0", Some("RootB"), 0x2040, 0x1040, false),
             mk_cls("TrapCls", None, 0x2050, 0x1050, true),
         ];
+        // Give `DerA1` a secondary MI vtable at subobject_offset +0x8 for an unrelated base `Other`
+        // whose slot 0 points to `0x1099`. Calling through `RootA` (+0x0) must NEVER include `0x1099`.
+        classes[2].vtables.push(VtableInfo {
+            class_name: "DerA1".to_string(),
+            mangled_class_name: ".?AVDerA1@@".to_string(),
+            vtable_rva: 0x2028,
+            col_rva: 0x2028,
+            subobject_offset: 8,
+            cd_offset: 0,
+            is_primary: false,
+            base_subobject: Some("Other".to_string()),
+            slots: vec![VtableSlot {
+                index: 0,
+                byte_offset: 0,
+                func_rva: 0x1099,
+                is_pure_stub: false,
+                adjustor_delta: None,
+                resolved_target_rva: 0x1099,
+            }],
+        });
         let vtables: Vec<VtableInfo> = classes.iter().flat_map(|c| c.vtables.clone()).collect();
         let multi_vc = VcallResolution {
             caller_rva: 0x1500,
@@ -1818,6 +1905,16 @@ mod tests {
             confidence: VcallConfidence::HierarchyNarrowed,
             narrowed_class: None,
             narrowed_classes: vec!["RootA".to_string(), "RootB".to_string()],
+            narrowed_roots: vec![
+                NarrowedRoot {
+                    class_name: "RootA".to_string(),
+                    subobject_offset: Some(0),
+                },
+                NarrowedRoot {
+                    class_name: "RootB".to_string(),
+                    subobject_offset: Some(0),
+                },
+            ],
             candidates: Vec::new(),
             total_candidate_count: 5,
             candidates_truncated: true,
@@ -1832,8 +1929,9 @@ mod tests {
             confidence: VcallConfidence::SlotWide,
             narrowed_class: None,
             narrowed_classes: Vec::new(),
+            narrowed_roots: Vec::new(),
             candidates: Vec::new(),
-            total_candidate_count: 5,
+            total_candidate_count: 6,
             candidates_truncated: true,
         };
         let json = serde_json::to_string(&serde_json::json!({
@@ -1852,6 +1950,10 @@ mod tests {
         assert!(idx.vcall_matches_target(vc_m, 0x1040));
         assert_eq!(idx.vcall_matching_classes(vc_m, 0x1020), vec!["DerA1"]);
         assert!(!idx.vcall_matches_target(vc_m, 0x1050));
+        // Secondary vtable method `0x1099` on `DerA1` (+0x8) MUST be excluded!
+        assert!(!idx.vcall_matches_target(vc_m, 0x1099));
+        assert!(idx.vcall_matching_classes(vc_m, 0x1099).is_empty());
+        assert!(!expanded.iter().any(|c| c.resolved_target_rva == 0x1099));
 
         let vc_s = idx.vcall_at(0x1608).unwrap();
         assert!(idx.vcall_matches_target(vc_s, 0x1020));

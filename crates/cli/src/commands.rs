@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use addrlib::{
-    diff_addrlibs, generate_cpp_guard_header, validate_addrlib, verify_contracts, AddrLib,
-    AddrLibDiffReport, AddrLibFormat, AddrLibIssue, AddrLibValidationReport, ContractManifest,
-    ContractReport, IssueSeverity,
+    diff_addrlibs, generate_cpp_guard_header, scan_plugin_sources, validate_addrlib,
+    verify_contracts, AddrLib, AddrLibDiffReport, AddrLibFormat, AddrLibIssue,
+    AddrLibValidationReport, ContractManifest, ContractReport, IssueSeverity, PluginScanReport,
+    ScanOptions,
 };
 use export::{
     check_clean_room_leaks, export_dot, export_html, export_mermaid_calls, export_mermaid_rtti,
@@ -42,8 +43,8 @@ use trace::{
 
 use crate::args::{
     parse_u32_auto, AddrlibCheckArgs, CalleesArgs, CallersArgs, Command, ExportArgs, FuncsArgs,
-    GlobalOpts, HookArgs, InfoArgs, MergeTraceArgs, PathArgs, RelocArgs, RttiArgs, SigArgs,
-    UnwindDumpArgs, VcallArgs, XrefsArgs,
+    GlobalOpts, HookArgs, InfoArgs, MergeTraceArgs, PathArgs, RelocArgs, RttiArgs,
+    ScanContractsArgs, SigArgs, UnwindDumpArgs, UpdateCheckArgs, VcallArgs, XrefsArgs,
 };
 use crate::format::{
     display_name, escape_display_string, fmt_eh_kind, fmt_hex_bytes, fmt_opt_rva, fmt_rva,
@@ -478,6 +479,8 @@ pub fn execute(command: Command, global: &GlobalOpts) -> Result<CommandOutcome, 
         Command::UnwindDump(args) => cmd_unwind_dump(&args, global),
         Command::MergeTrace(args) => cmd_merge_trace(&args, global),
         Command::AddrlibCheck(args) => cmd_addrlib_check(&args, global),
+        Command::ScanContracts(args) => cmd_scan_contracts(&args, global),
+        Command::UpdateCheck(args) => cmd_update_check(&args, global),
         Command::Export(args) => cmd_export(&args, global),
     }
 }
@@ -3836,12 +3839,120 @@ fn cmd_merge_trace(args: &MergeTraceArgs, global: &GlobalOpts) -> Result<Command
 // ============================================================================
 
 #[derive(Serialize)]
+struct VersionPinMismatch {
+    plugin: String,
+    file: String,
+    line: usize,
+    pinned_version: String,
+    target_version: String,
+}
+
+#[derive(Serialize)]
 struct AddrlibCheckOutput {
     validation: AddrLibValidationReport,
     contracts: Option<ContractReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan: Option<PluginScanReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    version_pin_mismatches: Vec<VersionPinMismatch>,
     diff: Option<AddrLibDiffReport>,
     cpp_out: Option<String>,
     passed: bool,
+}
+
+fn load_and_merge_contracts(
+    contracts_path: Option<&Path>,
+    scan_paths: &[std::path::PathBuf],
+    variant: addrlib::RelocVariant,
+    default_module: Option<&str>,
+) -> Result<(Option<ContractManifest>, Option<PluginScanReport>), String> {
+    let scanned = if !scan_paths.is_empty() {
+        let refs: Vec<&Path> = scan_paths.iter().map(PathBuf::as_path).collect();
+        let opts = ScanOptions {
+            manifest_name: None,
+            module_name: default_module.map(ToString::to_string),
+            variant,
+            include_explicit_offsets: true,
+        };
+        Some(scan_plugin_sources(&refs, &opts).map_err(|e| format!("failed to scan plugin sources: {e}"))?)
+    } else {
+        None
+    };
+
+    let explicit = match contracts_path {
+        Some(path) => Some(ContractManifest::open(path).map_err(|e| {
+            format!(
+                "failed to parse contract manifest `{}`: {e}",
+                path.display()
+            )
+        })?),
+        None => None,
+    };
+
+    let merged = match (explicit, scanned.as_ref().map(|s| s.manifest.clone())) {
+        (Some(mut a), Some(b)) => {
+            if a.name.is_empty() {
+                a.name = b.name;
+            }
+            if a.module_name.is_none() {
+                a.module_name = b.module_name;
+            }
+            for fc in b.functions {
+                let dup = a
+                    .functions
+                    .iter()
+                    .any(|e| e.id == fc.id && e.rva == fc.rva && e.label == fc.label);
+                if !dup {
+                    a.functions.push(fc);
+                }
+            }
+            for cc in b.classes {
+                let dup = a.classes.iter().any(|e| {
+                    e.class_name == cc.class_name
+                        && e.subobject_offset == cc.subobject_offset
+                        && e.vtable_id == cc.vtable_id
+                });
+                if !dup {
+                    a.classes.push(cc);
+                }
+            }
+            Some(a)
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    Ok((merged, scanned))
+}
+
+fn check_version_pins_against(
+    scan: Option<&PluginScanReport>,
+    target_version: [u32; 4],
+) -> Vec<VersionPinMismatch> {
+    let Some(report) = scan else {
+        return Vec::new();
+    };
+    if target_version == [0, 0, 0, 0] {
+        return Vec::new();
+    }
+    let target_str = format!(
+        "{}.{}.{}.{}",
+        target_version[0], target_version[1], target_version[2], target_version[3]
+    );
+    let mut out = Vec::new();
+    for pin in &report.version_pins {
+        if pin.version != target_version {
+            out.push(VersionPinMismatch {
+                plugin: pin.plugin.clone(),
+                file: pin.file.clone(),
+                line: pin.line,
+                pinned_version: pin.version_string.clone(),
+                target_version: target_str.clone(),
+            });
+        }
+    }
+    out
 }
 
 fn cmd_addrlib_check(
@@ -3874,15 +3985,17 @@ fn cmd_addrlib_check(
         None => None,
     };
 
+    let (manifest_opt, scan_report) = load_and_merge_contracts(
+        args.contracts.as_deref(),
+        &args.scan,
+        args.variant,
+        Some(&lib.module_name),
+    )?;
+    let version_pin_mismatches = check_version_pins_against(scan_report.as_ref(), lib.game_version);
+
     let mut cpp_out_written: Option<String> = None;
-    let contracts = match &args.contracts {
-        Some(manifest_path) => {
-            let manifest = ContractManifest::open(manifest_path).map_err(|e| {
-                format!(
-                    "failed to parse contract manifest `{}`: {e}",
-                    manifest_path.display()
-                )
-            })?;
+    let contracts = match manifest_opt {
+        Some(manifest) => {
             let report = verify_contracts(&ctx.pe, &ctx.graph, &ctx.rtti, &lib, &manifest);
             if let Some(cpp_path) = &args.cpp_out {
                 let ns = args
@@ -3899,9 +4012,10 @@ fn cmd_addrlib_check(
     };
 
     let contracts_failed = contracts.as_ref().is_some_and(|c| !c.passed);
+    let version_pin_failed = !version_pin_mismatches.is_empty();
     let validation_failed = !validation.is_valid();
-    let passed = !contracts_failed && !validation_failed;
-    let exit_code = if contracts_failed {
+    let passed = !contracts_failed && !version_pin_failed && !validation_failed;
+    let exit_code = if contracts_failed || version_pin_failed {
         2
     } else if validation_failed {
         1
@@ -3912,6 +4026,8 @@ fn cmd_addrlib_check(
     let payload = AddrlibCheckOutput {
         validation,
         contracts,
+        scan: scan_report,
+        version_pin_mismatches,
         diff,
         cpp_out: cpp_out_written,
         passed,
@@ -4040,6 +4156,31 @@ fn cmd_addrlib_check(
         }
     }
 
+    if !payload.version_pin_mismatches.is_empty() {
+        write_section(
+            &mut out,
+            &format!(
+                "Runtime Version Pin Mismatches ({} — REFUSED)",
+                payload.version_pin_mismatches.len()
+            ),
+        );
+        let mut vtbl = Table::new(&[
+            ("Plugin", Align::Left),
+            ("Location", Align::Left),
+            ("Pinned", Align::Left),
+            ("Target Build", Align::Left),
+        ]);
+        for m in &payload.version_pin_mismatches {
+            vtbl.push_row([
+                m.plugin.clone(),
+                format!("{}:{}", m.file, m.line),
+                m.pinned_version.clone(),
+                m.target_version.clone(),
+            ]);
+        }
+        out.push_str(&vtbl.render());
+    }
+
     if let Some(cpp) = &payload.cpp_out {
         write_section(&mut out, "C++17 Guard Header");
         write_kv(&mut out, "Written", cpp);
@@ -4161,7 +4302,1275 @@ fn format_addrlib_issue(issue: &AddrLibIssue) -> (&'static str, String) {
 }
 
 // ============================================================================
-// 15. export
+// 15. scan-contracts
+// ============================================================================
+
+#[derive(Serialize)]
+struct ScanContractsOutput {
+    #[serde(flatten)]
+    report: PluginScanReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    contracts_out: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hooks_out: Option<String>,
+}
+
+fn cmd_scan_contracts(
+    args: &ScanContractsArgs,
+    global: &GlobalOpts,
+) -> Result<CommandOutcome, String> {
+    let refs: Vec<&Path> = args.paths.iter().map(PathBuf::as_path).collect();
+    let opts = ScanOptions {
+        manifest_name: args.name.clone(),
+        module_name: args.module_name.clone(),
+        variant: args.variant,
+        include_explicit_offsets: args.include_explicit_offsets,
+    };
+
+    let report = scan_plugin_sources(&refs, &opts)
+        .map_err(|e| format!("failed to scan plugin sources: {e}"))?;
+
+    let mut contracts_out_written = None;
+    if let Some(path) = &args.contracts_out {
+        let json = report
+            .manifest
+            .to_json_pretty()
+            .map_err(|e| format!("failed to serialize contract manifest: {e}"))?;
+        write_artifact_file(path, &json)?;
+        contracts_out_written = Some(path.display().to_string());
+    }
+
+    let mut hooks_out_written = None;
+    if let Some(path) = &args.hooks_out {
+        let json = to_pretty_json(&report.hook_portfolio)?;
+        write_artifact_file(path, &json)?;
+        hooks_out_written = Some(path.display().to_string());
+    }
+
+    let payload = ScanContractsOutput {
+        report,
+        contracts_out: contracts_out_written,
+        hooks_out: hooks_out_written,
+    };
+
+    if global.json {
+        return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+    }
+
+    let r = &payload.report;
+    let mut out = String::new();
+    write_section(&mut out, "Plain-English Summary");
+    let _ = writeln!(out, "  {}", r.plain_english_summary);
+
+    write_section(
+        &mut out,
+        &format!(
+            "Plugin Contract Scan ({} file(s), {} plugin(s), {} unique ID(s))",
+            r.files_scanned, r.plugin_count, r.unique_id_count
+        ),
+    );
+    write_kv(&mut out, "Suite Name", &r.manifest.name);
+    if let Some(m) = &r.manifest.module_name {
+        write_kv(&mut out, "Target Module", m);
+    }
+    write_kv(
+        &mut out,
+        "Synthesized Contracts",
+        format!(
+            "{} function/data, {} RTTI class/vtable, {} hook portfolio entries",
+            r.manifest.functions.len(),
+            r.manifest.classes.len(),
+            r.hook_portfolio.hooks.len()
+        ),
+    );
+    if let Some(p) = &payload.contracts_out {
+        write_kv(&mut out, "Manifest Written", p);
+    }
+    if let Some(p) = &payload.hooks_out {
+        write_kv(&mut out, "Hooks Written", p);
+    }
+
+    if !r.plugins.is_empty() {
+        write_section(&mut out, &format!("Scanned Plugins ({})", r.plugins.len()));
+        let mut ptbl = Table::new(&[
+            ("Plugin", Align::Left),
+            ("Files", Align::Right),
+            ("IDs", Align::Right),
+            ("Funcs", Align::Right),
+            ("Vtables", Align::Right),
+            ("RTTI", Align::Right),
+            ("Data", Align::Right),
+            ("Hooks", Align::Right),
+            ("Version Pin(s)", Align::Left),
+        ]);
+        for p in &r.plugins {
+            ptbl.push_row([
+                p.plugin.clone(),
+                p.files_scanned.to_string(),
+                p.unique_id_count.to_string(),
+                p.function_count.to_string(),
+                p.vtable_count.to_string(),
+                p.rtti_count.to_string(),
+                p.data_count.to_string(),
+                p.hook_site_count.to_string(),
+                if p.runtime_versions.is_empty() {
+                    "-".to_string()
+                } else {
+                    p.runtime_versions.join(", ")
+                },
+            ]);
+        }
+        out.push_str(&ptbl.render());
+    }
+
+    if !r.manifest.classes.is_empty() {
+        write_section(
+            &mut out,
+            &format!("RTTI / Vtable Contracts ({})", r.manifest.classes.len()),
+        );
+        let mut ctbl = Table::new(&[
+            ("Class", Align::Left),
+            ("Vtable ID", Align::Right),
+            ("SubObj", Align::Right),
+            ("MinSlots", Align::Right),
+            ("Pinned Slots", Align::Left),
+        ]);
+        for c in &r.manifest.classes {
+            let slots: Vec<String> = c
+                .slot_checks
+                .iter()
+                .map(|s| format!("#{}(0x{:x}:{})", s.slot_index, s.slot_index, s.label))
+                .collect();
+            ctbl.push_row([
+                c.class_name.clone(),
+                c.vtable_id
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| "-".to_string()),
+                format!("+0x{:x}", c.subobject_offset),
+                c.min_slots.to_string(),
+                if slots.is_empty() {
+                    "-".to_string()
+                } else {
+                    slots.join(", ")
+                },
+            ]);
+        }
+        out.push_str(&ctbl.render());
+    }
+
+    if !r.manifest.functions.is_empty() {
+        write_section(
+            &mut out,
+            &format!("Function & Data Contracts ({})", r.manifest.functions.len()),
+        );
+        let mut ftbl = Table::new(&[
+            ("Label", Align::Left),
+            ("ID / RVA", Align::Right),
+            ("Kind", Align::Left),
+            ("Hook Strategy", Align::Left),
+            ("Vtable Slot", Align::Left),
+        ]);
+        for f in &r.manifest.functions {
+            let target = match (f.id, f.rva) {
+                (Some(id), _) => format!("id:{id}"),
+                (None, Some(rva)) => fmt_rva(rva),
+                (None, None) => "-".to_string(),
+            };
+            let vslot = match (&f.expected_vtable_class, f.expected_slot_index) {
+                (Some(cls), Some(idx)) => format!("{cls}::slot_{idx} (0x{idx:x})"),
+                _ => "-".to_string(),
+            };
+            ftbl.push_row([
+                f.label.clone(),
+                target,
+                if f.require_function_entry {
+                    "Function"
+                } else {
+                    "Data/RTTI"
+                }
+                .to_string(),
+                f.require_hook_strategy
+                    .map(|s| format!("{s:?}"))
+                    .unwrap_or_else(|| "-".to_string()),
+                vslot,
+            ]);
+        }
+        out.push_str(&ftbl.render());
+    }
+
+    Ok(CommandOutcome::ok(out))
+}
+
+// ============================================================================
+// 16. update-check
+// ============================================================================
+
+#[derive(Serialize)]
+struct FunctionUpdateImpact {
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_rva: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reloc_new_rva: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_addrlib_rva: Option<u32>,
+    status: String,
+    safe: bool,
+    detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plugins: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct ClassUpdateImpact {
+    class_name: String,
+    subobject_offset: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vtable_id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_slot_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_slot_count: Option<usize>,
+    shifted_slots: Vec<String>,
+    removed_slots: Vec<usize>,
+    inserted_slots: Vec<usize>,
+    target_changed_slots: Vec<usize>,
+    status: String,
+    safe: bool,
+    detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plugins: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PluginUpdateStatus {
+    plugin: String,
+    status: String,
+    safe: bool,
+    checked_contracts: usize,
+    issues: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct UpdateCheckOutput {
+    schema: &'static str,
+    verdict: &'static str,
+    passed: bool,
+    plain_english_summary: String,
+    old_binary: String,
+    new_binary: String,
+    reloc_summary: reloc::RelocSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    old_addrlib_validation: Option<AddrLibValidationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_addrlib_validation: Option<AddrLibValidationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    addrlib_diff: Option<AddrLibDiffReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    new_contracts: Option<ContractReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    version_pin_mismatches: Vec<VersionPinMismatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    function_impacts: Vec<FunctionUpdateImpact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    class_impacts: Vec<ClassUpdateImpact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plugin_impacts: Vec<PluginUpdateStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hook_portfolio: Option<HookPortfolioReport>,
+    changed_vtable_diffs: Vec<VtableDiff>,
+    breaking_reasons: Vec<String>,
+}
+
+fn cmd_update_check(
+    args: &UpdateCheckArgs,
+    global: &GlobalOpts,
+) -> Result<CommandOutcome, String> {
+    let old_addrlib_path = args.old_addrlib.as_ref().or(global.addrlib.as_ref());
+    let mut old_global = global.clone();
+    old_global.addrlib = old_addrlib_path.cloned();
+    old_global.symbols.extend(args.old_symbols.iter().cloned());
+
+    let t_old = std::time::Instant::now();
+    eprintln!("[update-check] loading old PE: {}...", args.old_pe.display());
+    let old_ctx = AnalysisContext::load_without_vcalls(&args.old_pe, &old_global)?;
+    eprintln!(
+        "[update-check] old PE ready ({} funcs, {} RTTI classes) in {:.2}s",
+        old_ctx.graph.functions.len(),
+        old_ctx.rtti.classes.len(),
+        t_old.elapsed().as_secs_f64()
+    );
+
+    let new_global = GlobalOpts {
+        symbols: args.new_symbols.clone(),
+        addrlib: args.new_addrlib.clone(),
+        json: global.json,
+        out: None,
+    };
+    let t_new = std::time::Instant::now();
+    eprintln!("[update-check] loading new PE: {}...", args.new_pe.display());
+    let new_ctx = AnalysisContext::load_without_vcalls(&args.new_pe, &new_global)?;
+    eprintln!(
+        "[update-check] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
+        new_ctx.graph.functions.len(),
+        new_ctx.rtti.classes.len(),
+        t_new.elapsed().as_secs_f64()
+    );
+
+    let old_name = args
+        .old_pe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("old.exe")
+        .to_string();
+    let new_name = args
+        .new_pe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("new.exe")
+        .to_string();
+
+    // 1. Optional Address Library validation & diffing.
+    let old_addrlib_validation = old_ctx
+        .addrlib
+        .as_ref()
+        .map(|lib| validate_addrlib(&old_ctx.pe, &old_ctx.graph, &old_ctx.rtti, lib));
+    let new_addrlib_validation = new_ctx
+        .addrlib
+        .as_ref()
+        .map(|lib| validate_addrlib(&new_ctx.pe, &new_ctx.graph, &new_ctx.rtti, lib));
+    let addrlib_diff = match (old_ctx.addrlib.as_ref(), new_ctx.addrlib.as_ref()) {
+        (Some(olib), Some(nlib)) => Some(diff_addrlibs(&old_ctx.pe, olib, &new_ctx.pe, nlib)),
+        _ => None,
+    };
+
+    // 2. Load/scan plugin contracts & check runtime version pins against new Address Library.
+    let (manifest_opt, scan_report) = load_and_merge_contracts(
+        args.contracts.as_deref(),
+        &args.scan,
+        args.variant,
+        Some(&new_name),
+    )?;
+    let version_pin_mismatches = new_ctx
+        .addrlib
+        .as_ref()
+        .map(|nlib| check_version_pins_against(scan_report.as_ref(), nlib.game_version))
+        .unwrap_or_default();
+
+    // 3. Verify contracts against new_pe + new_addrlib (when new_addrlib is supplied).
+    let new_contracts = match (manifest_opt.as_ref(), new_ctx.addrlib.as_ref()) {
+        (Some(manifest), Some(nlib)) => Some(verify_contracts(
+            &new_ctx.pe,
+            &new_ctx.graph,
+            &new_ctx.rtti,
+            nlib,
+            manifest,
+        )),
+        _ => None,
+    };
+
+    // 4. Cross-build relocation & RTTI vtable slot diffing.
+    let reloc_opts = RelocOptions {
+        use_export_names: args.use_exports,
+        old_symbol_hints: collect_overlay_hints(&old_ctx.symbols),
+        new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
+        progress: true,
+        ..RelocOptions::default()
+    };
+    let reloc_report = relocate_binaries(
+        &old_ctx.pe,
+        &old_ctx.graph,
+        &old_ctx.rtti,
+        &new_ctx.pe,
+        &new_ctx.graph,
+        &new_ctx.rtti,
+        &reloc_opts,
+    );
+
+    // 5. Build unified hook portfolio from explicit `--hooks` plus any hook-annotated contracts.
+    let mut hook_specs: Vec<HookSpec> = match &args.hooks {
+        Some(path) => load_hook_specs(path, &old_ctx)?,
+        None => Vec::new(),
+    };
+    let mut seen_hook_rvas: BTreeSet<u32> = hook_specs.iter().map(|h| h.old_rva).collect();
+    if let Some(manifest) = &manifest_opt {
+        for fc in &manifest.functions {
+            if fc.require_hook_strategy.is_none() && fc.expected_slot_index.is_none() {
+                continue;
+            }
+            let old_rva = fc
+                .id
+                .and_then(|id| old_ctx.addrlib.as_ref().and_then(|lib| lib.rva_for_id(id)))
+                .or(fc.rva);
+            if let Some(rva) = old_rva {
+                if seen_hook_rvas.insert(rva) {
+                    hook_specs.push(HookSpec {
+                        name: fc.label.clone(),
+                        old_rva: rva,
+                        strategy: fc.require_hook_strategy,
+                        expected_vtable_class: fc.expected_vtable_class.clone(),
+                        expected_slot_index: fc.expected_slot_index,
+                    });
+                }
+            }
+        }
+    }
+
+    let hook_portfolio = if !hook_specs.is_empty() {
+        Some(relocate_hooks(
+            &old_ctx.pe,
+            &old_ctx.graph,
+            &old_ctx.rtti,
+            &new_ctx.pe,
+            &new_ctx.graph,
+            &new_ctx.rtti,
+            &reloc_report,
+            &hook_specs,
+        ))
+    } else {
+        None
+    };
+
+    // Fast lookup maps for impact classification.
+    let reloc_by_old: BTreeMap<u32, &reloc::FunctionMatch> = reloc_report
+        .matches
+        .iter()
+        .map(|m| (m.old_rva, m))
+        .collect();
+    let vdiff_by_class_off: BTreeMap<(String, u32), &VtableDiff> = reloc_report
+        .vtable_diffs
+        .iter()
+        .map(|vd| ((vd.class_name.clone(), vd.subobject_offset), vd))
+        .collect();
+    let hook_by_old_rva: BTreeMap<u32, &reloc::HookRelocEntry> = hook_portfolio
+        .as_ref()
+        .map(|hp| hp.entries.iter().map(|e| (e.old_rva, e)).collect())
+        .unwrap_or_default();
+
+    // Plugin provenance lookup (from `--scan`, if used).
+    let mut plugins_by_id: BTreeMap<u64, BTreeSet<String>> = BTreeMap::new();
+    let mut plugins_by_label: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut plugins_by_class: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    if let Some(sr) = &scan_report {
+        for r in &sr.references {
+            if let Some(id) = r.id {
+                plugins_by_id
+                    .entry(id)
+                    .or_default()
+                    .insert(r.plugin.clone());
+            }
+            plugins_by_label
+                .entry(r.label.clone())
+                .or_default()
+                .insert(r.plugin.clone());
+            if let Some(cls) = &r.rtti_class {
+                plugins_by_class
+                    .entry(cls.clone())
+                    .or_default()
+                    .insert(r.plugin.clone());
+            }
+        }
+    }
+
+    // 6. Compute per-contract impact matrix (functions + classes).
+    let mut function_impacts = Vec::new();
+    let mut class_impacts = Vec::new();
+    let mut breaking_reasons: Vec<String> = Vec::new();
+
+    if let Some(manifest) = &manifest_opt {
+        for fc in &manifest.functions {
+            let old_rva = fc
+                .id
+                .and_then(|id| old_ctx.addrlib.as_ref().and_then(|lib| lib.rva_for_id(id)))
+                .or(fc.rva);
+            let new_addrlib_rva = fc
+                .id
+                .and_then(|id| new_ctx.addrlib.as_ref().and_then(|lib| lib.rva_for_id(id)));
+            let reloc_m = old_rva.and_then(|r| reloc_by_old.get(&r).copied());
+            let reloc_new_rva = reloc_m.and_then(|m| m.new_rva);
+            let new_cr = new_contracts
+                .as_ref()
+                .and_then(|cr| cr.function_result(&fc.label));
+            let hook_e = old_rva.and_then(|r| hook_by_old_rva.get(&r).copied());
+
+            let plugins: Vec<String> = fc
+                .id
+                .and_then(|id| plugins_by_id.get(&id))
+                .or_else(|| plugins_by_label.get(&fc.label))
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+
+            let (status, safe, detail) = classify_function_impact(
+                fc,
+                old_rva,
+                new_addrlib_rva,
+                reloc_m,
+                new_cr,
+                hook_e,
+                &old_ctx,
+                &new_ctx,
+            );
+            if !safe {
+                breaking_reasons.push(format!("fn `{}`: {} ({})", fc.label, status, detail));
+            }
+            function_impacts.push(FunctionUpdateImpact {
+                label: fc.label.clone(),
+                id: fc.id,
+                old_rva,
+                reloc_new_rva,
+                new_addrlib_rva,
+                status,
+                safe,
+                detail,
+                plugins,
+            });
+        }
+
+        for cc in &manifest.classes {
+            let new_cr = new_contracts
+                .as_ref()
+                .and_then(|cr| cr.class_result(&cc.class_name, cc.subobject_offset));
+            let vd = vdiff_by_class_off
+                .get(&(cc.class_name.clone(), cc.subobject_offset))
+                .copied();
+
+            let mut shifted_slots = Vec::new();
+            let mut removed_slots = Vec::new();
+            let mut inserted_slots = Vec::new();
+            let mut target_changed_slots = Vec::new();
+            if let Some(vdiff) = vd {
+                for sl in &vdiff.slots {
+                    match sl.status {
+                        VtableSlotStatus::SlotShifted {
+                            old_index,
+                            new_index,
+                        } => shifted_slots.push(format!("#{old_index}->#{new_index}")),
+                        VtableSlotStatus::Removed => {
+                            if let Some(oi) = sl.old_index {
+                                removed_slots.push(oi);
+                            }
+                        }
+                        VtableSlotStatus::Inserted => {
+                            if let Some(ni) = sl.new_index {
+                                inserted_slots.push(ni);
+                            }
+                        }
+                        VtableSlotStatus::TargetChanged => {
+                            if let Some(oi) = sl.old_index.or(sl.new_index) {
+                                target_changed_slots.push(oi);
+                            }
+                        }
+                        VtableSlotStatus::Unchanged => {}
+                    }
+                }
+            }
+
+            let plugins: Vec<String> = cc
+                .vtable_id
+                .and_then(|id| plugins_by_id.get(&id))
+                .or_else(|| plugins_by_class.get(&cc.class_name))
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_default();
+
+            let (status, safe, detail) = if let Some(cr) = new_cr {
+                if !cr.passed {
+                    let ref_str = cr
+                        .first_refusal
+                        .map(|r| format!("{} ({})", r.variant_name(), r.code()))
+                        .unwrap_or_else(|| "Refused".to_string());
+                    let msg = cr
+                        .checks
+                        .iter()
+                        .find(|c| !c.passed)
+                        .map(|c| c.detail.clone())
+                        .unwrap_or_else(|| ref_str.clone());
+                    ("ContractRefused".to_string(), false, format!("{ref_str}: {msg}"))
+                } else if !shifted_slots.is_empty() || !removed_slots.is_empty() {
+                    (
+                        "VtableSlotShifted".to_string(),
+                        false,
+                        format!(
+                            "vtable slots shifted/removed: shifted=[{}], removed={removed_slots:?}",
+                            shifted_slots.join(", ")
+                        ),
+                    )
+                } else if !inserted_slots.is_empty() {
+                    (
+                        "Safe".to_string(),
+                        true,
+                        format!(
+                            "contracts passed; {} slot(s) appended at tail",
+                            inserted_slots.len()
+                        ),
+                    )
+                } else {
+                    ("Safe".to_string(), true, "vtable layout & contracts intact".to_string())
+                }
+            } else if let Some(vdiff) = vd {
+                if !shifted_slots.is_empty() || !removed_slots.is_empty() {
+                    (
+                        "VtableSlotShifted".to_string(),
+                        false,
+                        format!(
+                            "slots changed ({} -> {} slots): shifted=[{}], removed={removed_slots:?}",
+                            vdiff.old_slot_count,
+                            vdiff.new_slot_count,
+                            shifted_slots.join(", ")
+                        ),
+                    )
+                } else if !target_changed_slots.is_empty() {
+                    (
+                        "Safe".to_string(),
+                        true,
+                        format!(
+                            "slot indices intact ({} -> {} slots); {} slot target(s) updated",
+                            vdiff.old_slot_count,
+                            vdiff.new_slot_count,
+                            target_changed_slots.len()
+                        ),
+                    )
+                } else if !inserted_slots.is_empty() {
+                    (
+                        "Safe".to_string(),
+                        true,
+                        format!(
+                            "existing slot indices intact; {} slot(s) appended ({} -> {})",
+                            inserted_slots.len(),
+                            vdiff.old_slot_count,
+                            vdiff.new_slot_count
+                        ),
+                    )
+                } else {
+                    (
+                        "Safe".to_string(),
+                        true,
+                        format!("vtable unchanged ({} slots)", vdiff.new_slot_count),
+                    )
+                }
+            } else if new_ctx.rtti.class_by_name(&cc.class_name).is_none() {
+                (
+                    "RttiClassMissing".to_string(),
+                    false,
+                    format!("RTTI class `{}` not found in new binary", cc.class_name),
+                )
+            } else {
+                ("Safe".to_string(), true, "RTTI class present".to_string())
+            };
+
+            if !safe {
+                breaking_reasons.push(format!(
+                    "class `{}[+0x{:x}]`: {} ({})",
+                    cc.class_name, cc.subobject_offset, status, detail
+                ));
+            }
+            class_impacts.push(ClassUpdateImpact {
+                class_name: cc.class_name.clone(),
+                subobject_offset: cc.subobject_offset,
+                vtable_id: cc.vtable_id,
+                old_slot_count: vd.map(|v| v.old_slot_count),
+                new_slot_count: vd.map(|v| v.new_slot_count),
+                shifted_slots,
+                removed_slots,
+                inserted_slots,
+                target_changed_slots,
+                status,
+                safe,
+                detail,
+                plugins,
+            });
+        }
+    }
+
+    // 7. Add explicit hook-portfolio failures (for hooks supplied via `--hooks` not already covered).
+    let covered_hook_names: BTreeSet<String> =
+        function_impacts.iter().map(|f| f.label.clone()).collect();
+    if let Some(hp) = &hook_portfolio {
+        for e in &hp.entries {
+            if !matches!(e.verdict, HookRelocVerdict::Safe)
+                && !covered_hook_names.contains(&e.name)
+            {
+                breaking_reasons.push(format!(
+                    "hook `{}`: {}",
+                    e.name,
+                    format_hook_verdict_short(&e.verdict)
+                ));
+            }
+        }
+    }
+
+    // 8. Version-pin mismatches and new Address Library validation errors.
+    for vm in &version_pin_mismatches {
+        breaking_reasons.push(format!(
+            "plugin `{}` ({}:{}): runtime pin {} != target {}",
+            vm.plugin, vm.file, vm.line, vm.pinned_version, vm.target_version
+        ));
+    }
+    if let Some(nv) = &new_addrlib_validation {
+        if !nv.is_valid() {
+            breaking_reasons.push(format!(
+                "new Address Library `{}` has {} validation error(s)",
+                nv.module_name, nv.error_count
+            ));
+        }
+    }
+
+    // 9. Per-plugin impact rollup (when `--scan` was used).
+    let mut plugin_impacts = Vec::new();
+    if let Some(sr) = &scan_report {
+        for p in &sr.plugins {
+            let mut issues = Vec::new();
+            let mut checked = 0usize;
+            for vm in version_pin_mismatches.iter().filter(|m| m.plugin == p.plugin) {
+                issues.push(format!(
+                    "version pin {} != {} ({}:{})",
+                    vm.pinned_version, vm.target_version, vm.file, vm.line
+                ));
+            }
+            for fi in function_impacts
+                .iter()
+                .filter(|f| f.plugins.iter().any(|n| n == &p.plugin))
+            {
+                checked += 1;
+                if !fi.safe {
+                    issues.push(format!("fn {}: {} ({})", fi.label, fi.status, fi.detail));
+                }
+            }
+            for ci in class_impacts
+                .iter()
+                .filter(|c| c.plugins.iter().any(|n| n == &p.plugin))
+            {
+                checked += 1;
+                if !ci.safe {
+                    issues.push(format!(
+                        "class {}[+0x{:x}]: {} ({})",
+                        ci.class_name, ci.subobject_offset, ci.status, ci.detail
+                    ));
+                }
+            }
+            let safe = issues.is_empty();
+            plugin_impacts.push(PluginUpdateStatus {
+                plugin: p.plugin.clone(),
+                status: if safe { "SAFE" } else { "ACTION_REQUIRED" }.to_string(),
+                safe,
+                checked_contracts: checked,
+                issues,
+            });
+        }
+    }
+
+    // 10. If NO contracts, hooks, or addrlibs were passed at all (raw PE-to-PE check), fail on
+    //     detected inlined functions or shifted/removed vtable slots so the verdict stays meaningful.
+    let raw_pe_only = manifest_opt.is_none()
+        && hook_portfolio.is_none()
+        && old_addrlib_validation.is_none()
+        && new_addrlib_validation.is_none();
+    if raw_pe_only {
+        if reloc_report.summary.inlined_count > 0 {
+            breaking_reasons.push(format!(
+                "{} function(s) were inlined into callers on the new build",
+                reloc_report.summary.inlined_count
+            ));
+        }
+        if reloc_report.summary.vtable_shifted_slot_count > 0
+            || reloc_report.summary.vtable_removed_slot_count > 0
+        {
+            breaking_reasons.push(format!(
+                "{} vtable slot(s) shifted and {} removed across {} vtable(s)",
+                reloc_report.summary.vtable_shifted_slot_count,
+                reloc_report.summary.vtable_removed_slot_count,
+                reloc_report.summary.vtable_diff_count
+            ));
+        }
+    }
+
+    let changed_vtable_diffs: Vec<VtableDiff> = reloc_report
+        .vtable_diffs
+        .iter()
+        .filter(|vd| vd.has_changes())
+        .cloned()
+        .collect();
+
+    let passed = breaking_reasons.is_empty();
+    let verdict = if passed { "SAFE" } else { "ACTION_REQUIRED" };
+    let exit_code = if passed { 0 } else { 2 };
+
+    let plain_english_summary = build_update_plain_english(
+        passed,
+        &old_name,
+        &new_name,
+        &reloc_report.summary,
+        &function_impacts,
+        &class_impacts,
+        &plugin_impacts,
+        hook_portfolio.as_ref(),
+        &breaking_reasons,
+    );
+
+    let payload = UpdateCheckOutput {
+        schema: "callscope.update_check.v1",
+        verdict,
+        passed,
+        plain_english_summary,
+        old_binary: old_name,
+        new_binary: new_name,
+        reloc_summary: reloc_report.summary,
+        old_addrlib_validation,
+        new_addrlib_validation,
+        addrlib_diff,
+        new_contracts,
+        version_pin_mismatches,
+        function_impacts,
+        class_impacts,
+        plugin_impacts,
+        hook_portfolio,
+        changed_vtable_diffs,
+        breaking_reasons,
+    };
+
+    if global.json {
+        return Ok(CommandOutcome::with_code(
+            to_pretty_json(&payload)?,
+            exit_code,
+        ));
+    }
+
+    let mut out = String::new();
+    write_section(
+        &mut out,
+        &format!(
+            "Update Check Verdict: {} ({} -> {})",
+            if payload.passed {
+                "SAFE TO SHIP"
+            } else {
+                "ACTION REQUIRED"
+            },
+            payload.old_binary,
+            payload.new_binary
+        ),
+    );
+    let _ = writeln!(out, "  {}", payload.plain_english_summary);
+
+    if !payload.plugin_impacts.is_empty() {
+        write_section(
+            &mut out,
+            &format!("Plugin Impact Summary ({})", payload.plugin_impacts.len()),
+        );
+        let mut ptbl = Table::new(&[
+            ("Plugin", Align::Left),
+            ("Status", Align::Left),
+            ("Checked", Align::Right),
+            ("Findings", Align::Left),
+        ]);
+        for p in &payload.plugin_impacts {
+            ptbl.push_row([
+                p.plugin.clone(),
+                p.status.clone(),
+                p.checked_contracts.to_string(),
+                if p.issues.is_empty() {
+                    "all checks passed".to_string()
+                } else {
+                    p.issues.join("; ")
+                },
+            ]);
+        }
+        out.push_str(&ptbl.render());
+    }
+
+    if !payload.breaking_reasons.is_empty() {
+        write_section(
+            &mut out,
+            &format!("Action Items ({})", payload.breaking_reasons.len()),
+        );
+        for reason in &payload.breaking_reasons {
+            let _ = writeln!(out, "  - {reason}");
+        }
+    }
+
+    if !payload.function_impacts.is_empty() {
+        write_section(
+            &mut out,
+            &format!("Tracked Function & Data Contracts ({})", payload.function_impacts.len()),
+        );
+        let mut ftbl = Table::new(&[
+            ("Contract", Align::Left),
+            ("ID", Align::Right),
+            ("Old RVA", Align::Right),
+            ("New (Reloc)", Align::Right),
+            ("New (AddrLib)", Align::Right),
+            ("Status", Align::Left),
+            ("Detail", Align::Left),
+        ]);
+        for f in &payload.function_impacts {
+            ftbl.push_row([
+                f.label.clone(),
+                f.id.map(|i| i.to_string()).unwrap_or_else(|| "-".to_string()),
+                fmt_opt_rva(f.old_rva),
+                fmt_opt_rva(f.reloc_new_rva),
+                fmt_opt_rva(f.new_addrlib_rva),
+                f.status.clone(),
+                f.detail.clone(),
+            ]);
+        }
+        out.push_str(&ftbl.render());
+    }
+
+    if !payload.class_impacts.is_empty() {
+        write_section(
+            &mut out,
+            &format!("Tracked RTTI / Vtable Contracts ({})", payload.class_impacts.len()),
+        );
+        let mut ctbl = Table::new(&[
+            ("Class", Align::Left),
+            ("SubObj", Align::Right),
+            ("Slots", Align::Right),
+            ("Status", Align::Left),
+            ("Detail", Align::Left),
+        ]);
+        for c in &payload.class_impacts {
+            let slots_str = match (c.old_slot_count, c.new_slot_count) {
+                (Some(o), Some(n)) => format!("{o}->{n}"),
+                (None, Some(n)) => format!("?->{n}"),
+                (Some(o), None) => format!("{o}->?"),
+                (None, None) => "-".to_string(),
+            };
+            ctbl.push_row([
+                c.class_name.clone(),
+                format!("+0x{:x}", c.subobject_offset),
+                slots_str,
+                c.status.clone(),
+                c.detail.clone(),
+            ]);
+        }
+        out.push_str(&ctbl.render());
+    }
+
+    if let Some(hp) = &payload.hook_portfolio {
+        let hs = &hp.summary;
+        write_section(
+            &mut out,
+            &format!(
+                "Hook Portfolio Re-Audit ({} hooks: safe={}, prolog_chg={}, vtbl_shift={}, inlined={}, ambig={}, unm={}, unsafe={})",
+                hs.total,
+                hs.safe_count,
+                hs.prologue_changed_count,
+                hs.vtable_slot_shifted_count,
+                hs.inlined_count,
+                hs.ambiguous_count,
+                hs.unmatched_count,
+                hs.unsafe_count
+            ),
+        );
+        let mut htbl = Table::new(&[
+            ("Hook", Align::Left),
+            ("Old RVA", Align::Right),
+            ("New RVA", Align::Right),
+            ("Verdict", Align::Left),
+            ("Detail", Align::Left),
+        ]);
+        for e in &hp.entries {
+            htbl.push_row([
+                e.name.clone(),
+                fmt_rva(e.old_rva),
+                fmt_opt_rva(e.new_rva),
+                format_hook_verdict_short(&e.verdict),
+                e.reasons.first().cloned().unwrap_or_else(|| "-".to_string()),
+            ]);
+        }
+        out.push_str(&htbl.render());
+    }
+
+    if !payload.changed_vtable_diffs.is_empty() {
+        write_section(
+            &mut out,
+            &format!(
+                "Changed RTTI Vtables Across Build ({})",
+                payload.changed_vtable_diffs.len()
+            ),
+        );
+        for vd in &payload.changed_vtable_diffs {
+            render_vtable_diff(&mut out, vd);
+        }
+    }
+
+    Ok(CommandOutcome::with_code(out, exit_code))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_function_impact(
+    fc: &addrlib::FunctionContract,
+    old_rva: Option<u32>,
+    new_addrlib_rva: Option<u32>,
+    reloc_m: Option<&reloc::FunctionMatch>,
+    new_cr: Option<&addrlib::FunctionContractResult>,
+    hook_e: Option<&reloc::HookRelocEntry>,
+    old_ctx: &AnalysisContext,
+    new_ctx: &AnalysisContext,
+) -> (String, bool, String) {
+    // 1. Fail-closed contract verification on the new build takes highest priority.
+    if let Some(cr) = new_cr {
+        if !cr.passed {
+            let step = cr
+                .first_refusal
+                .map(|r| format!("{} ({})", r.variant_name(), r.code()))
+                .unwrap_or_else(|| "Refused".to_string());
+            let msg = cr
+                .checks
+                .iter()
+                .find(|c| !c.passed)
+                .map(|c| c.detail.clone())
+                .unwrap_or_else(|| step.clone());
+            return ("ContractRefused".to_string(), false, format!("{step}: {msg}"));
+        }
+    }
+
+    // 2. Hook re-audit verdict (catches PrologueChanged, VtableSlotShifted, Inlined, Unsafe).
+    if let Some(he) = hook_e {
+        match &he.verdict {
+            HookRelocVerdict::Safe => {}
+            HookRelocVerdict::PrologueChanged => {
+                let reason = he
+                    .reasons
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "inline detour prologue changed".to_string());
+                return ("PrologueChanged".to_string(), false, reason);
+            }
+            HookRelocVerdict::VtableSlotShifted {
+                class_name,
+                old_slot,
+                new_slot,
+            } => {
+                return (
+                    "VtableSlotShifted".to_string(),
+                    false,
+                    format!("{class_name} slot shifted #{old_slot} -> #{new_slot}"),
+                );
+            }
+            HookRelocVerdict::InlinedIntoCallers { callers_in_new } => {
+                let cs: Vec<String> = callers_in_new
+                    .iter()
+                    .map(|&r| format!("{}({})", new_ctx.label(r), fmt_rva(r)))
+                    .collect();
+                return (
+                    "Inlined".to_string(),
+                    false,
+                    format!("inlined into [{}]", cs.join(", ")),
+                );
+            }
+            HookRelocVerdict::Ambiguous { candidates } => {
+                return (
+                    "Ambiguous".to_string(),
+                    false,
+                    format!("ambiguous across {} candidate(s)", candidates.len()),
+                );
+            }
+            HookRelocVerdict::Unmatched => {
+                return (
+                    "Unmatched".to_string(),
+                    false,
+                    "no confident match in new binary".to_string(),
+                );
+            }
+            HookRelocVerdict::UnsafeOnNewBuild { reason } => {
+                return ("HookUnsafe".to_string(), false, reason.clone());
+            }
+        }
+    }
+
+    // 3. Structural relocation status & cross-check with new Address Library.
+    if let Some(m) = reloc_m {
+        match &m.status {
+            RelocStatus::InlinedIntoCallers { callers_in_new } => {
+                let cs: Vec<String> = callers_in_new
+                    .iter()
+                    .map(|&r| format!("{}({})", new_ctx.label(r), fmt_rva(r)))
+                    .collect();
+                return (
+                    "Inlined".to_string(),
+                    false,
+                    format!("inlined into [{}]", cs.join(", ")),
+                );
+            }
+            RelocStatus::Matched { wave, .. } => {
+                if let (Some(al_rva), Some(rel_rva)) = (new_addrlib_rva, m.new_rva) {
+                    let is_icf = old_rva
+                        .and_then(|r| old_ctx.graph.func_containing(r))
+                        .is_some_and(|f| f.icf_group_id.is_some());
+                    if fc.require_function_entry && al_rva != rel_rva && m.confidence >= 0.85 && !is_icf
+                    {
+                        return (
+                            "AddrlibRelocMismatch".to_string(),
+                            false,
+                            format!(
+                                "new addrlib maps to {}, but reloc ({wave:?}, conf {:.2}) matched {}",
+                                fmt_rva(al_rva),
+                                m.confidence,
+                                fmt_rva(rel_rva)
+                            ),
+                        );
+                    }
+                    return (
+                        "Safe".to_string(),
+                        true,
+                        format!("verified by new addrlib + reloc ({wave:?}, conf {:.2})", m.confidence),
+                    );
+                }
+                return (
+                    "Safe".to_string(),
+                    true,
+                    format!("relocated cleanly ({wave:?}, conf {:.2})", m.confidence),
+                );
+            }
+            RelocStatus::Ambiguous { candidates } => {
+                if new_cr.is_some_and(|c| c.passed) {
+                    return (
+                        "Safe".to_string(),
+                        true,
+                        "verified by new addrlib (structural reloc saw ICF/ambiguous twins)"
+                            .to_string(),
+                    );
+                }
+                return (
+                    "Ambiguous".to_string(),
+                    false,
+                    format!("ambiguous across {} candidate(s)", candidates.len()),
+                );
+            }
+            RelocStatus::Unmatched => {
+                if new_cr.is_some_and(|c| c.passed) {
+                    return (
+                        "Safe".to_string(),
+                        true,
+                        "verified by new addrlib (structural reloc did not match)".to_string(),
+                    );
+                }
+                return (
+                    "Unmatched".to_string(),
+                    false,
+                    "no confident match in new binary".to_string(),
+                );
+            }
+        }
+    }
+
+    // 4. Data/RTTI contract (not in function graph) or ID only verified via new Address Library.
+    if new_cr.is_some_and(|c| c.passed) {
+        return (
+            "Safe".to_string(),
+            true,
+            if fc.require_function_entry {
+                "verified by new addrlib".to_string()
+            } else {
+                "data/RTTI target verified by new addrlib".to_string()
+            },
+        );
+    }
+
+    if old_rva.is_some() && !fc.require_function_entry {
+        return (
+            "Safe".to_string(),
+            true,
+            "data/RTTI entry present in old build (provide --new-addrlib to verify on new build)"
+                .to_string(),
+        );
+    }
+
+    (
+        "Unresolved".to_string(),
+        false,
+        "provide --old-addrlib and/or --new-addrlib to resolve this ID".to_string(),
+    )
+}
+
+fn format_hook_verdict_short(v: &HookRelocVerdict) -> String {
+    match v {
+        HookRelocVerdict::Safe => "Safe".to_string(),
+        HookRelocVerdict::PrologueChanged => "PrologueChanged".to_string(),
+        HookRelocVerdict::VtableSlotShifted {
+            class_name,
+            old_slot,
+            new_slot,
+        } => format!("VtableSlotShifted({class_name} #{old_slot}->#{new_slot})"),
+        HookRelocVerdict::InlinedIntoCallers { callers_in_new } => {
+            format!("InlinedIntoCallers({} caller(s))", callers_in_new.len())
+        }
+        HookRelocVerdict::Ambiguous { candidates } => {
+            format!("Ambiguous({} candidates)", candidates.len())
+        }
+        HookRelocVerdict::Unmatched => "Unmatched".to_string(),
+        HookRelocVerdict::UnsafeOnNewBuild { reason } => format!("Unsafe({reason})"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_update_plain_english(
+    passed: bool,
+    old_name: &str,
+    new_name: &str,
+    reloc_sum: &reloc::RelocSummary,
+    fn_impacts: &[FunctionUpdateImpact],
+    cls_impacts: &[ClassUpdateImpact],
+    plugin_impacts: &[PluginUpdateStatus],
+    hook_portfolio: Option<&HookPortfolioReport>,
+    breaking_reasons: &[String],
+) -> String {
+    if passed {
+        if !plugin_impacts.is_empty() {
+            format!(
+                "SAFE TO SHIP: All {} scanned plugin(s), {} function/data contract(s), and {} RTTI vtable contract(s) passed cleanly from {old_name} to {new_name} (relocated {}/{} functions).",
+                plugin_impacts.len(),
+                fn_impacts.len(),
+                cls_impacts.len(),
+                reloc_sum.matched_count,
+                reloc_sum.old_function_count,
+            )
+        } else if !fn_impacts.is_empty() || !cls_impacts.is_empty() || hook_portfolio.is_some() {
+            let hook_cnt = hook_portfolio.map(|h| h.summary.total).unwrap_or(0);
+            format!(
+                "SAFE TO SHIP: All {} function/data contract(s), {} RTTI vtable contract(s), and {hook_cnt} hook(s) verified cleanly from {old_name} to {new_name}.",
+                fn_impacts.len(),
+                cls_impacts.len(),
+            )
+        } else {
+            format!(
+                "SAFE TO SHIP: Relocated {}/{} functions from {old_name} to {new_name} with zero inlined functions and zero shifted or removed RTTI vtable slots.",
+                reloc_sum.matched_count, reloc_sum.old_function_count,
+            )
+        }
+    } else {
+        let broken_plugins: Vec<&str> = plugin_impacts
+            .iter()
+            .filter(|p| !p.safe)
+            .map(|p| p.plugin.as_str())
+            .collect();
+        let ok_plugins = plugin_impacts.iter().filter(|p| p.safe).count();
+        let plugin_clause = if !plugin_impacts.is_empty() {
+            format!(
+                " {} plugin(s) need fixes ({}), while {ok_plugins} plugin(s) look safe.",
+                broken_plugins.len(),
+                broken_plugins.join(", ")
+            )
+        } else {
+            String::new()
+        };
+        let preview: Vec<&str> = breaking_reasons.iter().take(3).map(String::as_str).collect();
+        let more = if breaking_reasons.len() > 3 {
+            format!(" (+{} more)", breaking_reasons.len() - 3)
+        } else {
+            String::new()
+        };
+        format!(
+            "ACTION REQUIRED: Found {} breaking change(s) from {old_name} to {new_name}.{plugin_clause} Top issue(s): {}{more}.",
+            breaking_reasons.len(),
+            preview.join("; ")
+        )
+    }
+}
+
+// ============================================================================
+// 17. export
 // ============================================================================
 
 #[derive(Serialize)]

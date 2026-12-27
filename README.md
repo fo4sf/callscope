@@ -33,11 +33,11 @@ flowchart LR
     HA --> REL["reloc\n3-wave stripped matcher,\nvtable diffs, hook portfolio"]
     GR --> TR["trace\nMDMP .pdata/.xdata unwind,\ntrace.edge.v1 merge"]
     RTTI --> TR
-    HA --> AL["addrlib\nVersionLib v2/v5 validator,\ncontracts, C++17 guards"]
+    HA --> AL["addrlib\nVersionLib v2/v5 validator,\nplugin scanner, contracts"]
     REL --> EXP["export\ncallmap.v1, HTML5, DOT,\nMermaid, safe summary"]
     TR --> EXP
     AL --> EXP
-    EXP --> CLI["cli\nStandalone callscope binary\n(15 subcommands)"]
+    EXP --> CLI["cli\nStandalone callscope binary\n(17 subcommands)"]
     EXP --> PY1["scripts/callmap_sqlite.py\nIndexed SQLite cache"]
     EXP --> PY2["scripts/c2scope_odl_bridge.py\nc2scope & odl bridge"]
 ```
@@ -50,14 +50,18 @@ flowchart LR
 | **`hookaudit`** | `crates/hookaudit` | Automated hook-site safety auditor: 5-byte `rel32` and 14-byte `abs64` stolen-byte analysis, RIP-relative relocation patching, branch-into-stolen-bytes hazards, `.xdata` prologue overlap/split checks, LTCG non-standard register liveness, hotpatch padding & near code-cave feasibility, ranked strategies (`IatHook`, `VtableSwap`, `CallsitePatch`, `InlineDetour5B`, `InlineDetour14B`), single-callsite audit, and verified-unique masked byte signatures with ICF anchor suggestions. |
 | **`reloc`** | `crates/reloc` | 3-wave stripped/hinted cross-build binary relocation (`ExactAnchor` -> `StructuralFingerprint` -> `CallgraphPropagation`), `InlinedIntoCallers` and `Ambiguous` classification, RTTI vtable slot diffing (`Inserted`, `Removed`, `SlotShifted`, `TargetChanged`), and hook portfolio re-auditing (`Safe`, `PrologueChanged`, `VtableSlotShifted`, `InlinedIntoCallers`, `Ambiguous`, `Unmatched`, `UnsafeOnNewBuild`). |
 | **`trace`** | `crates/trace` | Native Windows `MDMP` minidump parser (`ThreadListStream`, `ModuleListStream`, `MemoryListStream`, `ExceptionStream`, `Memory64ListStream`), true `.pdata`/`.xdata` virtual stack unwinder with call-graph edge verification and rejected stale-pointer diagnostics, plus `trace.edge.v1` JSONL dynamic trace fusion onto the static call graph with runtime RTTI `rcx_col_rva` annotation. |
-| **`addrlib`** | `crates/addrlib` | Address Library v2 (`HEADER_V2` delta-compressed) and v5 (`HEADER_V5` dense `[u32]`) binary reader/writer, PE/`.pdata`/RTTI/vtable cross-validator catching mid-function, out-of-image, duplicate-RVA, non-code, and ICF-aliased IDs, cross-build diffing, fail-closed declarative `callscope.contract.v1` verifier (27 explicit `RefuseStep` codes), and symbolic C++17 `constexpr` guard header emitter. |
+| **`addrlib`** | `crates/addrlib` | Address Library v2 (`HEADER_V2` delta-compressed) and v5 (`HEADER_V5` dense `[u32]`) binary reader/writer, PE/`.pdata`/RTTI/vtable cross-validator catching mid-function, out-of-image, duplicate-RVA, non-code, and ICF-aliased IDs, cross-build diffing, C++/CommonLib plugin contract scanner (`scanner.rs`), fail-closed declarative `callscope.contract.v1` verifier (27 explicit `RefuseStep` codes), and symbolic C++17 `constexpr` guard header emitter. |
 | **`export`** | `crates/export` | Unified `callmap.v1` JSON bundle serializer, Graphviz DOT and Mermaid (`flowchart LR` + `classDiagram`) exporters, self-contained zero-CDN single-file HTML5 explorer (6 interactive tabs + SVG call neighborhood graph), and zero-address redacted Markdown/JSON exporter (`D-PIP-34` policy) + `check_clean_room_leaks` auditor. |
-| **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all 15 subcommands with both terminal tables and `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
+| **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all 17 subcommands (`info`..`export`, plus `scan-contracts` and `update-check`) with plain-English summaries, terminal tables, `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
 | **`scripts/`** | `scripts/` | 100% Python 3.12 stdlib companion tools: `callmap_sqlite.py` (indexed SQLite cache + read-only SQL helper), `c2scope_odl_bridge.py` (`c2builds` & `odl/pdb_reader` symbol converters + zero-leak `c2scope`/`odl` diagnostic router), and `test_scripts.py` (`unittest` suite). |
 
 ---
 
 ## Quick-Start: Download or Build
+
+### Testing & Reviewing (Humans & AI Agents)
+
+> **Want to test `callscope` (or point an AI agent at this repo to test it)?** See **[`TESTING.md`](TESTING.md)** — it is kept up to date on every release with exact focus areas, copy-paste commands for source/binary/plugin testing, clean-room rules, and the report template for **[Issue #1](https://github.com/fo4sf/callscope/issues/1)**.
 
 ### Option 1 — Download Pre-Built Binary (Recommended for Testing)
 
@@ -79,7 +83,7 @@ tar -xzf callscope-*-x86_64-unknown-linux-gnu.tar.gz
 ./callscope-*-x86_64-unknown-linux-gnu/callscope --version
 ```
 
-**Submit test results (humans & AI agents):** Post timings, peak RAM, errors, or `--safe-summary-md` output on **[Issue #1 (Real-Binary Test Results)](https://github.com/fo4sf/callscope/issues/1)** or in **[GitHub Discussions](https://github.com/fo4sf/callscope/discussions)** (please do not attach proprietary binaries, `.dmp` dumps, or raw hex addresses).
+**Submit test results (humans & AI agents):** Follow [`TESTING.md`](TESTING.md) and post timings, peak RAM, errors, or `--safe-summary-md` output on **[Issue #1 (Real-Binary Test Results)](https://github.com/fo4sf/callscope/issues/1)** or in **[GitHub Discussions](https://github.com/fo4sf/callscope/discussions)** (please do not attach proprietary binaries, `.dmp` dumps, or raw hex addresses).
 
 ### Option 2 — Build from Source
 
@@ -130,7 +134,7 @@ Target arguments (`<target>`, `<from>`, `<to>`, `--root`, `--func`, `--hook-targ
 
 ---
 
-## Complete 15-Subcommand CLI Reference
+## Complete 17-Subcommand CLI Reference
 
 ### 1. `info` — PE32+, `.pdata`/`.xdata`, RTTI & Call-Graph Overview
 ```bash
@@ -245,17 +249,41 @@ callscope merge-trace fixtures/build/fixture_v1.dll fixtures/build/fixture_v1.tr
 ```
 
 ### 14. `addrlib-check` — Validate Address Library v2/v5, Verify Contracts & Emit C++17 Guard
-Flags: `[--contracts <manifest.json>] [--cpp-out <header.hpp>] [--namespace <ns>] [--diff <new_pe> <new_versionlib.bin>]`
+Flags: `[--contracts <manifest.json>] [--scan <plugin_dir>] [--variant se|ae|vr] [--cpp-out <header.hpp>] [--namespace <ns>] [--diff <new_pe> <new_versionlib.bin>]`
 
-Exits non-zero when validation detects errors or any declarative contract refuses.
+Exits non-zero when validation detects errors, any declarative/scanned contract refuses, or a scanned plugin's runtime version pin mismatches the target Address Library.
 ```bash
 callscope addrlib-check fixtures/build/fixture_v1.dll fixtures/build/fixture_v1.versionlib.bin
 callscope addrlib-check fixtures/build/fixture_v1.dll fixtures/build/fixture_v1_v2fmt.versionlib.bin --json
 callscope addrlib-check fixtures/build/fixture_v1.dll fixtures/build/fixture_v1.versionlib.bin \
   --contracts contracts.json --cpp-out generated_guards.hpp --namespace callscope_guards
+callscope addrlib-check Target.exe versionlib.bin --scan ./plugins
 ```
 
-### 15. `export` — One-Shot Bundle, Interactive HTML5, DOT, Mermaid & Clean-Room Safe Summary
+### 15. `scan-contracts` — Scan C++/CommonLib Plugin Source Trees
+Flags: `[--contracts-out <manifest.json>] [--hooks-out <hooks.json>] [--name <suite>] [--module <exe>] [--variant se|ae|vr] [--no-explicit-offsets]`
+
+Recursively scans C/C++ plugin source trees for `REL::ID`, `REL::RelocationID`, `REL::VariantID`, `REL::Offset`, named ID struct tables, annotated `constexpr` IDs, RTTI/vtable/slot metadata, runtime version pins, and hook call sites (`write_call`, `write_branch`, `write_vfunc`, `DetourAttach`, `MH_CreateHook`, `.slots[i] =`). Emits a plain-English summary plus optional ready-to-verify `ContractManifest` and clean-room hook portfolio JSON.
+```bash
+callscope scan-contracts ./plugins --contracts-out out/contracts.json --hooks-out out/hooks.json
+callscope scan-contracts ./plugins --variant ae --json --out out/scan_report.json
+```
+
+### 16. `update-check` — Unified "Did the Update Break Our Plugins?" Verifier
+Flags: `[--contracts <manifest.json>] [--scan <plugin_dir>] [--old-addrlib <old.bin>] [--new-addrlib <new.bin>] [--hooks <hooks.json>] [--old-symbols <file>] [--new-symbols <file>] [--use-exports] [--variant se|ae|vr]`
+
+Combines cross-build relocation, RTTI vtable slot diffing, Address Library validation/diffing, plugin source scanning, runtime version-pin checks, and hook portfolio re-auditing into a single fail-closed check with a plain-English `SAFE TO SHIP` / `ACTION REQUIRED` top verdict (works both with `--new-addrlib` and on patch day without `--new-addrlib`). Exits `0` if clean or `2` if action is required.
+```bash
+# Full check when old and new Address Libraries exist:
+callscope update-check OldGame.exe NewGame.exe \
+  --old-addrlib old_versionlib.bin --new-addrlib new_versionlib.bin --scan ./plugins
+
+# Patch-day check before the new Address Library exists:
+callscope update-check OldGame.exe NewGame.exe \
+  --old-addrlib old_versionlib.bin --scan ./plugins
+```
+
+### 17. `export` — One-Shot Bundle, Interactive HTML5, DOT, Mermaid & Clean-Room Safe Summary
 Output flags: `--bundle <out.json>`, `--html <out.html>`, `--dot <out.dot>`, `--mermaid-calls <out.mmd>`, `--mermaid-rtti <out.mmd>`, `--safe-summary-md <out.md>`, `--safe-summary-json <out.json>`
 
 Enrichment & diagram flags: `--root <target>`, `--depth N` (default: `3`), `--max-nodes N`, `--class <pat>`, `--hook-targets <t1,t2,...>`, `--reloc-with <new_pe>`, `--use-exports`, `--hooks <hooks.json>`, `--dump <dump.dmp>`, `--trace <trace.jsonl>`, `--contracts <manifest.json>`

@@ -4,6 +4,7 @@
 
 pub mod contract;
 pub mod format;
+pub mod scanner;
 pub mod validate;
 
 pub use contract::{
@@ -13,6 +14,11 @@ pub use contract::{
 };
 pub use format::{
     AddrLib, AddrLibError, AddrLibFormat, FORMAT_V2, FORMAT_V5, HEADER_V5_NAME_LEN, HEADER_V5_SIZE,
+};
+pub use scanner::{
+    scan_plugin_sources, PluginComponentSummary, PluginScanReport, RelocVariant, ScanOptions,
+    ScannedHookEntry, ScannedHookPortfolio, ScannedHookSite, ScannedRefKind, ScannedReference,
+    ScannedVersionPin, PLUGIN_SCAN_SCHEMA, SCANNED_HOOK_PORTFOLIO_SCHEMA,
 };
 pub use validate::{
     diff_addrlibs, validate_addrlib, AddrLibDiffReport, AddrLibIssue, AddrLibValidationReport,

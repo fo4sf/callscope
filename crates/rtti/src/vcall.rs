@@ -8,8 +8,8 @@ use pe64::Pe64;
 use rayon::prelude::*;
 
 use crate::{
-    ClassInfo, SlotOverride, VcallCandidate, VcallConfidence, VcallResolution, VtableInfo,
-    DEFAULT_MAX_INLINE_VCALL_CANDIDATES,
+    ClassInfo, NarrowedRoot, SlotOverride, VcallCandidate, VcallConfidence, VcallResolution,
+    VtableInfo, DEFAULT_MAX_INLINE_VCALL_CANDIDATES,
 };
 
 /// Maximum basic-block visits per function during CFG dataflow to bound worst-case latency.
@@ -181,7 +181,7 @@ pub(crate) fn compute_overrides_for_slot(
 
 /// Find the vtable inside `cls` corresponding to `(root, subobject_offset)`.
 /// For a derived class `cls`, adds `root`'s `mdisp` inside `cls` to `subobject_offset`.
-fn find_corresponding_vtable<'a>(
+pub(crate) fn find_corresponding_vtable<'a>(
     cls: &'a ClassInfo,
     root: &ClassInfo,
     is_root: bool,
@@ -1237,7 +1237,11 @@ impl<'a> ResolveCtx<'a> {
                                 is_tail: site.is_tail,
                                 confidence: VcallConfidence::ExactLocal,
                                 narrowed_class: Some(name.clone()),
-                                narrowed_classes: vec![name],
+                                narrowed_classes: vec![name.clone()],
+                                narrowed_roots: vec![NarrowedRoot {
+                                    class_name: name,
+                                    subobject_offset: Some(*subobject_offset),
+                                }],
                                 candidates: vec![cand],
                                 total_candidate_count: 1,
                                 candidates_truncated: false,
@@ -1266,7 +1270,11 @@ impl<'a> ResolveCtx<'a> {
                             is_tail: site.is_tail,
                             confidence: VcallConfidence::HierarchyNarrowed,
                             narrowed_class: Some(name.clone()),
-                            narrowed_classes: vec![name],
+                            narrowed_classes: vec![name.clone()],
+                            narrowed_roots: vec![NarrowedRoot {
+                                class_name: name,
+                                subobject_offset: Some(*subobject_offset),
+                            }],
                             candidates: cands,
                             total_candidate_count: total_count,
                             candidates_truncated: truncated,
@@ -1304,6 +1312,15 @@ impl<'a> ResolveCtx<'a> {
                             .collect();
                         narrowed_classes.sort();
                         narrowed_classes.dedup();
+                        let mut narrowed_roots: Vec<NarrowedRoot> = refs
+                            .iter()
+                            .map(|&(ci, vi)| NarrowedRoot {
+                                class_name: self.classes[ci].demangled_name.clone(),
+                                subobject_offset: Some(self.classes[ci].vtables[vi].subobject_offset),
+                            })
+                            .collect();
+                        narrowed_roots.sort();
+                        narrowed_roots.dedup();
                         let unique_class = if narrowed_classes.len() == 1 {
                             Some(narrowed_classes[0].clone())
                         } else {
@@ -1325,6 +1342,7 @@ impl<'a> ResolveCtx<'a> {
                             confidence: VcallConfidence::HierarchyNarrowed,
                             narrowed_class: unique_class,
                             narrowed_classes,
+                            narrowed_roots,
                             candidates: cands,
                             total_candidate_count: total_count,
                             candidates_truncated: truncated,
@@ -1341,6 +1359,7 @@ impl<'a> ResolveCtx<'a> {
             let mut refs: Vec<(usize, usize)> = Vec::new();
             let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
             let mut hint_classes: HashSet<usize> = HashSet::new();
+            let mut hint_scopes: Vec<(usize, Option<u32>)> = Vec::new();
             for (root_idx, off_opt) in hints {
                 let root = &self.classes[root_idx];
                 let mut matched_root = false;
@@ -1389,6 +1408,7 @@ impl<'a> ResolveCtx<'a> {
                 }
                 if matched_root {
                     hint_classes.insert(root_idx);
+                    hint_scopes.push((root_idx, off_opt));
                 }
             }
             if !refs.is_empty() {
@@ -1404,6 +1424,15 @@ impl<'a> ResolveCtx<'a> {
                     .collect();
                 narrowed_classes.sort();
                 narrowed_classes.dedup();
+                let mut narrowed_roots: Vec<NarrowedRoot> = hint_scopes
+                    .into_iter()
+                    .map(|(ci, off_opt)| NarrowedRoot {
+                        class_name: self.classes[ci].demangled_name.clone(),
+                        subobject_offset: off_opt,
+                    })
+                    .collect();
+                narrowed_roots.sort();
+                narrowed_roots.dedup();
                 let narrowed_class = if narrowed_classes.len() == 1 {
                     Some(narrowed_classes[0].clone())
                 } else {
@@ -1419,6 +1448,7 @@ impl<'a> ResolveCtx<'a> {
                     confidence: VcallConfidence::HierarchyNarrowed,
                     narrowed_class,
                     narrowed_classes,
+                    narrowed_roots,
                     candidates: cands,
                     total_candidate_count: total_count,
                     candidates_truncated: truncated,
@@ -1443,6 +1473,7 @@ impl<'a> ResolveCtx<'a> {
             confidence: VcallConfidence::SlotWide,
             narrowed_class: None,
             narrowed_classes: Vec::new(),
+            narrowed_roots: Vec::new(),
             candidates,
             total_candidate_count,
             candidates_truncated,
@@ -1641,24 +1672,24 @@ pub(crate) fn hierarchy_candidates_for_class(
     root_subobj_offset: Option<u32>,
     slot_index: usize,
 ) -> Vec<VcallCandidate> {
-    hierarchy_candidates_for_classes(classes, &[root_idx], root_subobj_offset, slot_index)
+    hierarchy_candidates_for_classes(classes, &[(root_idx, root_subobj_offset)], slot_index)
 }
 
-/// On-demand full hierarchy candidate computation across one or more root classes and all of
-/// their derived classes, applying the same non-pure stub exclusion as [`resolve_vcalls`].
+/// On-demand full hierarchy candidate computation across one or more `(root_idx, subobj_offset)`
+/// scopes and all of their derived classes, applying the same non-pure stub exclusion and
+/// corresponding-vtable matching as [`resolve_vcalls`].
 pub(crate) fn hierarchy_candidates_for_classes(
     classes: &[ClassInfo],
-    root_indices: &[usize],
-    root_subobj_offset: Option<u32>,
+    root_scopes: &[(usize, Option<u32>)],
     slot_index: usize,
 ) -> Vec<VcallCandidate> {
-    if root_indices.is_empty() {
+    if root_scopes.is_empty() {
         return Vec::new();
     }
     let mut refs = Vec::new();
     let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
 
-    for &root_idx in root_indices {
+    for &(root_idx, root_subobj_offset) in root_scopes {
         let Some(root) = classes.get(root_idx) else {
             continue;
         };

@@ -1457,3 +1457,311 @@ fn e2e_v014_import_root_tsv_commas_and_vcalls_analyzed_flag() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn e2e_scan_contracts_and_addrlib_check_scan() {
+    let v1 = fixture("fixture_v1.dll");
+    let v5_lib = fixture("fixture_v1.versionlib.bin");
+    let dir = temp_dir("scan_contracts");
+
+    // Create a realistic synthetic plugin tree matching fixture_v1.versionlib.bin (v1.0.0.0).
+    let plugin_src = dir.join("DemoPlugin").join("src");
+    fs::create_dir_all(&plugin_src).unwrap();
+    fs::write(
+        plugin_src.join("main.cpp"),
+        r#"
+constexpr REL::Version kRuntime{ 1, 0, 0, 0 };
+constexpr std::uint32_t kEntryAlphaId = 1001; // ID::entry_alpha
+constexpr std::uint32_t kHookCleanId = 1013;  // ID::hook_clean_frame
+
+struct Id { const char* name; std::uint32_t id; const char* note; };
+constexpr std::array<Id, 3> kIds{ {
+    { "Derived.vtable.primary", 1017, "VTABLE_Derived, checked by RTTI" }, // +0x0, 6 slots
+    { "Derived.vtable.BaseB", 1018, "VTABLE_Derived[1], checked by RTTI" }, // +0x10, 2 slots
+    { "leaf_gamma", 1003, "libxse" },
+} };
+
+void init() {
+    auto fn = REL::ID(kEntryAlphaId).offset();
+    REL::Relocation<std::uintptr_t> clean{ REL::ID(kHookCleanId) };
+    trampoline.write_branch<5>(clean.address(), &MyHook);
+}
+"#,
+    )
+    .unwrap();
+
+    let contracts_out = dir.join("scanned_contracts.json");
+    let hooks_out = dir.join("scanned_hooks.json");
+
+    // 1. Human-readable scan-contracts emits Plain-English Summary & writes manifest + hooks JSON.
+    let txt = assert_ok(
+        &run_cli([
+            "scan-contracts",
+            dir.to_str().unwrap(),
+            "--contracts-out",
+            contracts_out.to_str().unwrap(),
+            "--hooks-out",
+            hooks_out.to_str().unwrap(),
+        ]),
+        "scan-contracts human",
+    );
+    assert!(txt.contains("Plain-English Summary"));
+    assert!(txt.contains("DemoPlugin"));
+    assert!(txt.contains("1.0.0.0"));
+    assert!(contracts_out.exists());
+    assert!(hooks_out.exists());
+
+    // 2. JSON output verifies synthesized contracts and hook portfolio.
+    let scanned_json = assert_json_ok(
+        &run_cli(["scan-contracts", dir.to_str().unwrap(), "--json"]),
+        "scan-contracts json",
+    );
+    assert_eq!(scanned_json["plugin_count"].as_u64(), Some(1));
+    assert_eq!(scanned_json["unique_id_count"].as_u64(), Some(5));
+    assert_eq!(
+        scanned_json["manifest"]["classes"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        scanned_json["hook_portfolio"]["hooks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. `addrlib-check --scan <dir>` verifies the scanned plugin tree directly against fixture_v1.dll!
+    let check_ok = assert_json_ok(
+        &run_cli([
+            "addrlib-check",
+            v1.to_str().unwrap(),
+            v5_lib.to_str().unwrap(),
+            "--scan",
+            dir.to_str().unwrap(),
+            "--json",
+        ]),
+        "addrlib-check --scan pass",
+    );
+    assert_eq!(check_ok["passed"].as_bool(), Some(true));
+    assert_eq!(check_ok["contracts"]["passed"].as_bool(), Some(true));
+    assert_eq!(check_ok["contracts"]["total_contracts"].as_u64(), Some(5));
+
+    // 4. Changing the plugin's runtime version pin to 9.9.9.0 MUST fail closed on `addrlib-check --scan`!
+    let mismatch_dir = dir.join("WrongVersionPlugin").join("src");
+    fs::create_dir_all(&mismatch_dir).unwrap();
+    fs::write(
+        mismatch_dir.join("main.cpp"),
+        r#"
+constexpr REL::Version kRuntime{ 9, 9, 9, 0 };
+void init() { auto x = REL::ID(1001).offset(); }
+"#,
+    )
+    .unwrap();
+    let check_bad = run_cli([
+        "addrlib-check",
+        v1.to_str().unwrap(),
+        v5_lib.to_str().unwrap(),
+        "--scan",
+        mismatch_dir.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        !check_bad.status.success(),
+        "addrlib-check --scan must exit non-zero when runtime version pin mismatches"
+    );
+    let check_bad_json: Value = serde_json::from_slice(&check_bad.stdout).unwrap();
+    assert_eq!(check_bad_json["passed"].as_bool(), Some(false));
+    assert_eq!(
+        check_bad_json["version_pin_mismatches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn e2e_update_check_pass_and_action_required() {
+    let manifest = load_manifest();
+    let v1 = fixture("fixture_v1.dll");
+    let v2 = fixture("fixture_v2.dll");
+    let v1_lib = fixture("fixture_v1.versionlib.bin");
+    let dir = temp_dir("update_check");
+
+    // Build a valid v2 Address Library (version 2.0.0.0) mapping unchanged/relocated functions.
+    let mut v2_entries = std::collections::BTreeMap::new();
+    v2_entries.insert(1001, manifest_rva(&manifest, "v2", "exports", "entry_alpha"));
+    v2_entries.insert(1003, manifest_rva(&manifest, "v2", "exports", "leaf_gamma"));
+    v2_entries.insert(1013, manifest_rva(&manifest, "v2", "exports", "hook_clean_frame"));
+    let v2_addrlib = AddrLib::from_entries(
+        AddrLibFormat::V5,
+        [2, 0, 0, 0],
+        "fixture_v2.dll",
+        8,
+        v2_entries,
+    );
+    let v2_lib = dir.join("fixture_v2.versionlib.bin");
+    fs::write(&v2_lib, v2_addrlib.encode_v5().unwrap()).unwrap();
+
+    // 1. SAFE TO SHIP scenario: SafePlugin pinned to 2.0.0.0 using entry_alpha (1001) & leaf_gamma (1003).
+    let safe_root = dir.join("safe_plugins");
+    let safe_src = safe_root.join("SafePlugin").join("src");
+    fs::create_dir_all(&safe_src).unwrap();
+    fs::write(
+        safe_src.join("main.cpp"),
+        r#"
+constexpr REL::Version kRuntime{ 2, 0, 0, 0 };
+void init() {
+    auto a = REL::ID(1001).offset(); // ID::entry_alpha
+    auto b = REL::ID(1003).offset(); // ID::leaf_gamma
+}
+"#,
+    )
+    .unwrap();
+
+    let safe_txt = assert_ok(
+        &run_cli([
+            "update-check",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--old-addrlib",
+            v1_lib.to_str().unwrap(),
+            "--new-addrlib",
+            v2_lib.to_str().unwrap(),
+            "--scan",
+            safe_root.to_str().unwrap(),
+        ]),
+        "update-check safe human",
+    );
+    assert!(safe_txt.contains("SAFE TO SHIP"));
+    assert!(safe_txt.contains("SafePlugin"));
+
+    let safe_json = assert_json_ok(
+        &run_cli([
+            "update-check",
+            v1.to_str().unwrap(),
+            v2.to_str().unwrap(),
+            "--old-addrlib",
+            v1_lib.to_str().unwrap(),
+            "--new-addrlib",
+            v2_lib.to_str().unwrap(),
+            "--scan",
+            safe_root.to_str().unwrap(),
+            "--json",
+        ]),
+        "update-check safe json",
+    );
+    assert_eq!(safe_json["verdict"].as_str(), Some("SAFE"));
+    assert_eq!(safe_json["passed"].as_bool(), Some(true));
+    assert_eq!(safe_json["plugin_impacts"][0]["status"].as_str(), Some("SAFE"));
+
+    // 2. Patch-day ACTION REQUIRED scenario (NO --new-addrlib yet!):
+    //    - SafePlugin only touches leaf_gamma (1003) -> SAFE
+    //    - BrokenPlugin touches mid_beta (1002 -> inlined in v2!), hooks hook_clean_frame (1013 ->
+    //      14B prologue mutated in v2!), and depends on Derived primary vtable (1017 -> slots shifted!)
+    let mixed_root = dir.join("mixed_plugins");
+    let p_safe = mixed_root.join("SafePlugin").join("src");
+    let p_broken = mixed_root.join("BrokenPlugin").join("src");
+    fs::create_dir_all(&p_safe).unwrap();
+    fs::create_dir_all(&p_broken).unwrap();
+    fs::write(
+        p_safe.join("main.cpp"),
+        r#"
+constexpr REL::Version kRuntime{ 1, 0, 0, 0 };
+void init() { auto b = REL::ID(1003).offset(); } // ID::leaf_gamma
+"#,
+    )
+    .unwrap();
+    fs::write(
+        p_broken.join("main.cpp"),
+        r#"
+constexpr REL::Version kRuntime{ 1, 0, 0, 0 };
+struct Id { const char* name; std::uint32_t id; const char* note; };
+constexpr std::array<Id, 2> kIds{ {
+    { "mid_beta", 1002, "libxse" },
+    { "Derived.vtable.primary", 1017, "VTABLE_Derived, checked by RTTI" },
+} };
+void install() {
+    REL::Relocation<std::uintptr_t> clean{ REL::ID(1013) }; // ID::hook_clean_frame
+    trampoline.write_branch<6>(clean.address(), &HookFn);
+}
+"#,
+    )
+    .unwrap();
+
+    let broken_out = run_cli([
+        "update-check",
+        v1.to_str().unwrap(),
+        v2.to_str().unwrap(),
+        "--old-addrlib",
+        v1_lib.to_str().unwrap(),
+        "--scan",
+        mixed_root.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        !broken_out.status.success(),
+        "update-check must exit non-zero when plugins break on new build"
+    );
+    let broken_json: Value = serde_json::from_slice(&broken_out.stdout)
+        .expect("valid JSON even on ACTION_REQUIRED exit");
+    assert_eq!(broken_json["verdict"].as_str(), Some("ACTION_REQUIRED"));
+    assert_eq!(broken_json["passed"].as_bool(), Some(false));
+
+    let plugins = broken_json["plugin_impacts"].as_array().unwrap();
+    let safe_p = plugins
+        .iter()
+        .find(|p| p["plugin"].as_str() == Some("SafePlugin"))
+        .unwrap();
+    let broken_p = plugins
+        .iter()
+        .find(|p| p["plugin"].as_str() == Some("BrokenPlugin"))
+        .unwrap();
+    assert_eq!(safe_p["safe"].as_bool(), Some(true));
+    assert_eq!(broken_p["safe"].as_bool(), Some(false));
+
+    let fn_impacts = broken_json["function_impacts"].as_array().unwrap();
+    assert!(
+        fn_impacts
+            .iter()
+            .any(|f| f["label"].as_str() == Some("mid_beta") && f["status"].as_str() == Some("Inlined")),
+        "mid_beta must be flagged Inlined, got: {fn_impacts:?}"
+    );
+    assert!(
+        fn_impacts.iter().any(|f| f["id"].as_u64() == Some(1013)
+            && f["status"].as_str() == Some("PrologueChanged")),
+        "hook_clean_frame (1013) must be flagged PrologueChanged, got: {fn_impacts:?}"
+    );
+    let cls_impacts = broken_json["class_impacts"].as_array().unwrap();
+    assert!(
+        cls_impacts.iter().any(|c| c["class_name"].as_str() == Some("Derived")
+            && c["status"].as_str() == Some("VtableSlotShifted")),
+        "Derived vtable must be flagged VtableSlotShifted, got: {cls_impacts:?}"
+    );
+
+    // 3. With --new-addrlib (v2.0.0.0) against SafePlugin pinned to 1.0.0.0 -> flags version pin mismatch!
+    let pin_out = run_cli([
+        "update-check",
+        v1.to_str().unwrap(),
+        v2.to_str().unwrap(),
+        "--old-addrlib",
+        v1_lib.to_str().unwrap(),
+        "--new-addrlib",
+        v2_lib.to_str().unwrap(),
+        "--scan",
+        p_safe.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(!pin_out.status.success());
+    let pin_json: Value = serde_json::from_slice(&pin_out.stdout).unwrap();
+    assert_eq!(
+        pin_json["version_pin_mismatches"].as_array().unwrap().len(),
+        1
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+

@@ -5,14 +5,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        For general benchmark replies, you can also comment on **[Issue #1](https://github.com/fo4sf/callscope/issues/1)** or post in **[Discussions](https://github.com/fo4sf/callscope/discussions)**.
+        For general benchmark replies, you can also comment on **[Issue #1](https://github.com/fo4sf/callscope/issues/1)** or post in **[Discussions](https://github.com/fo4sf/callscope/discussions)**. See **[`TESTING.md`](https://github.com/fo4sf/callscope/blob/main/TESTING.md)** for copy-paste test commands.
 
         **Zero-leak rule:** Do **not** upload copyrighted `.exe`/`.dll` files, `.dmp` minidumps, raw `callmap.v1` JSON bundles, raw `reloc.json` files, raw RVAs/VAs (`0x14...`), byte signatures, or disassembly listings. Output from `callscope export --safe-summary-md` is safe to paste.
   - type: input
     id: version
     attributes:
       label: callscope version or commit SHA
-      placeholder: "v0.1.5 (or commit SHA)"
+      placeholder: "v0.1.6 (or commit SHA)"
     validations:
       required: true
   - type: input

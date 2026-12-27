@@ -634,6 +634,7 @@ mod tests {
                 confidence: rtti::VcallConfidence::SlotWide,
                 narrowed_class: None,
                 narrowed_classes: Vec::new(),
+                narrowed_roots: Vec::new(),
                 candidates: Vec::new(),
                 total_candidate_count: 33,
                 candidates_truncated: true,
@@ -648,6 +649,16 @@ mod tests {
                 confidence: rtti::VcallConfidence::HierarchyNarrowed,
                 narrowed_class: None,
                 narrowed_classes: vec!["Type0".to_string(), "Type1".to_string()],
+                narrowed_roots: vec![
+                    rtti::NarrowedRoot {
+                        class_name: "Type0".to_string(),
+                        subobject_offset: Some(0),
+                    },
+                    rtti::NarrowedRoot {
+                        class_name: "Type1".to_string(),
+                        subobject_offset: Some(0),
+                    },
+                ],
                 candidates: Vec::new(),
                 total_candidate_count: 50,
                 candidates_truncated: true,
@@ -662,6 +673,7 @@ mod tests {
                 confidence: rtti::VcallConfidence::SlotWide,
                 narrowed_class: None,
                 narrowed_classes: Vec::new(),
+                narrowed_roots: Vec::new(),
                 candidates: Vec::new(),
                 total_candidate_count: 0,
                 candidates_truncated: false,
@@ -676,6 +688,10 @@ mod tests {
                 confidence: rtti::VcallConfidence::ExactLocal,
                 narrowed_class: Some("Widget".to_string()),
                 narrowed_classes: vec!["Widget".to_string()],
+                narrowed_roots: vec![rtti::NarrowedRoot {
+                    class_name: "Widget".to_string(),
+                    subobject_offset: Some(0),
+                }],
                 candidates: vec![rtti::VcallCandidate {
                     class_name: "Widget".to_string(),
                     mangled_class_name: ".?AVWidget@@".to_string(),

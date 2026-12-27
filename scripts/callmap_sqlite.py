@@ -180,6 +180,7 @@ CREATE TABLE vcall_resolutions (
     confidence TEXT NOT NULL,
     narrowed_class TEXT,
     narrowed_classes_json TEXT NOT NULL DEFAULT '[]',
+    narrowed_roots_json TEXT NOT NULL DEFAULT '[]',
     candidate_count INTEGER NOT NULL,
     candidates_truncated INTEGER NOT NULL DEFAULT 0,
     candidates_json TEXT NOT NULL
@@ -513,6 +514,8 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
 
     binary_name = bundle["binary_name"]
     image_base = int(bundle["image_base"])
+    graph_summary = bundle["graph_summary"]
+    rtti_summary = bundle["rtti_summary"]
     symbols_raw = bundle.get("symbols") or {}
     functions_raw = bundle["functions"]
     call_edges_raw = bundle["call_edges"]
@@ -521,6 +524,30 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
     vtables_raw = bundle["vtables"]
     vcall_resolutions_raw = bundle["vcall_resolutions"]
     hook_audits_raw = bundle.get("hook_audits") or []
+
+    # Verify top-level list lengths match their declared summary counts (allowing 0 when
+    # both the list and declared summary count agree, so truncated/corrupted bundles
+    # never silently overwrite a valid cache).
+    count_checks: tuple[tuple[str, dict[str, Any], str, list[Any]], ...] = (
+        ("graph_summary", graph_summary, "function_count", functions_raw),
+        ("graph_summary", graph_summary, "call_edge_count", call_edges_raw),
+        ("graph_summary", graph_summary, "indirect_call_count", indirect_calls_raw),
+        ("rtti_summary", rtti_summary, "class_count", classes_raw),
+        ("rtti_summary", rtti_summary, "vtable_count", vtables_raw),
+        ("rtti_summary", rtti_summary, "vcall_count", vcall_resolutions_raw),
+    )
+    for summary_name, summary_obj, count_key, items in count_checks:
+        if count_key in summary_obj and summary_obj[count_key] is not None:
+            declared = summary_obj[count_key]
+            if not isinstance(declared, int) or isinstance(declared, bool) or declared < 0:
+                raise ValueError(
+                    f"invalid callmap.v1 bundle: {summary_name}.{count_key} must be a non-negative integer"
+                )
+            if len(items) != declared:
+                raise ValueError(
+                    f"inconsistent callmap.v1 bundle: {summary_name}.{count_key}={declared} "
+                    f"but list contains {len(items)} item(s)"
+                )
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
@@ -770,6 +797,24 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
                     raw_roots = [str(vc["narrowed_class"])]
                 else:
                     raw_roots = [str(r) for r in raw_roots]
+                raw_scopes_in = vc.get("narrowed_roots") or []
+                if raw_scopes_in:
+                    raw_scopes = [
+                        {
+                            "class_name": str(s["class_name"]),
+                            "subobject_offset": (
+                                int(s["subobject_offset"])
+                                if s.get("subobject_offset") is not None
+                                else None
+                            ),
+                        }
+                        for s in raw_scopes_in
+                    ]
+                else:
+                    raw_scopes = [
+                        {"class_name": name, "subobject_offset": None}
+                        for name in raw_roots
+                    ]
                 vcall_rows.append((
                     int(vc["site_rva"]),
                     int(vc["caller_rva"]),
@@ -780,6 +825,7 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
                     str(vc.get("confidence", "SlotWide")),
                     str(vc["narrowed_class"]) if vc.get("narrowed_class") is not None else None,
                     json.dumps(raw_roots, separators=(",", ":")),
+                    json.dumps(raw_scopes, separators=(",", ":")),
                     total_cands,
                     truncated,
                     json.dumps(cands, separators=(",", ":")),
@@ -789,8 +835,8 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
                 INSERT OR REPLACE INTO vcall_resolutions(
                     site_rva, caller_rva, slot_offset, slot_index, base_reg,
                     is_tail, confidence, narrowed_class, narrowed_classes_json,
-                    candidate_count, candidates_truncated, candidates_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    narrowed_roots_json, candidate_count, candidates_truncated, candidates_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 vcall_rows,
             )
@@ -1094,10 +1140,12 @@ def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
     }
     trunc_expr = "v.candidates_truncated" if "candidates_truncated" in vcall_cols else "0"
     roots_expr = "v.narrowed_classes_json" if "narrowed_classes_json" in vcall_cols else "'[]'"
+    scopes_expr = "v.narrowed_roots_json" if "narrowed_roots_json" in vcall_cols else "'[]'"
     vcall_rows = conn.execute(
         f"""
         SELECT v.site_rva, v.caller_rva, v.slot_offset, v.slot_index, v.confidence,
                v.narrowed_class, {roots_expr} AS narrowed_classes_json,
+               {scopes_expr} AS narrowed_roots_json,
                v.candidate_count, {trunc_expr} AS candidates_truncated,
                v.candidates_json,
                COALESCE(f.display_name, printf('sub_%x', v.caller_rva)) AS caller_name
@@ -1106,14 +1154,16 @@ def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
         ORDER BY v.caller_rva, v.site_rva
         """
     ).fetchall()
-    non_pure_slots_by_index: dict[int, set[str]] = {}
+    non_pure_slot_entries: dict[int, list[dict[str, Any]]] = {}
     pure_slots_by_index: dict[int, set[str]] = {}
     for vs in vtable_slots:
         if vs["is_pure_stub"]:
             pure_slots_by_index.setdefault(vs["slot_index"], set()).add(vs["class_name"])
         else:
-            non_pure_slots_by_index.setdefault(vs["slot_index"], set()).add(vs["class_name"])
+            non_pure_slot_entries.setdefault(vs["slot_index"], []).append(vs)
     hierarchy_cache: dict[str, set[str]] = {}
+    class_meta_cache: dict[str, dict[str, Any] | None] = {}
+    class_vtables_cache: dict[str, list[dict[str, Any]]] = {}
     slot_has_non_pure_cache: dict[int, bool] = {}
 
     def _slot_has_any_non_pure(slot_idx: int) -> bool:
@@ -1127,21 +1177,91 @@ def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
             slot_has_non_pure_cache[slot_idx] = cached
         return cached
 
-    def _allowed_for_roots(roots: list[str]) -> set[str]:
-        allowed: set[str] = set()
-        for root_cls in roots:
-            members = hierarchy_cache.get(root_cls)
-            if members is None:
-                cls_row = conn.execute(
-                    "SELECT derived_classes_json FROM classes WHERE demangled_name = ?",
-                    (root_cls,),
-                ).fetchone()
-                members = {root_cls}
-                if cls_row is not None:
-                    members.update(str(d) for d in json.loads(cls_row["derived_classes_json"]))
-                hierarchy_cache[root_cls] = members
-            allowed.update(members)
-        return allowed
+    def _class_meta(cls_name: str) -> dict[str, Any] | None:
+        if cls_name not in class_meta_cache:
+            row_c = conn.execute(
+                "SELECT mangled_name, bases_json, derived_classes_json FROM classes WHERE demangled_name = ?",
+                (cls_name,),
+            ).fetchone()
+            if row_c is None:
+                class_meta_cache[cls_name] = None
+            else:
+                class_meta_cache[cls_name] = {
+                    "mangled_name": str(row_c["mangled_name"]),
+                    "bases": json.loads(row_c["bases_json"]),
+                    "derived": {str(d) for d in json.loads(row_c["derived_classes_json"])},
+                }
+        return class_meta_cache[cls_name]
+
+    def _class_vtables(cls_name: str) -> list[dict[str, Any]]:
+        if cls_name not in class_vtables_cache:
+            vt_rows = conn.execute(
+                "SELECT vtable_rva, subobject_offset, base_subobject FROM vtables WHERE class_name = ?",
+                (cls_name,),
+            ).fetchall()
+            class_vtables_cache[cls_name] = [
+                {
+                    "vtable_rva": int(vr["vtable_rva"]),
+                    "subobject_offset": int(vr["subobject_offset"]),
+                    "base_subobject": vr["base_subobject"],
+                }
+                for vr in vt_rows
+            ]
+        return class_vtables_cache[cls_name]
+
+    def _members_for_root(root_cls: str) -> set[str]:
+        members = hierarchy_cache.get(root_cls)
+        if members is None:
+            meta = _class_meta(root_cls)
+            members = {root_cls}
+            if meta is not None:
+                members.update(meta["derived"])
+            hierarchy_cache[root_cls] = members
+        return members
+
+    def _corresponding_vtable_rva(cls_name: str, root_cls: str, root_subobj_off: int) -> int | None:
+        vts = _class_vtables(cls_name)
+        if cls_name == root_cls:
+            for vt in vts:
+                if vt["subobject_offset"] == root_subobj_off:
+                    return vt["vtable_rva"]
+            return None
+        cls_meta = _class_meta(cls_name)
+        root_meta = _class_meta(root_cls)
+        if cls_meta is not None and root_meta is not None:
+            root_mangled = root_meta["mangled_name"]
+            for base in cls_meta["bases"][1:]:
+                pmd = base.get("pmd") or {}
+                if base.get("mangled_name") == root_mangled and int(pmd.get("pdisp", -1)) < 0:
+                    mdisp = int(pmd.get("mdisp", 0))
+                    if mdisp >= 0:
+                        target_off = mdisp + root_subobj_off
+                        for vt in vts:
+                            if vt["subobject_offset"] == target_off:
+                                return vt["vtable_rva"]
+                    break
+        if root_subobj_off == 0:
+            for vt in vts:
+                if vt["base_subobject"] == root_cls:
+                    return vt["vtable_rva"]
+        for vt in vts:
+            if vt["subobject_offset"] == root_subobj_off:
+                return vt["vtable_rva"]
+        return None
+
+    def _vslot_matches_scopes(vs: dict[str, Any], scopes: list[dict[str, Any]]) -> bool:
+        cls_name = vs["class_name"]
+        vt_rva = vs["vtable_rva"]
+        for scope in scopes:
+            root_cls = str(scope["class_name"])
+            if cls_name not in _members_for_root(root_cls):
+                continue
+            off = scope.get("subobject_offset")
+            if off is None:
+                return True
+            if _corresponding_vtable_rva(cls_name, root_cls, int(off)) == vt_rva:
+                return True
+        return False
 
     vcall_callers: list[dict[str, Any]] = []
     for r in vcall_rows:
@@ -1154,22 +1274,38 @@ def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
         roots = [str(x) for x in json.loads(r["narrowed_classes_json"])]
         if not roots and r["narrowed_class"]:
             roots = [str(r["narrowed_class"])]
+        scopes_raw = json.loads(r["narrowed_roots_json"])
+        if scopes_raw:
+            scopes = [
+                {
+                    "class_name": str(s["class_name"]),
+                    "subobject_offset": (
+                        int(s["subobject_offset"]) if s.get("subobject_offset") is not None else None
+                    ),
+                }
+                for s in scopes_raw
+            ]
+        else:
+            scopes = [{"class_name": rc, "subobject_offset": None} for rc in roots]
         if not matched_classes and bool(r["candidates_truncated"]):
             slot_idx = int(r["slot_index"])
             conf = str(r["confidence"])
             if conf == "SlotWide":
-                non_pure = non_pure_slots_by_index.get(slot_idx)
+                non_pure = non_pure_slot_entries.get(slot_idx)
                 if non_pure:
-                    matched_classes = sorted(non_pure)
+                    matched_classes = sorted({vs["class_name"] for vs in non_pure})
                 else:
                     pure = pure_slots_by_index.get(slot_idx)
                     if pure and not _slot_has_any_non_pure(slot_idx):
                         matched_classes = sorted(pure)
-            elif conf == "HierarchyNarrowed" and roots:
-                non_pure = non_pure_slots_by_index.get(slot_idx)
+            elif conf == "HierarchyNarrowed" and scopes:
+                non_pure = non_pure_slot_entries.get(slot_idx)
                 if non_pure:
-                    allowed = _allowed_for_roots(roots)
-                    matched_classes = sorted(non_pure & allowed)
+                    matched_classes = sorted({
+                        vs["class_name"]
+                        for vs in non_pure
+                        if _vslot_matches_scopes(vs, scopes)
+                    })
         if matched_classes:
             vcall_callers.append({
                 "caller_rva": int(r["caller_rva"]),
@@ -1182,6 +1318,7 @@ def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
                 "confidence": str(r["confidence"]),
                 "narrowed_class": r["narrowed_class"],
                 "narrowed_classes": roots,
+                "narrowed_roots": scopes,
                 "candidate_count": int(r["candidate_count"]),
                 "candidates_truncated": bool(r["candidates_truncated"]),
                 "matched_classes": matched_classes,
@@ -1266,10 +1403,12 @@ def query_callees(conn: sqlite3.Connection, target_spec: str, depth: int = 1) ->
     }
     trunc_expr = "candidates_truncated" if "candidates_truncated" in vcall_cols else "0"
     roots_expr = "narrowed_classes_json" if "narrowed_classes_json" in vcall_cols else "'[]'"
+    scopes_expr = "narrowed_roots_json" if "narrowed_roots_json" in vcall_cols else "'[]'"
     vcall_rows = conn.execute(
         f"""
         SELECT site_rva, slot_offset, slot_index, base_reg, is_tail,
                confidence, narrowed_class, {roots_expr} AS narrowed_classes_json,
+               {scopes_expr} AS narrowed_roots_json,
                candidate_count, {trunc_expr} AS candidates_truncated, candidates_json
         FROM vcall_resolutions
         WHERE caller_rva = ?
@@ -1282,6 +1421,19 @@ def query_callees(conn: sqlite3.Connection, target_spec: str, depth: int = 1) ->
         roots = [str(x) for x in json.loads(r["narrowed_classes_json"])]
         if not roots and r["narrowed_class"]:
             roots = [str(r["narrowed_class"])]
+        scopes_raw = json.loads(r["narrowed_roots_json"])
+        if scopes_raw:
+            scopes = [
+                {
+                    "class_name": str(s["class_name"]),
+                    "subobject_offset": (
+                        int(s["subobject_offset"]) if s.get("subobject_offset") is not None else None
+                    ),
+                }
+                for s in scopes_raw
+            ]
+        else:
+            scopes = [{"class_name": rc, "subobject_offset": None} for rc in roots]
         vcalls.append({
             "site_rva": int(r["site_rva"]),
             "site_rva_hex": _fmt_rva(int(r["site_rva"])),
@@ -1292,6 +1444,7 @@ def query_callees(conn: sqlite3.Connection, target_spec: str, depth: int = 1) ->
             "confidence": str(r["confidence"]),
             "narrowed_class": r["narrowed_class"],
             "narrowed_classes": roots,
+            "narrowed_roots": scopes,
             "candidate_count": int(r["candidate_count"]),
             "candidates_truncated": bool(r["candidates_truncated"]),
             "candidates": [

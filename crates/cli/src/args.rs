@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use addrlib::RelocVariant;
+
 /// Global options accepted before or after any subcommand.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GlobalOpts {
@@ -26,7 +28,7 @@ pub enum CliAction {
     },
 }
 
-/// All 15 `callscope` subcommands with strongly typed arguments.
+/// All `callscope` subcommands with strongly typed arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Info(InfoArgs),
@@ -43,6 +45,8 @@ pub enum Command {
     UnwindDump(UnwindDumpArgs),
     MergeTrace(MergeTraceArgs),
     AddrlibCheck(AddrlibCheckArgs),
+    ScanContracts(ScanContractsArgs),
+    UpdateCheck(UpdateCheckArgs),
     Export(Box<ExportArgs>),
 }
 
@@ -153,9 +157,37 @@ pub struct AddrlibCheckArgs {
     pub pe: PathBuf,
     pub versionlib: PathBuf,
     pub contracts: Option<PathBuf>,
+    pub scan: Vec<PathBuf>,
+    pub variant: RelocVariant,
     pub cpp_out: Option<PathBuf>,
     pub namespace: Option<String>,
     pub diff: Option<(PathBuf, PathBuf)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanContractsArgs {
+    pub paths: Vec<PathBuf>,
+    pub contracts_out: Option<PathBuf>,
+    pub hooks_out: Option<PathBuf>,
+    pub name: Option<String>,
+    pub module_name: Option<String>,
+    pub variant: RelocVariant,
+    pub include_explicit_offsets: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateCheckArgs {
+    pub old_pe: PathBuf,
+    pub new_pe: PathBuf,
+    pub contracts: Option<PathBuf>,
+    pub scan: Vec<PathBuf>,
+    pub old_addrlib: Option<PathBuf>,
+    pub new_addrlib: Option<PathBuf>,
+    pub hooks: Option<PathBuf>,
+    pub old_symbols: Vec<PathBuf>,
+    pub new_symbols: Vec<PathBuf>,
+    pub use_exports: bool,
+    pub variant: RelocVariant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,6 +406,8 @@ where
         "unwind-dump" => parse_unwind_dump(&mut cur, &mut global)?,
         "merge-trace" => parse_merge_trace(&mut cur, &mut global)?,
         "addrlib-check" => parse_addrlib_check(&mut cur, &mut global)?,
+        "scan-contracts" => parse_scan_contracts(&mut cur, &mut global)?,
+        "update-check" => parse_update_check(&mut cur, &mut global)?,
         "export" => parse_export(&mut cur, &mut global)?,
         other => {
             return Err(format!(
@@ -1005,6 +1039,8 @@ fn parse_merge_trace(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Com
 fn parse_addrlib_check(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
     let mut pos = Vec::new();
     let mut contracts = None;
+    let mut scan = Vec::new();
+    let mut variant = RelocVariant::Ae;
     let mut cpp_out = None;
     let mut namespace = None;
     let mut diff = None;
@@ -1023,6 +1059,13 @@ fn parse_addrlib_check(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<C
             match flag {
                 "--contracts" => {
                     contracts = Some(PathBuf::from(cur.take_value("--contracts", inline)?));
+                }
+                "--scan" => {
+                    scan.push(PathBuf::from(cur.take_value("--scan", inline)?));
+                }
+                "--variant" => {
+                    let v = cur.take_value("--variant", inline)?;
+                    variant = RelocVariant::parse(&v)?;
                 }
                 "--cpp-out" => {
                     cpp_out = Some(PathBuf::from(cur.take_value("--cpp-out", inline)?));
@@ -1048,21 +1091,176 @@ fn parse_addrlib_check(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<C
     require_no_extra_positionals("addrlib-check", &pos, 2)?;
     if pos.len() < 2 {
         return Err(
-            "usage: callscope addrlib-check <pe> <versionlib.bin> [--contracts <manifest.json>] [--cpp-out <header.hpp>] [--namespace <ns>] [--diff <new_pe> <new_versionlib.bin>]"
+            "usage: callscope addrlib-check <pe> <versionlib.bin> [--contracts <manifest.json>] [--scan <plugin_dir>] [--variant se|ae|vr] [--cpp-out <header.hpp>] [--namespace <ns>] [--diff <new_pe> <new_versionlib.bin>]"
                 .to_string(),
         );
     }
-    if cpp_out.is_some() && contracts.is_none() {
-        return Err("`--cpp-out` requires `--contracts <manifest.json>`".to_string());
+    if cpp_out.is_some() && contracts.is_none() && scan.is_empty() {
+        return Err("`--cpp-out` requires `--contracts <manifest.json>` or `--scan <plugin_dir>`".to_string());
     }
 
     Ok(Command::AddrlibCheck(AddrlibCheckArgs {
         pe: PathBuf::from(&pos[0]),
         versionlib: PathBuf::from(&pos[1]),
         contracts,
+        scan,
+        variant,
         cpp_out,
         namespace,
         diff,
+    }))
+}
+
+fn parse_scan_contracts(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut contracts_out = None;
+    let mut hooks_out = None;
+    let mut name = None;
+    let mut module_name = None;
+    let mut variant = RelocVariant::Ae;
+    let mut include_explicit_offsets = true;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--contracts-out" => {
+                    contracts_out = Some(PathBuf::from(cur.take_value("--contracts-out", inline)?));
+                }
+                "--hooks-out" => {
+                    hooks_out = Some(PathBuf::from(cur.take_value("--hooks-out", inline)?));
+                }
+                "--name" => {
+                    name = Some(cur.take_value("--name", inline)?);
+                }
+                "--module" => {
+                    module_name = Some(cur.take_value("--module", inline)?);
+                }
+                "--variant" => {
+                    let v = cur.take_value("--variant", inline)?;
+                    variant = RelocVariant::parse(&v)?;
+                }
+                "--no-explicit-offsets" => {
+                    if inline.is_some() {
+                        return Err("`--no-explicit-offsets` does not accept a value".to_string());
+                    }
+                    include_explicit_offsets = false;
+                }
+                _ => return Err(format!("unknown option `{tok}` for `scan-contracts`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    if pos.is_empty() {
+        return Err(
+            "usage: callscope scan-contracts <path...> [--contracts-out <manifest.json>] [--hooks-out <hooks.json>] [--name <suite>] [--module <exe>] [--variant se|ae|vr] [--no-explicit-offsets]"
+                .to_string(),
+        );
+    }
+
+    Ok(Command::ScanContracts(ScanContractsArgs {
+        paths: pos.into_iter().map(PathBuf::from).collect(),
+        contracts_out,
+        hooks_out,
+        name,
+        module_name,
+        variant,
+        include_explicit_offsets,
+    }))
+}
+
+fn parse_update_check(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut contracts = None;
+    let mut scan = Vec::new();
+    let mut old_addrlib = None;
+    let mut new_addrlib = None;
+    let mut hooks = None;
+    let mut old_symbols = Vec::new();
+    let mut new_symbols = Vec::new();
+    let mut use_exports = false;
+    let mut variant = RelocVariant::Ae;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--contracts" => {
+                    contracts = Some(PathBuf::from(cur.take_value("--contracts", inline)?));
+                }
+                "--scan" => {
+                    scan.push(PathBuf::from(cur.take_value("--scan", inline)?));
+                }
+                "--old-addrlib" => {
+                    old_addrlib = Some(PathBuf::from(cur.take_value("--old-addrlib", inline)?));
+                }
+                "--new-addrlib" => {
+                    new_addrlib = Some(PathBuf::from(cur.take_value("--new-addrlib", inline)?));
+                }
+                "--hooks" => {
+                    hooks = Some(PathBuf::from(cur.take_value("--hooks", inline)?));
+                }
+                "--old-symbols" => {
+                    old_symbols.push(PathBuf::from(cur.take_value("--old-symbols", inline)?));
+                }
+                "--new-symbols" => {
+                    new_symbols.push(PathBuf::from(cur.take_value("--new-symbols", inline)?));
+                }
+                "--use-exports" => {
+                    if inline.is_some() {
+                        return Err("`--use-exports` does not accept a value".to_string());
+                    }
+                    use_exports = true;
+                }
+                "--variant" => {
+                    let v = cur.take_value("--variant", inline)?;
+                    variant = RelocVariant::parse(&v)?;
+                }
+                _ => return Err(format!("unknown option `{tok}` for `update-check`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("update-check", &pos, 2)?;
+    if pos.len() < 2 {
+        return Err(
+            "usage: callscope update-check <old_pe> <new_pe> [--contracts <manifest.json>] [--scan <plugin_dir>] [--old-addrlib <old.bin>] [--new-addrlib <new.bin>] [--hooks <hooks.json>] [--use-exports] [--variant se|ae|vr]"
+                .to_string(),
+        );
+    }
+
+    Ok(Command::UpdateCheck(UpdateCheckArgs {
+        old_pe: PathBuf::from(&pos[0]),
+        new_pe: PathBuf::from(&pos[1]),
+        contracts,
+        scan,
+        old_addrlib,
+        new_addrlib,
+        hooks,
+        old_symbols,
+        new_symbols,
+        use_exports,
+        variant,
     }))
 }
 
@@ -1280,11 +1478,30 @@ Fuse trace.edge.v1 indirect/virtual edges onto the static graph, inspect resolve
 indirect sites and concrete runtime RTTI classes, and report optional hook coverage."
             .to_string(),
         Some("addrlib-check") => "\
-callscope addrlib-check <pe> <versionlib.bin> [--contracts <manifest.json>] [--cpp-out <header.hpp>] [--namespace <ns>] [--diff <new_pe> <new_versionlib.bin>]
+callscope addrlib-check <pe> <versionlib.bin> [--contracts <manifest.json>] [--scan <plugin_dir>] [--variant se|ae|vr] [--cpp-out <header.hpp>] [--namespace <ns>] [--diff <new_pe> <new_versionlib.bin>]
 
 Validate Address Library v2/v5 mappings against PE/.pdata/RTTI/vtables, run
-fail-closed declarative contract verification (exiting non-zero on error/refusal),
+fail-closed declarative contract verification (from --contracts and/or on-the-fly
+--scan of C++/CommonLib plugin source trees, exiting non-zero on error/refusal),
 and optionally emit a clean-room C++17 guard header."
+            .to_string(),
+        Some("scan-contracts") => "\
+callscope scan-contracts <path...> [--contracts-out <manifest.json>] [--hooks-out <hooks.json>] [--name <suite>] [--module <exe>] [--variant se|ae|vr] [--no-explicit-offsets]
+
+Scan C++/CommonLib/Script-Extender plugin source files or directories for Address
+Library IDs (REL::ID, RelocationID, VariantID, kIds tables, constexpr ID constants),
+RTTI vtable/slot bindings, runtime version pins, and hook call sites. Emits a
+plain-English summary plus optional fail-closed contract manifest (--contracts-out)
+and hook portfolio JSON (--hooks-out)."
+            .to_string(),
+        Some("update-check") => "\
+callscope update-check <old_pe> <new_pe> [--contracts <manifest.json>] [--scan <plugin_dir>] [--old-addrlib <old.bin>] [--new-addrlib <new.bin>] [--hooks <hooks.json>] [--old-symbols <file>] [--new-symbols <file>] [--use-exports] [--variant se|ae|vr]
+
+Unified \"did the game update break our plugins?\" fail-closed checker. Combines
+cross-build relocation, RTTI vtable slot diffing, Address Library validation/diffing,
+plugin source scanning (--scan), contract verification (--contracts), runtime version
+pin checking, and hook portfolio re-auditing into one report with a plain-English top
+verdict. Exits 0 if safe to ship, or non-zero (2) if any check fails."
             .to_string(),
         Some("export") => "\
 callscope export <pe> [output flags] [enrichment flags]
@@ -1350,6 +1567,8 @@ SUBCOMMANDS:
   unwind-dump    True Win64 .pdata/.xdata minidump stack unwind with stale-pointer diagnostics
   merge-trace    Fuse trace.edge.v1 runtime edges onto static graph with RTTI annotation
   addrlib-check  Validate Address Library v2/v5, verify fail-closed contracts, emit C++17 guard
+  scan-contracts Scan C++/CommonLib plugin source trees into contract manifests & hook portfolios
+  update-check   Unified game-update check (reloc + addrlib + contracts + hooks + plain-English verdict)
   export         Export callmap.v1 JSON, standalone HTML, DOT, Mermaid, and safe summaries
 
 Run `callscope <subcommand> --help` for subcommand details.",

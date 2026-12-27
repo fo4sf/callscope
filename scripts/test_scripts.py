@@ -65,13 +65,13 @@ def build_sample_callmap_bundle() -> dict[str, Any]:
             "8192": "Derived::`vftable'",
         },
         "graph_summary": {
-            "function_count": 14,
-            "pdata_function_count": 13,
+            "function_count": 15,
+            "pdata_function_count": 14,
             "inferred_leaf_count": 1,
             "cold_chunk_function_count": 1,
             "thunk_count": 1,
-            "call_edge_count": 6,
-            "direct_call_count": 4,
+            "call_edge_count": 7,
+            "direct_call_count": 5,
             "tail_call_count": 1,
             "import_call_count": 1,
             "indirect_call_count": 2,
@@ -85,10 +85,10 @@ def build_sample_callmap_bundle() -> dict[str, Any]:
         },
         "rtti_summary": {
             "class_count": 4,
-            "vtable_count": 5,
-            "primary_vtable_count": 3,
-            "secondary_vtable_count": 2,
-            "total_slot_count": 12,
+            "vtable_count": 3,
+            "primary_vtable_count": 2,
+            "secondary_vtable_count": 1,
+            "total_slot_count": 4,
             "pure_stub_slot_count": 1,
             "adjustor_thunk_slot_count": 1,
             "mi_class_count": 2,
@@ -832,6 +832,7 @@ class TestCallmapSqlite(unittest.TestCase):
         # Corrupt bundle with duplicate primary_rva so SQLite raises UNIQUE constraint error.
         bad_bundle = json.loads(json.dumps(self.bundle))
         bad_bundle["functions"].append(bad_bundle["functions"][0])
+        bad_bundle["graph_summary"]["function_count"] = len(bad_bundle["functions"])
         bad_path = self.tmp_dir / "dup_funcs.json"
         bad_path.write_text(json.dumps(bad_bundle), encoding="utf-8")
 
@@ -865,6 +866,7 @@ class TestCallmapSqlite(unittest.TestCase):
                 "candidates_truncated": True,
             }
         )
+        trunc_bundle["rtti_summary"]["vcall_count"] = len(trunc_bundle["vcall_resolutions"])
         trunc_path = self.tmp_dir / "trunc.callmap.json"
         trunc_db = self.tmp_dir / "trunc.sqlite3"
         trunc_path.write_text(json.dumps(trunc_bundle), encoding="utf-8")
@@ -922,6 +924,24 @@ class TestCallmapSqlite(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("missing required field 'functions'", res.stderr)
         self.assertEqual(self.db_path.read_bytes(), before_bytes)
+
+    def test_ingest_rejects_inconsistent_summary_counts_preserving_existing_db(self) -> None:
+        before_bytes = self.db_path.read_bytes()
+        mutations = [
+            ("empty_functions", lambda b: b.__setitem__("functions", [])),
+            ("dropped_function", lambda b: b.__setitem__("functions", b["functions"][:-1])),
+            ("empty_call_edges", lambda b: b.__setitem__("call_edges", [])),
+            ("empty_vtables", lambda b: b.__setitem__("vtables", [])),
+        ]
+        for label, mutate in mutations:
+            broken = json.loads(json.dumps(self.bundle))
+            mutate(broken)
+            bad_path = self.tmp_dir / f"{label}.json"
+            bad_path.write_text(json.dumps(broken), encoding="utf-8")
+            res = run_cli("callmap_sqlite.py", ["ingest", str(bad_path), "--db", str(self.db_path)])
+            self.assertNotEqual(res.returncode, 0, msg=f"{label} unexpectedly succeeded")
+            self.assertIn("inconsistent callmap.v1 bundle", res.stderr, msg=label)
+            self.assertEqual(self.db_path.read_bytes(), before_bytes, msg=f"{label} corrupted existing DB")
 
     def test_multi_root_hierarchy_and_pure_stub_exclusion_in_sqlite(self) -> None:
         bundle = json.loads(json.dumps(self.bundle))
@@ -1002,6 +1022,9 @@ class TestCallmapSqlite(unittest.TestCase):
                 "candidates_truncated": True,
             }
         )
+        bundle["graph_summary"]["function_count"] = len(bundle["functions"])
+        bundle["rtti_summary"]["vtable_count"] = len(bundle["vtables"])
+        bundle["rtti_summary"]["vcall_count"] = len(bundle["vcall_resolutions"])
 
         test_path = self.tmp_dir / "multi_root_pure.json"
         test_db = self.tmp_dir / "multi_root_pure.sqlite3"
@@ -1029,6 +1052,117 @@ class TestCallmapSqlite(unittest.TestCase):
             ).stdout
         )
         self.assertEqual(callers_pure["vcall_callers"], [])
+
+    def test_secondary_mi_vtable_excluded_by_narrowed_roots_in_sqlite(self) -> None:
+        bundle = json.loads(json.dumps(self.bundle))
+        # Give Derived explicit RTTIBaseClassArray PMD layout (BaseA at +0, BaseB at +16)
+        # and add an unrelated slot 3 method on Derived's secondary BaseB vtable (+16).
+        for cls in bundle["classes"]:
+            if cls["demangled_name"] == "Derived":
+                cls["bases"] = [
+                    {
+                        "mangled_name": ".?AVDerived@@",
+                        "demangled_name": "Derived",
+                        "type_descriptor_rva": 0x3080,
+                        "num_contained_bases": 2,
+                        "pmd": {"mdisp": 0, "pdisp": -1, "vdisp": 0},
+                        "attributes": 0,
+                        "hierarchy_rva": 0x3180,
+                    },
+                    {
+                        "mangled_name": ".?AVBaseA@@",
+                        "demangled_name": "BaseA",
+                        "type_descriptor_rva": 0x3000,
+                        "num_contained_bases": 0,
+                        "pmd": {"mdisp": 0, "pdisp": -1, "vdisp": 0},
+                        "attributes": 0,
+                        "hierarchy_rva": 0x3100,
+                    },
+                    {
+                        "mangled_name": ".?AVBaseB@@",
+                        "demangled_name": "BaseB",
+                        "type_descriptor_rva": 0x3040,
+                        "num_contained_bases": 0,
+                        "pmd": {"mdisp": 16, "pdisp": -1, "vdisp": 0},
+                        "attributes": 0,
+                        "hierarchy_rva": 0x3140,
+                    },
+                ]
+        bundle["functions"].append(
+            {
+                "primary_rva": 0x1700,
+                "name": "Derived::secondary_only_slot3",
+                "chunks": [{"start": 0x1700, "end": 0x1720}],
+                "size_bytes": 32,
+                "insn_count": 6,
+                "is_leaf_inferred": False,
+                "is_thunk": False,
+                "has_cold_chunks": False,
+                "icf_group_id": None,
+                "prolog_size": 4,
+                "stack_alloc_bytes": 32,
+                "has_ehandler": False,
+                "eh_kind": "None",
+                "callers_count": 0,
+                "callees_count": 0,
+                "strings": [],
+            }
+        )
+        for vt in bundle["vtables"]:
+            if vt["vtable_rva"] == 8256:  # Derived secondary BaseB vtable at subobject_offset=16
+                vt["slots"].append(
+                    {
+                        "index": 3,
+                        "byte_offset": 24,
+                        "func_rva": 0x1700,
+                        "is_pure_stub": False,
+                        "adjustor_delta": None,
+                        "resolved_target_rva": 0x1700,
+                    }
+                )
+        bundle["vcall_resolutions"].append(
+            {
+                "caller_rva": 4096,
+                "site_rva": 4150,
+                "slot_offset": 24,
+                "slot_index": 3,
+                "base_reg": "rax",
+                "is_tail": False,
+                "confidence": "HierarchyNarrowed",
+                "narrowed_class": "BaseA",
+                "narrowed_classes": ["BaseA"],
+                "narrowed_roots": [{"class_name": "BaseA", "subobject_offset": 0}],
+                "candidates": [],
+                "total_candidate_count": 34,
+                "candidates_truncated": True,
+            }
+        )
+        bundle["graph_summary"]["function_count"] = len(bundle["functions"])
+        bundle["rtti_summary"]["vcall_count"] = len(bundle["vcall_resolutions"])
+
+        mi_path = self.tmp_dir / "mi_narrowed_roots.json"
+        mi_db = self.tmp_dir / "mi_narrowed_roots.sqlite3"
+        mi_path.write_text(json.dumps(bundle), encoding="utf-8")
+        res = run_cli("callmap_sqlite.py", ["ingest", str(mi_path), "--db", str(mi_db), "--json"])
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+        # Primary BaseA slot 3 (`Derived::render`) MUST match site 4150.
+        callers_primary = json.loads(
+            run_cli(
+                "callmap_sqlite.py",
+                ["callers", "Derived::render", "--db", str(mi_db), "--json"],
+            ).stdout
+        )
+        self.assertIn(4150, {v["site_rva"] for v in callers_primary["vcall_callers"]})
+
+        # Unrelated secondary BaseB slot 3 (`Derived::secondary_only_slot3`) MUST be excluded!
+        callers_sec = json.loads(
+            run_cli(
+                "callmap_sqlite.py",
+                ["callers", "Derived::secondary_only_slot3", "--db", str(mi_db), "--json"],
+            ).stdout
+        )
+        self.assertEqual(callers_sec["vcall_callers"], [])
 
     def test_stats_json_and_text(self) -> None:
         res_json = run_cli("callmap_sqlite.py", ["stats", "--db", str(self.db_path), "--json"])
