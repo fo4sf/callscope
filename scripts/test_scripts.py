@@ -821,6 +821,95 @@ class TestCallmapSqlite(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("unsupported bundle schema", res.stderr)
 
+    def test_ingest_failure_preserves_existing_db(self) -> None:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            before = conn.execute("SELECT COUNT(*) FROM functions").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertGreater(before, 0)
+
+        # Corrupt bundle with duplicate primary_rva so SQLite raises UNIQUE constraint error.
+        bad_bundle = json.loads(json.dumps(self.bundle))
+        bad_bundle["functions"].append(bad_bundle["functions"][0])
+        bad_path = self.tmp_dir / "dup_funcs.json"
+        bad_path.write_text(json.dumps(bad_bundle), encoding="utf-8")
+
+        res = run_cli("callmap_sqlite.py", ["ingest", str(bad_path), "--db", str(self.db_path)])
+        self.assertNotEqual(res.returncode, 0)
+
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            after = conn.execute("SELECT COUNT(*) FROM functions").fetchone()[0]
+        finally:
+            conn.close()
+        self.assertEqual(after, before)
+        # Ensure no leftover sibling temp files remain.
+        leftovers = list(self.tmp_dir.glob(f".{self.db_path.name}.*.tmp"))
+        self.assertEqual(leftovers, [])
+
+    def test_truncated_vcall_ingest_and_queries(self) -> None:
+        trunc_bundle = json.loads(json.dumps(self.bundle))
+        trunc_bundle["vcall_resolutions"].append(
+            {
+                "caller_rva": 4096,
+                "site_rva": 4120,
+                "slot_offset": 24,
+                "slot_index": 3,
+                "base_reg": "rax",
+                "is_tail": False,
+                "confidence": "SlotWide",
+                "narrowed_class": None,
+                "candidates": [],
+                "total_candidate_count": 33,
+                "candidates_truncated": True,
+            }
+        )
+        trunc_path = self.tmp_dir / "trunc.callmap.json"
+        trunc_db = self.tmp_dir / "trunc.sqlite3"
+        trunc_path.write_text(json.dumps(trunc_bundle), encoding="utf-8")
+
+        res = run_cli("callmap_sqlite.py", ["ingest", str(trunc_path), "--db", str(trunc_db), "--json"])
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+        conn = sqlite3.connect(str(trunc_db))
+        try:
+            row = conn.execute(
+                "SELECT candidate_count, candidates_truncated FROM vcall_resolutions WHERE site_rva = ?",
+                (4120,),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(row, (33, 1))
+
+        # `callers` on slot-3 target `LeafDerived::render` (5248) must find the truncated caller via vtable_slots.
+        callers_res = run_cli(
+            "callmap_sqlite.py",
+            ["callers", "LeafDerived::render", "--db", str(trunc_db), "--json"],
+        )
+        self.assertEqual(callers_res.returncode, 0, msg=callers_res.stderr)
+        callers_data = json.loads(callers_res.stdout)
+        trunc_callers = [v for v in callers_data["vcall_callers"] if v["site_rva"] == 4120]
+        self.assertEqual(len(trunc_callers), 1)
+        self.assertEqual(trunc_callers[0]["candidate_count"], 33)
+        self.assertTrue(trunc_callers[0]["candidates_truncated"])
+        self.assertIn("LeafDerived", trunc_callers[0]["matched_classes"])
+
+        # `callees` on caller 4096 must report candidate_count=33, candidates_truncated=True, and human label.
+        callees_res = run_cli(
+            "callmap_sqlite.py",
+            ["callees", "0x1000", "--db", str(trunc_db), "--json"],
+        )
+        self.assertEqual(callees_res.returncode, 0, msg=callees_res.stderr)
+        callees_data = json.loads(callees_res.stdout)
+        self.assertEqual(len(callees_data["vcall_resolutions"]), 1)
+        self.assertEqual(callees_data["vcall_resolutions"][0]["candidate_count"], 33)
+        self.assertTrue(callees_data["vcall_resolutions"][0]["candidates_truncated"])
+
+        callees_txt = run_cli("callmap_sqlite.py", ["callees", "0x1000", "--db", str(trunc_db)])
+        self.assertEqual(callees_txt.returncode, 0, msg=callees_txt.stderr)
+        self.assertIn("(33 candidates omitted)", callees_txt.stdout)
+
     def test_stats_json_and_text(self) -> None:
         res_json = run_cli("callmap_sqlite.py", ["stats", "--db", str(self.db_path), "--json"])
         self.assertEqual(res_json.returncode, 0, msg=res_json.stderr)

@@ -36,9 +36,11 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 import pathlib
 import sqlite3
 import sys
+import tempfile
 from typing import Any
 
 CALLMAP_SCHEMA_V1 = "callmap.v1"
@@ -178,6 +180,7 @@ CREATE TABLE vcall_resolutions (
     confidence TEXT NOT NULL,
     narrowed_class TEXT,
     candidate_count INTEGER NOT NULL,
+    candidates_truncated INTEGER NOT NULL DEFAULT 0,
     candidates_json TEXT NOT NULL
 );
 
@@ -477,7 +480,14 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
         raise ValueError(f"unsupported bundle schema {schema!r} (expected {CALLMAP_SCHEMA_V1!r})")
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{db_path.name}.",
+        suffix=".tmp",
+        dir=str(db_path.parent),
+    )
+    os.close(fd)
+    tmp_path = pathlib.Path(tmp_name)
+    conn = sqlite3.connect(str(tmp_path))
     try:
         conn.execute("PRAGMA synchronous = OFF")
         conn.execute("PRAGMA journal_mode = MEMORY")
@@ -721,6 +731,8 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
             vcall_rows: list[tuple[Any, ...]] = []
             for vc in vcall_resolutions_raw:
                 cands = vc.get("candidates") or []
+                total_cands = max(int(vc.get("total_candidate_count") or 0), len(cands))
+                truncated = 1 if vc.get("candidates_truncated") else 0
                 vcall_rows.append((
                     int(vc["site_rva"]),
                     int(vc["caller_rva"]),
@@ -730,15 +742,17 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
                     1 if vc.get("is_tail") else 0,
                     str(vc.get("confidence", "SlotWide")),
                     str(vc["narrowed_class"]) if vc.get("narrowed_class") is not None else None,
-                    len(cands),
+                    total_cands,
+                    truncated,
                     json.dumps(cands, separators=(",", ":")),
                 ))
             conn.executemany(
                 """
                 INSERT OR REPLACE INTO vcall_resolutions(
                     site_rva, caller_rva, slot_offset, slot_index, base_reg,
-                    is_tail, confidence, narrowed_class, candidate_count, candidates_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    is_tail, confidence, narrowed_class, candidate_count,
+                    candidates_truncated, candidates_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 vcall_rows,
             )
@@ -796,8 +810,23 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
         conn.executescript(INDEX_DDL)
         conn.execute("ANALYZE")
         conn.commit()
-    finally:
+    except Exception:
         conn.close()
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    else:
+        conn.close()
+        try:
+            os.replace(tmp_path, db_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     return {
         "schema": schema,
@@ -1021,16 +1050,27 @@ def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
         for r in slot_rows
     ]
 
+    has_trunc_col = any(
+        row["name"] == "candidates_truncated"
+        for row in conn.execute("PRAGMA table_info(vcall_resolutions)").fetchall()
+    )
+    trunc_expr = "v.candidates_truncated" if has_trunc_col else "0"
     vcall_rows = conn.execute(
-        """
+        f"""
         SELECT v.site_rva, v.caller_rva, v.slot_offset, v.slot_index, v.confidence,
-               v.narrowed_class, v.candidates_json,
+               v.narrowed_class, v.candidate_count, {trunc_expr} AS candidates_truncated,
+               v.candidates_json,
                COALESCE(f.display_name, printf('sub_%x', v.caller_rva)) AS caller_name
         FROM vcall_resolutions v
         LEFT JOIN functions f ON f.primary_rva = v.caller_rva
         ORDER BY v.caller_rva, v.site_rva
         """
     ).fetchall()
+    slots_by_index: dict[int, set[str]] = {}
+    for vs in vtable_slots:
+        slots_by_index.setdefault(vs["slot_index"], set()).add(vs["class_name"])
+    hierarchy_cache: dict[str, set[str]] = {}
+
     vcall_callers: list[dict[str, Any]] = []
     for r in vcall_rows:
         cands = json.loads(r["candidates_json"])
@@ -1039,6 +1079,25 @@ def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
             for c in cands
             if int(c.get("resolved_target_rva", -1)) == target_rva or int(c.get("func_rva", -1)) == target_rva
         })
+        if not matched_classes and bool(r["candidates_truncated"]):
+            slot_classes = slots_by_index.get(int(r["slot_index"]))
+            if slot_classes:
+                conf = str(r["confidence"])
+                if conf == "SlotWide":
+                    matched_classes = sorted(slot_classes)
+                elif conf == "HierarchyNarrowed" and r["narrowed_class"]:
+                    root_cls = str(r["narrowed_class"])
+                    allowed = hierarchy_cache.get(root_cls)
+                    if allowed is None:
+                        cls_row = conn.execute(
+                            "SELECT derived_classes_json FROM classes WHERE demangled_name = ?",
+                            (root_cls,),
+                        ).fetchone()
+                        allowed = {root_cls}
+                        if cls_row is not None:
+                            allowed.update(str(d) for d in json.loads(cls_row["derived_classes_json"]))
+                        hierarchy_cache[root_cls] = allowed
+                    matched_classes = sorted(slot_classes & allowed)
         if matched_classes:
             vcall_callers.append({
                 "caller_rva": int(r["caller_rva"]),
@@ -1050,6 +1109,8 @@ def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
                 "slot_index": int(r["slot_index"]),
                 "confidence": str(r["confidence"]),
                 "narrowed_class": r["narrowed_class"],
+                "candidate_count": int(r["candidate_count"]),
+                "candidates_truncated": bool(r["candidates_truncated"]),
                 "matched_classes": matched_classes,
             })
 
@@ -1126,10 +1187,16 @@ def query_callees(conn: sqlite3.Connection, target_spec: str, depth: int = 1) ->
         for r in ind_rows
     ]
 
+    has_trunc_col = any(
+        row["name"] == "candidates_truncated"
+        for row in conn.execute("PRAGMA table_info(vcall_resolutions)").fetchall()
+    )
+    trunc_expr = "candidates_truncated" if has_trunc_col else "0"
     vcall_rows = conn.execute(
-        """
+        f"""
         SELECT site_rva, slot_offset, slot_index, base_reg, is_tail,
-               confidence, narrowed_class, candidate_count, candidates_json
+               confidence, narrowed_class, candidate_count,
+               {trunc_expr} AS candidates_truncated, candidates_json
         FROM vcall_resolutions
         WHERE caller_rva = ?
         ORDER BY site_rva
@@ -1147,6 +1214,7 @@ def query_callees(conn: sqlite3.Connection, target_spec: str, depth: int = 1) ->
             "confidence": str(r["confidence"]),
             "narrowed_class": r["narrowed_class"],
             "candidate_count": int(r["candidate_count"]),
+            "candidates_truncated": bool(r["candidates_truncated"]),
             "candidates": [
                 {
                     "class_name": str(c.get("class_name", "")),
@@ -1557,18 +1625,32 @@ def _cmd_callees(args: argparse.Namespace) -> int:
         )
     if data["vcall_resolutions"]:
         print(f"\nVcall Resolutions ({len(data['vcall_resolutions'])}):")
+        vcall_rows_fmt: list[list[str]] = []
+        for vc in data["vcall_resolutions"]:
+            listed = [f"{c['class_name']}->{c['target_name']}" for c in vc["candidates"][:4]]
+            total = int(vc.get("candidate_count", len(vc["candidates"])))
+            if vc.get("candidates_truncated"):
+                if not listed:
+                    cand_text = f"({total} candidates omitted)"
+                else:
+                    omitted = max(0, total - len(listed))
+                    cand_text = ", ".join(listed) + f" (+{omitted} more, {total} total)"
+            elif len(vc["candidates"]) > 4:
+                cand_text = ", ".join(listed) + f" (+{len(vc['candidates']) - 4} more)"
+            elif not listed:
+                cand_text = "(0 candidates)"
+            else:
+                cand_text = ", ".join(listed)
+            vcall_rows_fmt.append([
+                vc["site_rva_hex"],
+                f"{vc['slot_index']} (+0x{vc['slot_offset']:x})",
+                vc["confidence"],
+                vc["narrowed_class"] or "-",
+                cand_text,
+            ])
         _print_table(
             ["Site RVA", "Slot", "Confidence", "Narrowed", "Candidates"],
-            [
-                [
-                    vc["site_rva_hex"],
-                    f"{vc['slot_index']} (+0x{vc['slot_offset']:x})",
-                    vc["confidence"],
-                    vc["narrowed_class"] or "-",
-                    ", ".join(f"{c['class_name']}->{c['target_name']}" for c in vc["candidates"][:4]),
-                ]
-                for vc in data["vcall_resolutions"]
-            ],
+            vcall_rows_fmt,
         )
     return 0
 

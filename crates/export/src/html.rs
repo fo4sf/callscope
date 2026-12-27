@@ -762,24 +762,40 @@ const HTML_SCRIPT: &str = r###"(function () {
         vtablesHtml;
     }
 
-    const vcallRows = (DATA.vcall_resolutions || []).filter(vc => {
+    const vcallAll = DATA.vcall_resolutions || [];
+    const vcallRows = vcallAll.filter(vc => {
       if (!q) return true;
       const hay = (nameOf(vc.caller_rva) + " " + hex(vc.site_rva) + " " + (vc.narrowed_class || "") + " " + (vc.candidates || []).map(c => c.class_name).join(" ")).toLowerCase();
       return hay.includes(q);
-    }).map(vc =>
-      '<tr><td>' + fnLink(vc.caller_rva) + '</td>' +
-      '<td class="mono">' + hex(vc.site_rva) + '</td>' +
-      '<td class="mono">slot ' + vc.slot_index + ' (+' + hex(vc.slot_offset) + ')</td>' +
-      '<td><span class="badge ' + (vc.confidence === 'ExactLocal' ? 'b-safe' : (vc.confidence === 'HierarchyNarrowed' ? 'b-info' : 'b-caution')) + '">' + esc(vc.confidence) + '</span>' + (vc.narrowed_class ? ' ' + esc(vc.narrowed_class) : '') + '</td>' +
-      '<td>' + (vc.candidates || []).map(c => esc(c.class_name) + ' &rarr; ' + fnLink(c.resolved_target_rva)).join('<br>') + '</td></tr>'
-    ).join("");
+    }).map(vc => {
+      const cands = vc.candidates || [];
+      const total = Math.max(vc.total_candidate_count || 0, cands.length);
+      let candHtml = cands.map(c => esc(c.class_name) + ' &rarr; ' + fnLink(c.resolved_target_rva)).join('<br>');
+      if (vc.candidates_truncated) {
+        if (cands.length === 0) {
+          candHtml = '<span class="badge b-caution">truncated</span> ' + total + ' candidates omitted';
+        } else {
+          candHtml += '<br><span class="badge b-caution">+' + (total - cands.length) + ' more (' + total + ' total)</span>';
+        }
+      } else if (total === 0) {
+        candHtml = '<span style="color:var(--muted)">no RTTI slot match (0 candidates)</span>';
+      }
+      return '<tr><td>' + fnLink(vc.caller_rva) + '</td>' +
+        '<td class="mono">' + hex(vc.site_rva) + '</td>' +
+        '<td class="mono">slot ' + vc.slot_index + ' (+' + hex(vc.slot_offset) + ')</td>' +
+        '<td><span class="badge ' + (vc.confidence === 'ExactLocal' ? 'b-safe' : (vc.confidence === 'HierarchyNarrowed' ? 'b-info' : 'b-caution')) + '">' + esc(vc.confidence) + '</span>' + (vc.narrowed_class ? ' ' + esc(vc.narrowed_class) : '') + '</td>' +
+        '<td>' + candHtml + '</td></tr>';
+    }).join("");
+
+    const matchedSiteCount = vcallAll.filter(vc => Math.max(vc.total_candidate_count || 0, (vc.candidates || []).length) > 0).length;
+    const truncatedSiteCount = vcallAll.filter(vc => !!vc.candidates_truncated).length;
 
     document.getElementById("panel-rtti").innerHTML =
       '<div class="split">' +
         '<div class="card"><div class="card-header">Class Inheritance Tree</div><div class="card-body">' + treeHtml + '</div></div>' +
         '<div>' + detailHtml + '</div>' +
       '</div>' +
-      '<div class="card"><div class="card-header">Resolved Virtual Call Sites (' + (DATA.vcall_resolutions || []).length + ')</div>' +
+      '<div class="card"><div class="card-header">Virtual Call Sites (' + vcallAll.length + ' detected, ' + matchedSiteCount + ' with RTTI targets' + (truncatedSiteCount ? ', ' + truncatedSiteCount + ' truncated' : '') + ')</div>' +
         '<div class="table-scroll"><table><thead><tr><th>Caller</th><th>Site RVA</th><th>Slot</th><th>Confidence</th><th>Candidate Targets</th></tr></thead><tbody>' +
         (vcallRows || '<tr><td colspan="5" style="color:var(--muted);text-align:center;padding:18px">No virtual calls matched.</td></tr>') +
         '</tbody></table></div></div>';

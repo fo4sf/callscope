@@ -718,20 +718,70 @@ pub fn merge_trace(
         }
 
         let key = (caller_rva, site_rva, callee_rva);
-        let entry = edge_map.entry(key).or_insert_with(|| MergedEdge {
-            caller_rva,
-            site_rva,
-            callee_rva,
-            provenance: EdgeProvenance::DynamicOnly,
-            static_kind: None,
-            indirect_kind: static_indirect.map(|s| s.kind),
-            import: None,
-            dynamic_count: 0,
-            dynamic_kinds: Vec::new(),
-            static_rtti_classes: Vec::new(),
-            runtime_rtti_classes: Vec::new(),
-            unresolved_col_rvas: Vec::new(),
-            notes: Vec::new(),
+        let entry = edge_map.entry(key).or_insert_with(|| {
+            // For truncated (>32 candidate) vcall sites we deliberately omit seeding all
+            // untraced Cartesian pairs in `edge_map`; instead verify each observed dynamic edge
+            // directly against RTTI in O(1)/O(H) so known static targets stay `StaticAndDynamic`.
+            if let Some(vc) = rtti.vcall_at(site_rva) {
+                if vc.candidates_truncated && rtti.vcall_matches_target(vc, callee_rva) {
+                    let mut matched_classes: Vec<String> = rtti
+                        .vtables_containing_func(callee_rva)
+                        .into_iter()
+                        .filter(|s| s.slot_index == vc.slot_index)
+                        .filter(|s| {
+                            if vc.confidence != rtti::VcallConfidence::HierarchyNarrowed {
+                                return true;
+                            }
+                            let Some(root_name) = vc.narrowed_class.as_deref() else {
+                                return true;
+                            };
+                            let Some(root) = rtti.class_by_name(root_name) else {
+                                return true;
+                            };
+                            s.mangled_class_name == root.mangled_name
+                                || rtti.class_by_name(&s.mangled_class_name).is_some_and(|c| {
+                                    c.bases
+                                        .iter()
+                                        .skip(1)
+                                        .any(|b| b.mangled_name == root.mangled_name)
+                                })
+                        })
+                        .map(|s| s.class_name)
+                        .collect();
+                    matched_classes.sort();
+                    matched_classes.dedup();
+                    return MergedEdge {
+                        caller_rva,
+                        site_rva,
+                        callee_rva,
+                        provenance: EdgeProvenance::StaticAndDynamic,
+                        static_kind: Some(EdgeProvenance::StaticVtableResolved),
+                        indirect_kind: Some(IndirectKind::VtableSlot),
+                        import: None,
+                        dynamic_count: 0,
+                        dynamic_kinds: Vec::new(),
+                        static_rtti_classes: matched_classes,
+                        runtime_rtti_classes: Vec::new(),
+                        unresolved_col_rvas: Vec::new(),
+                        notes: Vec::new(),
+                    };
+                }
+            }
+            MergedEdge {
+                caller_rva,
+                site_rva,
+                callee_rva,
+                provenance: EdgeProvenance::DynamicOnly,
+                static_kind: None,
+                indirect_kind: static_indirect.map(|s| s.kind),
+                import: None,
+                dynamic_count: 0,
+                dynamic_kinds: Vec::new(),
+                static_rtti_classes: Vec::new(),
+                runtime_rtti_classes: Vec::new(),
+                unresolved_col_rvas: Vec::new(),
+                notes: Vec::new(),
+            }
         });
 
         if entry.static_kind.is_some() {
@@ -839,7 +889,7 @@ pub fn merge_trace(
             site_rva,
             static_indirect_kind: static_site.map(|s| s.kind),
             static_slot_offset: static_site.and_then(|s| s.slot_offset),
-            static_candidate_count: static_vcall.map_or(0, |vc| vc.candidates.len()),
+            static_candidate_count: static_vcall.map_or(0, |vc| vc.candidate_count()),
             total_dynamic_count,
             observed_targets,
         });

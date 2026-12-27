@@ -670,12 +670,15 @@ fn cmd_info(args: &InfoArgs, global: &GlobalOpts) -> Result<CommandOutcome, Stri
 
     let max_exec_entropy = ctx.pe.max_exec_entropy();
     let mut warnings = ctx.pe.detect_packing_warnings();
+    let total_call_sites = graph_sum
+        .call_edge_count
+        .saturating_add(graph_sum.indirect_call_count);
     if graph_sum.function_count >= 1000
-        && graph_sum.call_edge_count.saturating_mul(10) < graph_sum.function_count
+        && total_call_sites.saturating_mul(10) < graph_sum.function_count
     {
         warnings.push(format!(
-            "unusually sparse call graph ({} call edges across {} functions); executable code may be encrypted, packed, or obfuscated",
-            graph_sum.call_edge_count, graph_sum.function_count
+            "unusually sparse call graph ({} direct/import edges, {} indirect calls across {} functions); executable code may be encrypted, packed, or obfuscated",
+            graph_sum.call_edge_count, graph_sum.indirect_call_count, graph_sum.function_count
         ));
     }
     for w in &warnings {
@@ -794,8 +797,12 @@ fn cmd_info(args: &InfoArgs, global: &GlobalOpts) -> Result<CommandOutcome, Stri
         &mut out,
         "Virtual Calls",
         format!(
-            "{} (ExactLocal: {}, Hierarchy: {}, SlotWide: {})",
+            "{} detected ({} with RTTI targets [unique: {}, multi: {}], {} empty; ExactLocal: {}, Hierarchy: {}, SlotWide: {})",
             rtti_sum.vcall_count,
+            rtti_sum.resolved_vcall_count,
+            rtti_sum.unique_target_vcall_count,
+            rtti_sum.multi_target_vcall_count,
+            rtti_sum.unresolved_empty_vcall_count,
             rtti_sum.exact_local_vcall_count,
             rtti_sum.hierarchy_narrowed_vcall_count,
             rtti_sum.slot_wide_vcall_count
@@ -2371,15 +2378,15 @@ fn cmd_vcall(args: &VcallArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
         .rtti
         .vcall_resolutions
         .iter()
-        .filter(|vc| {
+        .filter_map(|vc| {
             if let Some(off) = slot_offset_filter {
                 if vc.slot_offset != off {
-                    return false;
+                    return None;
                 }
             }
             if let Some(fn_rva) = func_filter {
                 if vc.caller_rva != fn_rva {
-                    return false;
+                    return None;
                 }
             }
             if let Some(pat) = &class_lower {
@@ -2387,21 +2394,49 @@ fn cmd_vcall(args: &VcallArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
                     .narrowed_class
                     .as_deref()
                     .is_some_and(|n| n.to_ascii_lowercase().contains(pat));
-                let cand_hit = vc.candidates.iter().any(|c| {
-                    c.class_name.to_ascii_lowercase().contains(pat)
-                        || c.mangled_class_name.to_ascii_lowercase().contains(pat)
-                }) || (vc.candidates_truncated
-                    && ctx.rtti.vcall_candidates(vc).iter().any(|c| {
+                if !vc.candidates_truncated {
+                    let cand_hit = vc.candidates.iter().any(|c| {
                         c.class_name.to_ascii_lowercase().contains(pat)
                             || c.mangled_class_name.to_ascii_lowercase().contains(pat)
-                    }));
-                if !narrowed_hit && !cand_hit {
-                    return false;
+                    });
+                    if !narrowed_hit && !cand_hit {
+                        return None;
+                    }
+                    return Some(vc.clone());
                 }
+                let matched: Vec<_> = ctx
+                    .rtti
+                    .vcall_candidates(vc)
+                    .into_iter()
+                    .filter(|c| {
+                        c.class_name.to_ascii_lowercase().contains(pat)
+                            || c.mangled_class_name.to_ascii_lowercase().contains(pat)
+                    })
+                    .collect();
+                if !narrowed_hit && matched.is_empty() {
+                    return None;
+                }
+                let mut out_vc = vc.clone();
+                if !matched.is_empty() {
+                    let total = out_vc.candidate_count().max(matched.len());
+                    out_vc.total_candidate_count = total;
+                    out_vc.candidates = matched;
+                    out_vc.candidates_truncated = out_vc.candidates.len() < total;
+                }
+                return Some(out_vc);
             }
-            true
+            if func_filter.is_some() && vc.candidates_truncated && vc.candidates.is_empty() {
+                let mut out_vc = vc.clone();
+                let mut expanded = ctx.rtti.vcall_candidates(vc);
+                let total = out_vc.candidate_count().max(expanded.len());
+                expanded.truncate(256);
+                out_vc.total_candidate_count = total;
+                out_vc.candidates = expanded;
+                out_vc.candidates_truncated = out_vc.candidates.len() < total;
+                return Some(out_vc);
+            }
+            Some(vc.clone())
         })
-        .cloned()
         .collect();
 
     let payload = VcallOutput {

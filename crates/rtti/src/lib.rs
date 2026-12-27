@@ -411,6 +411,10 @@ impl VcallResolution {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Compact serializable summary statistics for an [`RttiIndex`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RttiSummary {
@@ -425,7 +429,23 @@ pub struct RttiSummary {
     pub vi_class_count: usize,
     pub ctor_count: usize,
     pub dtor_count: usize,
+    /// True if intra-function virtual call resolution ran during this scan.
+    /// `false` when scanned via [`RttiIndex::scan_without_vcalls`].
+    #[serde(default = "default_true")]
+    pub vcalls_analyzed: bool,
     pub vcall_count: usize,
+    /// Virtual call sites matching at least one RTTI candidate (`candidate_count() > 0`).
+    #[serde(default)]
+    pub resolved_vcall_count: usize,
+    /// Virtual call sites detected in code whose slot matched zero RTTI candidates.
+    #[serde(default)]
+    pub unresolved_empty_vcall_count: usize,
+    /// Virtual call sites resolving to a single candidate (`candidate_count() == 1`).
+    #[serde(default)]
+    pub unique_target_vcall_count: usize,
+    /// Virtual call sites matching multiple candidates (`candidate_count() > 1`).
+    #[serde(default)]
+    pub multi_target_vcall_count: usize,
     pub exact_local_vcall_count: usize,
     pub hierarchy_narrowed_vcall_count: usize,
     pub slot_wide_vcall_count: usize,
@@ -437,6 +457,8 @@ struct RttiIndexSerialized {
     classes: Vec<ClassInfo>,
     vtables: Vec<VtableInfo>,
     vcall_resolutions: Vec<VcallResolution>,
+    #[serde(default = "default_true")]
+    vcalls_analyzed: bool,
 }
 
 /// Complete recovered MSVC x64 RTTI class hierarchy, vtable directory, adjusting-thunk map,
@@ -450,6 +472,9 @@ pub struct RttiIndex {
     pub vtables: Vec<VtableInfo>,
     /// All resolved [`graph::IndirectKind::VtableSlot`] call sites sorted by `(caller_rva, site_rva)`.
     pub vcall_resolutions: Vec<VcallResolution>,
+    /// True if virtual call resolution ran during scanning (`false` for [`RttiIndex::scan_without_vcalls`]).
+    #[serde(default = "default_true")]
+    pub vcalls_analyzed: bool,
 
     #[serde(skip)]
     class_by_demangled: StrMap<usize>,
@@ -477,6 +502,7 @@ impl PartialEq for RttiIndex {
         self.classes == other.classes
             && self.vtables == other.vtables
             && self.vcall_resolutions == other.vcall_resolutions
+            && self.vcalls_analyzed == other.vcalls_analyzed
     }
 }
 
@@ -488,6 +514,7 @@ impl From<RttiIndexSerialized> for RttiIndex {
             classes: raw.classes,
             vtables: raw.vtables,
             vcall_resolutions: raw.vcall_resolutions,
+            vcalls_analyzed: raw.vcalls_analyzed,
             class_by_demangled: new_str_map(0),
             class_by_mangled: new_str_map(0),
             vtable_by_rva: new_u32_map(0),
@@ -537,6 +564,7 @@ impl RttiIndex {
             classes,
             vtables,
             vcall_resolutions,
+            vcalls_analyzed: opts.resolve_vcalls,
             class_by_demangled: new_str_map(0),
             class_by_mangled: new_str_map(0),
             vtable_by_rva: new_u32_map(0),
@@ -665,21 +693,31 @@ impl RttiIndex {
             .count();
         let ctor_count: usize = self.classes.iter().map(|c| c.ctors.len()).sum();
         let dtor_count: usize = self.classes.iter().map(|c| c.dtors.len()).sum();
-        let exact_local_vcall_count = self
-            .vcall_resolutions
-            .iter()
-            .filter(|v| v.confidence == VcallConfidence::ExactLocal)
-            .count();
-        let hierarchy_narrowed_vcall_count = self
-            .vcall_resolutions
-            .iter()
-            .filter(|v| v.confidence == VcallConfidence::HierarchyNarrowed)
-            .count();
-        let slot_wide_vcall_count = self
-            .vcall_resolutions
-            .iter()
-            .filter(|v| v.confidence == VcallConfidence::SlotWide)
-            .count();
+        let mut resolved_vcall_count = 0usize;
+        let mut unresolved_empty_vcall_count = 0usize;
+        let mut unique_target_vcall_count = 0usize;
+        let mut multi_target_vcall_count = 0usize;
+        let mut exact_local_vcall_count = 0usize;
+        let mut hierarchy_narrowed_vcall_count = 0usize;
+        let mut slot_wide_vcall_count = 0usize;
+        for v in &self.vcall_resolutions {
+            match v.candidate_count() {
+                0 => unresolved_empty_vcall_count += 1,
+                1 => {
+                    resolved_vcall_count += 1;
+                    unique_target_vcall_count += 1;
+                }
+                _ => {
+                    resolved_vcall_count += 1;
+                    multi_target_vcall_count += 1;
+                }
+            }
+            match v.confidence {
+                VcallConfidence::ExactLocal => exact_local_vcall_count += 1,
+                VcallConfidence::HierarchyNarrowed => hierarchy_narrowed_vcall_count += 1,
+                VcallConfidence::SlotWide => slot_wide_vcall_count += 1,
+            }
+        }
 
         RttiSummary {
             class_count: self.classes.len(),
@@ -693,7 +731,12 @@ impl RttiIndex {
             vi_class_count,
             ctor_count,
             dtor_count,
+            vcalls_analyzed: self.vcalls_analyzed,
             vcall_count: self.vcall_resolutions.len(),
+            resolved_vcall_count,
+            unresolved_empty_vcall_count,
+            unique_target_vcall_count,
+            multi_target_vcall_count,
             exact_local_vcall_count,
             hierarchy_narrowed_vcall_count,
             slot_wide_vcall_count,
@@ -1541,6 +1584,8 @@ mod tests {
         assert_eq!(rtti_no_vc.classes.len(), 3);
         assert_eq!(rtti_no_vc.vtables.len(), 3);
         assert!(rtti_no_vc.vcall_resolutions.is_empty());
+        assert!(!rtti_no_vc.vcalls_analyzed);
+        assert!(!rtti_no_vc.summary().vcalls_analyzed);
 
         // 2. Bounded scan (`max_inline_candidates = 2`) truncates the 3-candidate SlotWide site
         //    without allocating inline clones, while preserving exact count and O(1) lookup.
@@ -1552,6 +1597,14 @@ mod tests {
                 max_inline_candidates: 2,
             },
         );
+        let sum_capped = rtti_capped.summary();
+        assert!(rtti_capped.vcalls_analyzed);
+        assert!(sum_capped.vcalls_analyzed);
+        assert_eq!(sum_capped.vcall_count, 1);
+        assert_eq!(sum_capped.resolved_vcall_count, 1);
+        assert_eq!(sum_capped.multi_target_vcall_count, 1);
+        assert_eq!(sum_capped.unique_target_vcall_count, 0);
+        assert_eq!(sum_capped.unresolved_empty_vcall_count, 0);
         let vc = rtti_capped.vcall_at(0x1043).expect("SlotWide vcall");
         assert_eq!(vc.confidence, VcallConfidence::SlotWide);
         assert!(vc.candidates_truncated);

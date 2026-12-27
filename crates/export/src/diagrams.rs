@@ -85,6 +85,7 @@ impl DiagramOptions {
 enum NodeKey {
     Function(u32),
     Import(u32),
+    VcallOmitted(u32, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -142,6 +143,8 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
     }
 
     let mut import_labels: FastMap<u32, String, RandomState> =
+        FastMap::with_hasher(RandomState::new());
+    let mut vcall_omitted_labels: FastMap<(u32, usize), String, RandomState> =
         FastMap::with_hasher(RandomState::new());
     let mut edge_map: IndexMap<(NodeKey, NodeKey, DiagramEdgeKind), DiagramEdge> = IndexMap::new();
 
@@ -210,6 +213,34 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
                         on_crash_stack,
                     });
             }
+            if vc.candidates_truncated {
+                let total = vc.candidate_count();
+                let omitted = total.saturating_sub(vc.candidates.len());
+                if omitted > 0 {
+                    let to = NodeKey::VcallOmitted(vc.caller_rva, vc.slot_index);
+                    let label = if vc.candidates.is_empty() {
+                        format!(
+                            "vcall slot #{}\n({total} candidates omitted)",
+                            vc.slot_index
+                        )
+                    } else {
+                        format!(
+                            "vcall slot #{}\n(+{omitted} omitted / {total} total)",
+                            vc.slot_index
+                        )
+                    };
+                    vcall_omitted_labels
+                        .entry((vc.caller_rva, vc.slot_index))
+                        .or_insert(label);
+                    edge_map.entry((from, to, kind)).or_insert(DiagramEdge {
+                        from,
+                        to,
+                        kind,
+                        dynamic_count: 0,
+                        on_crash_stack: false,
+                    });
+                }
+            }
         }
     }
 
@@ -262,12 +293,25 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
                             }
                         }
                         if !matched_existing {
+                            let fallback_kind = if me.static_kind
+                                == Some(EdgeProvenance::StaticVtableResolved)
+                            {
+                                bundle
+                                    .vcall_resolutions
+                                    .iter()
+                                    .find(|vc| vc.site_rva == me.site_rva)
+                                    .map_or(DiagramEdgeKind::DynamicOnly, |vc| {
+                                        DiagramEdgeKind::VtableSlot(vc.slot_index)
+                                    })
+                            } else {
+                                DiagramEdgeKind::DynamicOnly
+                            };
                             let on_crash_stack = matches!(
                                 to,
                                 NodeKey::Function(c) if crash_edges.contains(&(me.caller_rva, c))
                             );
                             edge_map
-                                .entry((from, to, DiagramEdgeKind::DynamicOnly))
+                                .entry((from, to, fallback_kind))
                                 .and_modify(|existing| {
                                     existing.dynamic_count =
                                         existing.dynamic_count.saturating_add(me.dynamic_count);
@@ -276,7 +320,7 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
                                 .or_insert(DiagramEdge {
                                     from,
                                     to,
-                                    kind: DiagramEdgeKind::DynamicOnly,
+                                    kind: fallback_kind,
                                     dynamic_count: me.dynamic_count,
                                     on_crash_stack,
                                 });
@@ -302,7 +346,17 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
             incoming.entry(e.to).or_default().push(e.from);
         }
 
-        let root = NodeKey::Function(root_rva);
+        let is_func = bundle.functions.iter().any(|f| f.primary_rva == root_rva)
+            || outgoing.contains_key(&NodeKey::Function(root_rva))
+            || incoming.contains_key(&NodeKey::Function(root_rva));
+        let is_import = import_labels.contains_key(&root_rva)
+            || outgoing.contains_key(&NodeKey::Import(root_rva))
+            || incoming.contains_key(&NodeKey::Import(root_rva));
+        let root = if !is_func && is_import {
+            NodeKey::Import(root_rva)
+        } else {
+            NodeKey::Function(root_rva)
+        };
         let mut queue: VecDeque<(NodeKey, usize)> = VecDeque::new();
         if max_nodes > 0 {
             selected_nodes.insert(root);
@@ -361,6 +415,10 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
                 .get(&iat_rva)
                 .cloned()
                 .unwrap_or_else(|| bundle.display_name(iat_rva)),
+            NodeKey::VcallOmitted(caller_rva, slot_index) => vcall_omitted_labels
+                .get(&(caller_rva, slot_index))
+                .cloned()
+                .unwrap_or_else(|| format!("vcall slot #{slot_index} (omitted)")),
         };
         nodes.insert(*key, label);
     }
@@ -382,6 +440,7 @@ fn dot_node_id(key: NodeKey) -> String {
     match key {
         NodeKey::Function(rva) => format!("fn_{rva:x}"),
         NodeKey::Import(rva) => format!("imp_{rva:x}"),
+        NodeKey::VcallOmitted(rva, slot) => format!("vcall_omit_{rva:x}_{slot}"),
     }
 }
 
@@ -389,6 +448,7 @@ fn mermaid_node_id(key: NodeKey) -> String {
     match key {
         NodeKey::Function(rva) => format!("n_{rva:x}"),
         NodeKey::Import(rva) => format!("imp_{rva:x}"),
+        NodeKey::VcallOmitted(rva, slot) => format!("vcall_omit_{rva:x}_{slot}"),
     }
 }
 
@@ -449,10 +509,26 @@ pub fn export_dot(bundle: &CallMapBundle, opts: &DiagramOptions) -> String {
     for (&key, label) in &diag.nodes {
         let id = dot_node_id(key);
         match key {
-            NodeKey::Import(_) => {
+            NodeKey::Import(iat_rva) => {
+                let is_root = opts.root_rva == Some(iat_rva);
+                if is_root {
+                    let _ = writeln!(
+                        out,
+                        "  {id} [label=\"{}\", shape=box, style=\"filled,bold\", fillcolor=\"#0c4a6e\", color=\"#60a5fa\", penwidth=2.2, fontcolor=\"#e0f2fe\"];",
+                        escape_dot(label)
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  {id} [label=\"{}\", shape=box, style=\"filled\", fillcolor=\"#0c4a6e\", color=\"#38bdf8\", fontcolor=\"#e0f2fe\"];",
+                        escape_dot(label)
+                    );
+                }
+            }
+            NodeKey::VcallOmitted(_, _) => {
                 let _ = writeln!(
                     out,
-                    "  {id} [label=\"{}\", shape=box, style=\"filled\", fillcolor=\"#0c4a6e\", color=\"#38bdf8\", fontcolor=\"#e0f2fe\"];",
+                    "  {id} [label=\"{}\", shape=box, style=\"dashed,filled\", fillcolor=\"#2e1065\", color=\"#a78bfa\", fontcolor=\"#ede9fe\"];",
                     escape_dot(label)
                 );
             }
@@ -580,15 +656,24 @@ pub fn export_mermaid_calls(bundle: &CallMapBundle, opts: &DiagramOptions) -> St
 
     let mut crash_ids: Vec<String> = Vec::new();
     let mut import_ids: Vec<String> = Vec::new();
+    let mut vcall_omit_ids: Vec<String> = Vec::new();
     let mut root_ids: Vec<String> = Vec::new();
 
     for (&key, label) in &diag.nodes {
         let id = mermaid_node_id(key);
         let safe_label = escape_mermaid_label(label);
         match key {
-            NodeKey::Import(_) => {
+            NodeKey::Import(iat_rva) => {
                 let _ = writeln!(out, "    {id}[\"{safe_label}\"]");
-                import_ids.push(id);
+                if opts.root_rva == Some(iat_rva) {
+                    root_ids.push(id);
+                } else {
+                    import_ids.push(id);
+                }
+            }
+            NodeKey::VcallOmitted(_, _) => {
+                let _ = writeln!(out, "    {id}[\"{safe_label}\"]");
+                vcall_omit_ids.push(id);
             }
             NodeKey::Function(rva) => {
                 if let Some(indices) = diag.crash_frames.get(&rva) {
@@ -649,6 +734,12 @@ pub fn export_mermaid_calls(bundle: &CallMapBundle, opts: &DiagramOptions) -> St
             "    classDef imp fill:#0c4a6e,stroke:#38bdf8,stroke-width:1.5px,color:#e0f2fe\n",
         );
         let _ = writeln!(out, "    class {} imp", import_ids.join(","));
+    }
+    if !vcall_omit_ids.is_empty() {
+        out.push_str(
+            "    classDef vcall_omit fill:#2e1065,stroke:#a78bfa,stroke-dasharray: 4 2,color:#ede9fe\n",
+        );
+        let _ = writeln!(out, "    class {} vcall_omit", vcall_omit_ids.join(","));
     }
     if !root_ids.is_empty() {
         out.push_str(

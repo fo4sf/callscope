@@ -1370,13 +1370,90 @@ fn e2e_out_json_auto_mode_reloc_progress_and_info_entropy_fields() {
         .expect("--out *.json must produce valid JSON even without explicit --json");
     assert!(parsed["reloc"]["summary"]["matched_count"].as_u64().unwrap_or(0) > 0);
 
-    // 2. `info --json` exposes `max_exec_entropy` and `warnings` (empty on clean fixture).
+    // 2. `info --json` exposes `max_exec_entropy`, `warnings` (empty on clean fixture),
+    //    and `rtti.vcalls_analyzed == true`.
     let info_json = assert_json_ok(
         &run_cli(["info", v1.to_str().unwrap(), "--json"]),
         "info entropy json",
     );
     assert!(info_json["max_exec_entropy"].is_f64());
     assert!(info_json["warnings"].as_array().is_some_and(Vec::is_empty));
+    assert_eq!(info_json["rtti"]["vcalls_analyzed"].as_bool(), Some(true));
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_v014_import_root_tsv_commas_and_vcalls_analyzed_flag() {
+    let v1 = fixture("fixture_v1.dll");
+    let dir = temp_dir("v014_regressions");
+
+    // 1. `rtti --json` skips vcall resolution and explicitly flags `summary.vcalls_analyzed == false`.
+    let rtti_json = assert_json_ok(
+        &run_cli(["rtti", v1.to_str().unwrap(), "--json"]),
+        "rtti vcalls_analyzed json",
+    );
+    assert_eq!(rtti_json["summary"]["vcalls_analyzed"].as_bool(), Some(false));
+
+    // 2. Import-rooted neighborhood diagrams (`--root synthetic_host.dll!host_trace_sink --depth 1`)
+    //    must include all 3 direct callers in both DOT and Mermaid outputs.
+    let dot_path = dir.join("import_root.dot");
+    let mmd_path = dir.join("import_root.mmd");
+    assert_json_ok(
+        &run_cli([
+            "export",
+            v1.to_str().unwrap(),
+            "--root",
+            "synthetic_host.dll!host_trace_sink",
+            "--depth",
+            "1",
+            "--dot",
+            dot_path.to_str().unwrap(),
+            "--mermaid-calls",
+            mmd_path.to_str().unwrap(),
+            "--json",
+        ]),
+        "export import-rooted diagrams",
+    );
+    let dot = fs::read_to_string(&dot_path).unwrap();
+    let mmd = fs::read_to_string(&mmd_path).unwrap();
+    assert_eq!(
+        dot.matches(" -> ").count(),
+        3,
+        "import-rooted DOT should contain 3 incoming caller edges, got:\n{dot}"
+    );
+    assert_eq!(
+        mmd.matches("-->").count(),
+        3,
+        "import-rooted Mermaid should contain 3 incoming caller edges, got:\n{mmd}"
+    );
+
+    // 3. TSV symbol tables containing commas (`Example(int, double)`, `Example<T, U>`) parse cleanly.
+    let callers_json = assert_json_ok(
+        &run_cli(["callers", v1.to_str().unwrap(), "entry_alpha", "--json"]),
+        "callers entry_alpha",
+    );
+    let target_rva = callers_json["target_rva"].as_u64().unwrap();
+    let tsv_path = dir.join("symbols.tsv");
+    for sym_name in ["Example(int)", "Example(int, double)", "Example<T, U>"] {
+        fs::write(&tsv_path, format!("rva\tname\n{target_rva}\t{sym_name}\n")).unwrap();
+        let funcs_json = assert_json_ok(
+            &run_cli([
+                "funcs",
+                v1.to_str().unwrap(),
+                "--symbols",
+                tsv_path.to_str().unwrap(),
+                "--filter",
+                "Example",
+                "--json",
+            ]),
+            &format!("funcs TSV {sym_name}"),
+        );
+        let funcs = funcs_json["functions"].as_array().unwrap();
+        assert_eq!(funcs.len(), 1);
+        assert_eq!(funcs[0]["name"].as_str(), Some(sym_name));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+

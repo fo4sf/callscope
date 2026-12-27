@@ -50,7 +50,14 @@ pub struct SafeStructureMetrics {
     pub icf_group_count: usize,
     pub masked_icf_group_count: usize,
     pub eh_function_count: usize,
+    /// Functions with a non-`None` unwind handler (`UNW_FLAG_UHANDLER`) without `UNW_FLAG_EHANDLER`.
+    #[serde(default)]
+    pub unwind_handler_only_count: usize,
     pub eh_kind_counts: BTreeMap<String, usize>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Symbolic summary of one secondary vtable belonging to a multi-inheritance class.
@@ -92,7 +99,17 @@ pub struct SafeRttiSummary {
     pub vi_class_count: usize,
     pub ctor_count: usize,
     pub dtor_count: usize,
+    #[serde(default = "default_true")]
+    pub vcalls_analyzed: bool,
     pub vcall_count: usize,
+    #[serde(default)]
+    pub resolved_vcall_count: usize,
+    #[serde(default)]
+    pub unresolved_empty_vcall_count: usize,
+    #[serde(default)]
+    pub unique_target_vcall_count: usize,
+    #[serde(default)]
+    pub multi_target_vcall_count: usize,
     pub exact_local_vcall_count: usize,
     pub hierarchy_narrowed_vcall_count: usize,
     pub slot_wide_vcall_count: usize,
@@ -362,10 +379,13 @@ impl SafeSummaryReport {
     /// Build a strictly clean-room [`SafeSummaryReport`] from a [`CallMapBundle`].
     pub fn from_bundle(bundle: &CallMapBundle) -> Self {
         let mut eh_function_count = 0usize;
+        let mut unwind_handler_only_count = 0usize;
         let mut eh_kind_counts: BTreeMap<String, usize> = BTreeMap::new();
         for f in &bundle.functions {
             if f.has_ehandler {
                 eh_function_count += 1;
+            } else if f.eh_kind != EhKind::None {
+                unwind_handler_only_count += 1;
             }
             if f.eh_kind != EhKind::None {
                 *eh_kind_counts
@@ -400,6 +420,7 @@ impl SafeSummaryReport {
             icf_group_count: bundle.graph_summary.icf_group_count,
             masked_icf_group_count: bundle.graph_summary.masked_icf_group_count,
             eh_function_count,
+            unwind_handler_only_count,
             eh_kind_counts,
         };
 
@@ -451,6 +472,39 @@ impl SafeSummaryReport {
             })
             .collect();
 
+        let (
+            resolved_vcall_count,
+            unresolved_empty_vcall_count,
+            unique_target_vcall_count,
+            multi_target_vcall_count,
+        ) = if !bundle.vcall_resolutions.is_empty() {
+            let mut resolved = 0usize;
+            let mut empty = 0usize;
+            let mut unique = 0usize;
+            let mut multi = 0usize;
+            for vc in &bundle.vcall_resolutions {
+                match vc.candidate_count() {
+                    0 => empty += 1,
+                    1 => {
+                        resolved += 1;
+                        unique += 1;
+                    }
+                    _ => {
+                        resolved += 1;
+                        multi += 1;
+                    }
+                }
+            }
+            (resolved, empty, unique, multi)
+        } else {
+            (
+                bundle.rtti_summary.resolved_vcall_count,
+                bundle.rtti_summary.unresolved_empty_vcall_count,
+                bundle.rtti_summary.unique_target_vcall_count,
+                bundle.rtti_summary.multi_target_vcall_count,
+            )
+        };
+
         let rtti = SafeRttiSummary {
             class_count: bundle.rtti_summary.class_count,
             vtable_count: bundle.rtti_summary.vtable_count,
@@ -463,7 +517,12 @@ impl SafeSummaryReport {
             vi_class_count: bundle.rtti_summary.vi_class_count,
             ctor_count: bundle.rtti_summary.ctor_count,
             dtor_count: bundle.rtti_summary.dtor_count,
+            vcalls_analyzed: bundle.rtti_summary.vcalls_analyzed,
             vcall_count: bundle.rtti_summary.vcall_count,
+            resolved_vcall_count,
+            unresolved_empty_vcall_count,
+            unique_target_vcall_count,
+            multi_target_vcall_count,
             exact_local_vcall_count: bundle.rtti_summary.exact_local_vcall_count,
             hierarchy_narrowed_vcall_count: bundle.rtti_summary.hierarchy_narrowed_vcall_count,
             slot_wide_vcall_count: bundle.rtti_summary.slot_wide_vcall_count,
@@ -797,11 +856,22 @@ impl SafeSummaryReport {
         let _ = writeln!(out, "| ICF Clusters (Exact) | {} |", s.icf_group_count);
         let _ = writeln!(out, "| ICF Clusters (Masked) | {} |", s.masked_icf_group_count);
         let _ = writeln!(out, "| String Literals | {} |", s.string_count);
-        let _ = writeln!(out, "| Exception-Handler Functions | {} |", s.eh_function_count);
+        let _ = writeln!(
+            out,
+            "| Exception-Handler Functions (EHANDLER) | {} |",
+            s.eh_function_count
+        );
+        if s.unwind_handler_only_count > 0 {
+            let _ = writeln!(
+                out,
+                "| Unwind-Only Handler Functions (UHANDLER) | {} |",
+                s.unwind_handler_only_count
+            );
+        }
         out.push('\n');
 
         if !s.eh_kind_counts.is_empty() {
-            out.push_str("### Exception Handler Distribution\n\n");
+            out.push_str("### Exception & Unwind Handler Distribution\n\n");
             for (kind, count) in &s.eh_kind_counts {
                 let _ = writeln!(out, "- `{kind}`: {count}");
             }
@@ -825,14 +895,22 @@ impl SafeSummaryReport {
             "- **Virtual Slots:** {} (Pure stubs: {}, Adjustor thunks: {})",
             r.total_slot_count, r.pure_stub_slot_count, r.adjustor_thunk_slot_count
         );
-        let _ = writeln!(
-            out,
-            "- **Resolved Virtual Call Sites:** {} (ExactLocal: {}, HierarchyNarrowed: {}, SlotWide: {})\n",
-            r.vcall_count,
-            r.exact_local_vcall_count,
-            r.hierarchy_narrowed_vcall_count,
-            r.slot_wide_vcall_count
-        );
+        if !r.vcalls_analyzed {
+            let _ = writeln!(out, "- **Virtual Call Sites:** not analyzed\n");
+        } else {
+            let _ = writeln!(
+                out,
+                "- **Virtual Call Sites (Detected):** {} (With RTTI targets: {} [unique: {}, multi: {}], Unmatched/empty: {}; ExactLocal: {}, HierarchyNarrowed: {}, SlotWide: {})\n",
+                r.vcall_count,
+                r.resolved_vcall_count,
+                r.unique_target_vcall_count,
+                r.multi_target_vcall_count,
+                r.unresolved_empty_vcall_count,
+                r.exact_local_vcall_count,
+                r.hierarchy_narrowed_vcall_count,
+                r.slot_wide_vcall_count
+            );
+        }
 
         if !r.classes.is_empty() {
             out.push_str(

@@ -286,13 +286,20 @@ impl SymbolTable {
         let mut count = 0usize;
         let mut saw_first = false;
         let mut name_first = false;
+        let mut file_delim: Option<char> = None;
 
         for (line_no, raw_line) in text.lines().enumerate() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let delim = if line.contains(',') { ',' } else { '\t' };
+            let delim = *file_delim.get_or_insert_with(|| {
+                if line.contains('\t') {
+                    '\t'
+                } else {
+                    ','
+                }
+            });
             let parts = split_csv_line(line, delim);
             if parts.len() < 2 {
                 continue;
@@ -438,3 +445,42 @@ fn split_csv_line(line: &str, delim: char) -> Vec<String> {
     fields.push(cur);
     fields
 }
+
+#[cfg(test)]
+mod tests {
+    use super::SymbolTable;
+
+    #[test]
+    fn tsv_symbols_preserve_commas_and_templates() {
+        let mut syms = SymbolTable::new(0x1_4000_0000);
+        let tsv = "\
+rva\tname
+4656\tExample(int)
+4672\tExample(int, double)
+4688\tExample<T, U>
+";
+        let loaded = syms.load_csv_str(tsv).expect("headered TSV should parse");
+        assert_eq!(loaded, 3);
+        assert_eq!(syms.name_at(4656), Some("Example(int)"));
+        assert_eq!(syms.name_at(4672), Some("Example(int, double)"));
+        assert_eq!(syms.name_at(4688), Some("Example<T, U>"));
+
+        let mut headerless = SymbolTable::new(0x1_4000_0000);
+        let loaded_hl = headerless
+            .load_csv_str("0x1230\tFoo::Bar<int, char>(int, double)\n")
+            .expect("headerless TSV with commas should parse");
+        assert_eq!(loaded_hl, 1);
+        assert_eq!(
+            headerless.name_at(0x1230),
+            Some("Foo::Bar<int, char>(int, double)")
+        );
+
+        let mut csv = SymbolTable::new(0x1_4000_0000);
+        let loaded_csv = csv
+            .load_csv_str("rva,name\n0x1240,\"Example(int, double)\"\n")
+            .expect("quoted CSV should still parse");
+        assert_eq!(loaded_csv, 1);
+        assert_eq!(csv.name_at(0x1240), Some("Example(int, double)"));
+    }
+}
+

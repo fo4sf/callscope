@@ -573,3 +573,74 @@ fn merges_fixture_v1_trace_resolves_indirect_and_rtti_vcalls_and_enables_fused_p
     );
     assert!(restored.resolved_site(invoke_site).is_some());
 }
+
+#[test]
+fn merges_truncated_vcall_site_as_static_and_dynamic_with_full_candidate_count() {
+    let root = workspace_root();
+    let pe = Pe64::open(root.join("fixtures/build/fixture_v1.dll")).expect("open fixture_v1.dll");
+    let graph = CallGraph::build(&pe);
+    let rtti = RttiIndex::scan_with_options(
+        &pe,
+        &graph,
+        rtti::RttiScanOptions {
+            resolve_vcalls: true,
+            max_inline_candidates: 1,
+        },
+    );
+
+    let vc = rtti
+        .vcall_resolutions
+        .iter()
+        .find(|v| v.candidates_truncated && v.candidate_count() > 1)
+        .expect("fixture_v1 should have at least one truncated vcall with cap=1");
+    let all_cands = rtti.vcall_candidates(vc);
+    let chosen = all_cands
+        .last()
+        .expect("truncated vcall should expand to full candidates");
+    assert!(
+        !vc.candidates
+            .iter()
+            .any(|c| c.resolved_target_rva == chosen.resolved_target_rva),
+        "chosen target should be outside inline candidates when truncated"
+    );
+
+    let trace_edges = vec![trace::TraceEdge {
+        schema: trace::TRACE_EDGE_SCHEMA_V1.to_string(),
+        caller_rva: vc.caller_rva,
+        callsite_rva: vc.site_rva,
+        callee_rva: chosen.resolved_target_rva,
+        kind: "virtual_call".to_string(),
+        count: 5,
+        rcx_col_rva: None,
+        note: None,
+    }];
+    let merged = merge_trace(&pe, &graph, &rtti, &trace_edges);
+
+    let observed = merged
+        .edges
+        .iter()
+        .find(|e| e.site_rva == vc.site_rva && e.callee_rva == chosen.resolved_target_rva)
+        .expect("observed edge for truncated vcall target");
+    assert_eq!(observed.provenance, EdgeProvenance::StaticAndDynamic);
+    assert_eq!(
+        observed.static_kind,
+        Some(EdgeProvenance::StaticVtableResolved)
+    );
+    assert!(
+        observed.static_rtti_classes.contains(&chosen.class_name),
+        "static_rtti_classes {:?} should include {}",
+        observed.static_rtti_classes,
+        chosen.class_name
+    );
+    assert!(
+        merged.newly_discovered_edges.is_empty(),
+        "known RTTI target behind truncated vcall must not be flagged DynamicOnly"
+    );
+
+    let site = merged
+        .resolved_site(vc.site_rva)
+        .expect("resolved indirect site summary");
+    assert_eq!(site.static_candidate_count, vc.candidate_count());
+    assert!(site.static_candidate_count > 1);
+}
+

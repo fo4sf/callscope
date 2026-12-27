@@ -84,7 +84,12 @@ mod tests {
                 vi_class_count: 0,
                 ctor_count: 0,
                 dtor_count: 0,
+                vcalls_analyzed: true,
                 vcall_count: 0,
+                resolved_vcall_count: 0,
+                unresolved_empty_vcall_count: 0,
+                unique_target_vcall_count: 0,
+                multi_target_vcall_count: 0,
                 exact_local_vcall_count: 0,
                 hierarchy_narrowed_vcall_count: 0,
                 slot_wide_vcall_count: 0,
@@ -598,4 +603,114 @@ mod tests {
         assert!(mmd.contains("Sim__EntityBase <|-- DerivedEntity"));
         assert!(mmd.contains("note for DerivedEntity \"MI:"));
     }
+
+    #[test]
+    fn import_root_truncated_vcall_and_safe_summary_breakdowns() {
+        let mut bundle = synthetic_bundle();
+        // 1. Import-rooted neighborhood around IAT RVA 0x3000 (`host.dll!trace_sink`)
+        //    must include incoming edge from `alpha_entry` (0x1000) in both DOT and Mermaid.
+        let imp_opts = DiagramOptions::neighborhood(0x3000, 1);
+        let imp_dot = export_dot(&bundle, &imp_opts);
+        let imp_mmd = export_mermaid_calls(&bundle, &imp_opts);
+        assert_eq!(imp_dot.matches(" -> ").count(), 1);
+        assert!(imp_dot.contains("fn_1000 -> imp_3000"));
+        assert_eq!(imp_mmd.matches("-->").count(), 1);
+        assert!(imp_mmd.contains("n_1000 -->|iat| imp_3000"));
+
+        // 2. Truncated vcall site + empty vcall site + unique vcall site + UHANDLER-only function.
+        bundle.functions[0].has_ehandler = true;
+        bundle.functions[0].eh_kind = EhKind::CxxFrameHandler4;
+        bundle.functions[1].has_ehandler = false;
+        bundle.functions[1].eh_kind = EhKind::CxxFrameHandler4; // UHANDLER-only
+
+        bundle.vcall_resolutions = vec![
+            rtti::VcallResolution {
+                caller_rva: 0x1000,
+                site_rva: 0x1010,
+                slot_offset: 0,
+                slot_index: 0,
+                base_reg: Some("rax".to_string()),
+                is_tail: false,
+                confidence: rtti::VcallConfidence::SlotWide,
+                narrowed_class: None,
+                candidates: Vec::new(),
+                total_candidate_count: 33,
+                candidates_truncated: true,
+            },
+            rtti::VcallResolution {
+                caller_rva: 0x1100,
+                site_rva: 0x1110,
+                slot_offset: 8,
+                slot_index: 1,
+                base_reg: Some("rax".to_string()),
+                is_tail: false,
+                confidence: rtti::VcallConfidence::SlotWide,
+                narrowed_class: None,
+                candidates: Vec::new(),
+                total_candidate_count: 0,
+                candidates_truncated: false,
+            },
+            rtti::VcallResolution {
+                caller_rva: 0x1100,
+                site_rva: 0x1120,
+                slot_offset: 16,
+                slot_index: 2,
+                base_reg: Some("rax".to_string()),
+                is_tail: false,
+                confidence: rtti::VcallConfidence::ExactLocal,
+                narrowed_class: Some("Widget".to_string()),
+                candidates: vec![rtti::VcallCandidate {
+                    class_name: "Widget".to_string(),
+                    mangled_class_name: ".?AVWidget@@".to_string(),
+                    vtable_rva: 0x2000,
+                    subobject_offset: 0,
+                    func_rva: 0x1200,
+                    resolved_target_rva: 0x1200,
+                    adjustor_delta: None,
+                }],
+                total_candidate_count: 1,
+                candidates_truncated: false,
+            },
+        ];
+        bundle.rtti_summary.vcall_count = 3;
+        bundle.rtti_summary.exact_local_vcall_count = 1;
+        bundle.rtti_summary.slot_wide_vcall_count = 2;
+
+        // DOT & Mermaid emit a summary node for the truncated 33-candidate site rather than dropping it.
+        let full_dot = export_dot(&bundle, &DiagramOptions::full());
+        let full_mmd = export_mermaid_calls(&bundle, &DiagramOptions::full());
+        assert!(full_dot.contains("vcall_omit_1000_0"));
+        assert!(full_dot.contains("33 candidates omitted"));
+        assert!(full_mmd.contains("vcall_omit_1000_0"));
+        assert!(full_mmd.contains("33 candidates omitted"));
+
+        // HTML explorer includes truncated-candidate rendering logic.
+        let html = export_html(&bundle);
+        assert!(html.contains("candidates omitted"));
+        assert!(html.contains("no RTTI slot match"));
+
+        // Clean-room summary separates EHANDLER vs UHANDLER-only and RTTI-matched vs empty vcalls.
+        let safe = SafeSummaryReport::from_bundle(&bundle);
+        assert_eq!(safe.structure.eh_function_count, 1);
+        assert_eq!(safe.structure.unwind_handler_only_count, 1);
+        assert_eq!(safe.structure.eh_kind_counts.get("CxxFrameHandler4"), Some(&2));
+        assert_eq!(safe.rtti.vcall_count, 3);
+        assert_eq!(safe.rtti.resolved_vcall_count, 2);
+        assert_eq!(safe.rtti.unique_target_vcall_count, 1);
+        assert_eq!(safe.rtti.multi_target_vcall_count, 1);
+        assert_eq!(safe.rtti.unresolved_empty_vcall_count, 1);
+
+        let md = safe.to_markdown();
+        assert!(md.contains("| Exception-Handler Functions (EHANDLER) | 1 |"));
+        assert!(md.contains("| Unwind-Only Handler Functions (UHANDLER) | 1 |"));
+        assert!(md.contains(
+            "Virtual Call Sites (Detected):** 3 (With RTTI targets: 2 [unique: 1, multi: 1], Unmatched/empty: 1;"
+        ));
+        assert!(
+            check_clean_room_leaks(&md).is_empty(),
+            "safe summary markdown leaked: {:?}",
+            check_clean_room_leaks(&md)
+        );
+    }
 }
+
