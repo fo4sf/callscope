@@ -5,6 +5,7 @@
 //! object. Every alias of an object therefore sees a vtable store, whichever register it used.
 //! Whatever cannot be proven is dropped, so a missing result means "unknown", never a guess.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -438,10 +439,10 @@ impl State {
         if self == other {
             return false;
         }
-        let mut a = self.clone();
-        let mut b = std::borrow::Cow::Borrowed(other);
+        let mut a = Cow::Borrowed(&*self);
+        let mut b = Cow::Borrowed(other);
         if a.sp != b.sp {
-            a.reset_stack(None);
+            a.to_mut().reset_stack(None);
             b.to_mut().reset_stack(None);
         }
         let merge_base = MERGE_FLAG | ((block as u64) << 33);
@@ -750,8 +751,8 @@ impl Dataflow<'_> {
         let block_at = |rva: u32| blocks.binary_search_by_key(&rva, |b| b.start).ok();
         let entry = block_at(func_rva)?;
 
-        let mut in_states: HashMap<usize, State> = HashMap::new();
-        in_states.insert(entry, entry_state);
+        let mut in_states: Vec<Option<Box<State>>> = vec![None; blocks.len()];
+        in_states[entry] = Some(Box::new(entry_state));
         // Lowest address first: predecessors usually come first, so states settle quickly.
         let mut worklist = BTreeSet::from([entry]);
         let mut decoded: Vec<(u32, Instruction)> = Vec::new();
@@ -780,7 +781,7 @@ impl Dataflow<'_> {
                 // Blocks without a known predecessor are `switch` cases or exception
                 // continuations. Analyze them too, assuming no more than is certain: they may
                 // flow into blocks whose result would otherwise be too optimistic.
-                while unreached < blocks.len() && in_states.contains_key(&unreached) {
+                while unreached < blocks.len() && in_states[unreached].is_some() {
                     unreached += 1;
                 }
                 if unreached == blocks.len() {
@@ -790,7 +791,7 @@ impl Dataflow<'_> {
                     .clone()
                     .filter(|_| !has_handler)
                     .unwrap_or_else(State::unknown);
-                in_states.insert(unreached, state);
+                in_states[unreached] = Some(Box::new(state));
                 worklist.insert(unreached);
                 continue;
             };
@@ -798,7 +799,7 @@ impl Dataflow<'_> {
             if visits > max_visits {
                 return None;
             }
-            let mut state = in_states.get(&block)?.clone();
+            let mut state = State::clone(in_states[block].as_ref()?);
             let insns = match &cached {
                 Some(all) => {
                     let start = all.partition_point(|(rva, _)| *rva < blocks[block].start);
@@ -811,7 +812,11 @@ impl Dataflow<'_> {
                 }
             };
             for (rva, insn) in insns {
-                if let Some(&via_guard) = sites.get(rva) {
+                let is_indirect = matches!(
+                    insn.flow_control(),
+                    FlowControl::IndirectCall | FlowControl::IndirectBranch
+                );
+                if let Some(&via_guard) = is_indirect.then(|| sites.get(rva)).flatten() {
                     // The guard dispatch function takes the real target in rax.
                     let reg = if via_guard { Some(RAX) } else { dispatch_register(insn) };
                     let found = reg
@@ -900,17 +905,15 @@ impl Dataflow<'_> {
             }
             for (edge, succ) in successors.into_iter().enumerate() {
                 let Some(succ) = succ else { continue };
-                let mut out = std::borrow::Cow::Borrowed(&state);
+                let mut out = Cow::Borrowed(&state);
                 if let Some((_, obj)) = null_check.filter(|&(null_edge, _)| null_edge == edge) {
                     out.to_mut().assume_null(obj);
                 }
-                let changed = match in_states.entry(succ) {
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(out.into_owned());
+                let changed = match &mut in_states[succ] {
+                    Some(known) => known.join_with(&out, succ),
+                    unvisited => {
+                        *unvisited = Some(Box::new(out.into_owned()));
                         true
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        slot.get_mut().join_with(&out, succ)
                     }
                 };
                 if changed {

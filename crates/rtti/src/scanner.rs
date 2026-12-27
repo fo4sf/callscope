@@ -9,7 +9,7 @@ use pe64::Pe64;
 use rayon::prelude::*;
 
 use crate::demangle::demangle_rtti_name;
-use crate::thunk;
+use crate::{dtor, thunk};
 use crate::{BaseClassInfo, ClassInfo, Pmd, VtableInfo, VtableSlot};
 
 /// Maximum length of an MSVC RTTI `TypeDescriptor::name` C-string.
@@ -573,6 +573,14 @@ fn map_ctors_and_dtors(pe: &Pe64, graph: &CallGraph, classes: &mut [ClassInfo]) 
         }
     }
 
+    let vtable_rvas: HashSet<u32> = classes
+        .iter()
+        .flat_map(|c| c.vtables.iter().map(|vt| vt.vtable_rva))
+        .collect();
+    let destructors = dtor::find_destructors(pe, graph, &all_vtable_slot_funcs, |rva| {
+        vtable_rvas.contains(&rva)
+    });
+
     // Per-function vtable reference records: `(class_idx, site_rva, has_store)`.
     let mut refs_by_func: HashMap<u32, Vec<(usize, u32, bool)>> = HashMap::new();
     for (cls_idx, cls) in classes.iter().enumerate() {
@@ -610,6 +618,11 @@ fn map_ctors_and_dtors(pe: &Pe64, graph: &CallGraph, classes: &mut [ClassInfo]) 
     };
 
     for (func_rva, records) in refs_by_func {
+        // Its class is known from the vtable it is in. The vtable stores left in it may all belong
+        // to base classes.
+        if destructors.deleting.contains(&func_rva) {
+            continue;
+        }
         // If this function has explicit `stored_to.is_some()` stores to vtables, prefer those.
         let any_explicit_store = records.iter().any(|&(_, _, has_store)| has_store);
         let active: Vec<(usize, u32)> = records
@@ -656,11 +669,13 @@ fn map_ctors_and_dtors(pe: &Pe64, graph: &CallGraph, classes: &mut [ClassInfo]) 
         }
 
         // Additional function-level destructor heuristics:
-        // - function is itself a virtual method in a vtable (constructors can never be virtual!)
+        // - function is a deleting destructor, is called by one on a part of the same object, or is
+        //   a virtual method that changes its own object's vtable
         // - function export name indicates a destructor
         // - function calls a deallocator import (`free` / `operator delete` / `HeapFree`),
         //   unless explicit base->derived vtable ordering proves it is a constructor.
-        let in_vtable = all_vtable_slot_funcs.contains(&func_rva);
+        let destroys_this = destructors.called.contains(&func_rva)
+            || destructors.virtual_installers.contains(&func_rva);
         let export_is_dtor = pe
             .export_names_at(func_rva)
             .into_iter()
@@ -677,7 +692,7 @@ fn map_ctors_and_dtors(pe: &Pe64, graph: &CallGraph, classes: &mut [ClassInfo]) 
                 continue;
             }
             let is_dtor = ordered_as_dtor.contains(&cls_idx)
-                || in_vtable
+                || destroys_this
                 || export_is_dtor
                 || (calls_deallocator && !ordered_as_ctor.contains(&cls_idx));
             if is_dtor {
@@ -686,6 +701,17 @@ fn map_ctors_and_dtors(pe: &Pe64, graph: &CallGraph, classes: &mut [ClassInfo]) 
                 classes[cls_idx].ctors.push(func_rva);
             }
         }
+    }
+
+    // A class with a virtual destructor always gets its own deleting destructor, so the one in its
+    // vtables is its own, or shares its code with it (`/OPT:ICF`).
+    for cls in classes.iter_mut() {
+        let slots = cls.vtables.iter().flat_map(|vt| &vt.slots);
+        let own: Vec<u32> = slots
+            .map(|slot| slot.resolved_target_rva)
+            .filter(|rva| destructors.deleting.contains(rva))
+            .collect();
+        cls.dtors.extend(own);
     }
 
     let _ = class_by_mangled;

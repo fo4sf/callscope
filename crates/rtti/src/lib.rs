@@ -3,6 +3,7 @@
 
 pub mod demangle;
 mod dataflow;
+mod dtor;
 mod scanner;
 pub mod thunk;
 pub mod vcall;
@@ -198,7 +199,8 @@ pub struct ClassInfo {
     pub vtables: Vec<VtableInfo>,
     /// Sorted primary RVAs of functions identified as constructors installing this class's vtable(s).
     pub ctors: Vec<u32>,
-    /// Sorted primary RVAs of functions identified as destructors installing this class's vtable(s).
+    /// Sorted primary RVAs of functions identified as destructors: they install this class's
+    /// vtable(s) in `this`, or are the deleting destructor in its vtables.
     pub dtors: Vec<u32>,
 }
 
@@ -1787,6 +1789,45 @@ mod tests {
         assert!(!thunk::can_return(&pe, &cg, 0x1090));
         assert!(thunk::can_return(&pe, &cg, 0x1040));
         assert!(thunk::can_return(&pe, &cg, 0x10A0));
+    }
+
+    #[test]
+    fn destructors_are_recognized_without_a_vtable_store() {
+        let (mut text, mut rdata, mut pdata) = parent_child_other_image();
+        // Child's deleting destructor, whose vtable store was optimized away.
+        let dtor = [
+            &[0x53, 0x48, 0x83, 0xEC, 0x20][..], // push rbx; sub rsp, 0x20
+            &[0x48, 0x8B, 0xD9],                 // mov rbx, rcx
+            &[0xF6, 0xC2, 0x01, 0x74, 0x0A],     // test dl, 1; je +10
+            &[0xBA, 0x08, 0x00, 0x00, 0x00],     // mov edx, 8
+            &rel32(0xE8, 0x10A2, 0x1060),        // call operator delete
+            &[0x48, 0x8B, 0xC3],                 // mov rax, rbx
+            &[0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3], // add rsp, 0x20; pop rbx; ret
+        ]
+        .concat();
+        text[0x90..0x90 + dtor.len()].copy_from_slice(&dtor);
+        pdata.push((0x1090, 0x1090 + dtor.len() as u32, 0x4000));
+        // `Parent* Parent::clone()` installs a vtable too, but in a new object.
+        let vtable = (0x2008i32 - 0x10D0).to_le_bytes();
+        let clone = [
+            &[0x48, 0x83, 0xEC, 0x28][..], // sub rsp, 0x28
+            &rel32(0xE8, 0x10C4, 0x1060),  // call operator new
+            &[0x48, 0x8D, 0x0D],           // lea rcx, [rip+vtable]
+            &vtable,
+            &[0x48, 0x89, 0x08],             // mov [rax], rcx
+            &[0x48, 0x83, 0xC4, 0x28, 0xC3], // add rsp, 0x28; ret
+        ]
+        .concat();
+        text[0xC0..0xC0 + clone.len()].copy_from_slice(&clone);
+        pdata.push((0x10C0, 0x10C0 + clone.len() as u32, 0x4000));
+        rdata[0x30..0x38].copy_from_slice(&(IMG_BASE + 0x1090).to_le_bytes());
+        rdata[0x10..0x18].copy_from_slice(&(IMG_BASE + 0x10C0).to_le_bytes());
+
+        let pe = build_synthetic_pe(&text, &rdata, &pdata, &[0x01, 0x00, 0x00, 0x00]);
+        let rtti = RttiIndex::scan(&pe, &CallGraph::build(&pe));
+        assert_eq!(rtti.dtors_of("Child"), vec![0x1090]);
+        assert!(rtti.dtors_of("Parent").is_empty());
+        assert_eq!(rtti.ctors_of("Parent"), vec![0x1000, 0x10C0]);
     }
 
     #[test]

@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 
 use addrlib::{
@@ -129,7 +130,7 @@ impl AnalysisContext {
         pe_path: &Path,
         global: &GlobalOpts,
         guard: &MemoryGuard,
-    ) -> Result<Self, CommandError> {
+    ) -> Result<ManuallyDrop<Self>, CommandError> {
         Self::load_with_vcalls(pe_path, global, true, guard)
     }
 
@@ -137,7 +138,7 @@ impl AnalysisContext {
         pe_path: &Path,
         global: &GlobalOpts,
         guard: &MemoryGuard,
-    ) -> Result<Self, CommandError> {
+    ) -> Result<ManuallyDrop<Self>, CommandError> {
         Self::load_with_vcalls(pe_path, global, false, guard)
     }
 
@@ -146,8 +147,10 @@ impl AnalysisContext {
         global: &GlobalOpts,
         resolve_vcalls: bool,
         guard: &MemoryGuard,
-    ) -> Result<Self, CommandError> {
-        Self::load_with_profile(pe_path, global, resolve_vcalls, guard, None)
+    ) -> Result<ManuallyDrop<Self>, CommandError> {
+        // Commands on one image need it until they finish. Freeing millions of small allocations
+        // right before the process exits only costs time.
+        Self::load_with_profile(pe_path, global, resolve_vcalls, guard, None).map(ManuallyDrop::new)
     }
 
     pub fn load_with_profile(
@@ -6457,7 +6460,8 @@ fn cmd_export(
     global: &GlobalOpts,
     guard: &MemoryGuard,
 ) -> Result<CommandOutcome, CommandError> {
-    let ctx = AnalysisContext::load(&args.pe, global, guard)?;
+    // Freed step by step below to keep the export small.
+    let ctx = ManuallyDrop::into_inner(AnalysisContext::load(&args.pe, global, guard)?);
     let binary_name = args
         .pe
         .file_name()
