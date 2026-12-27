@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use graph::CallGraph;
+use graph::{CallGraph, GraphFunction};
 use pe64::{MemoryGuard, MemoryLimitExceeded, MemoryProfile, Pe64, ResourceKind, SymbolTable};
 use rtti::RttiIndex;
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,8 @@ pub struct DecompPoolConfig {
     pub worker_bin: WorkerBinary,
     pub workers: Option<usize>,
     pub timeout_ms: u64,
+    pub max_timeout_ms: u64,
+    pub adaptive_timeout: bool,
     pub recycle_after: usize,
     pub max_worker_rss_bytes: u64,
     pub force_packed: bool,
@@ -42,11 +44,37 @@ impl DecompPoolConfig {
             worker_bin,
             workers: None,
             timeout_ms: 15_000,
+            max_timeout_ms: 120_000,
+            adaptive_timeout: true,
             recycle_after: 500,
             max_worker_rss_bytes: DEFAULT_MAX_WORKER_RSS_BYTES,
             force_packed: false,
         }
     }
+}
+
+/// Compute the per-function decompiler timeout in milliseconds.
+///
+/// Functions up to 1,000 effective instructions (`max(insn_count, size_bytes / 4)`) keep
+/// `cfg.timeout_ms`. Larger functions add 15 ms per instruction above the knee plus
+/// 2,000 ms per extra non-contiguous chunk, capped at `cfg.max_timeout_ms.max(cfg.timeout_ms)`.
+pub fn compute_timeout_ms(cfg: &DecompPoolConfig, gf: Option<&GraphFunction>) -> u64 {
+    if !cfg.adaptive_timeout {
+        return cfg.timeout_ms;
+    }
+    let Some(gf) = gf else {
+        return cfg.timeout_ms;
+    };
+    let ceiling = cfg.max_timeout_ms.max(cfg.timeout_ms);
+    let eff_insns = u64::from(gf.insn_count).max(u64::from(gf.size_bytes) / 4);
+    const KNEE_INSNS: u64 = 1_000;
+    if eff_insns <= KNEE_INSNS {
+        return cfg.timeout_ms;
+    }
+    let extra_ms = (eff_insns - KNEE_INSNS)
+        .saturating_mul(15)
+        .saturating_add((gf.chunks.len().saturating_sub(1) as u64).saturating_mul(2_000));
+    cfg.timeout_ms.saturating_add(extra_ms).min(ceiling)
 }
 
 /// Outcome status for a single decompiled function entry.
@@ -429,6 +457,8 @@ impl DecompPool {
                             .unwrap_or_else(|| format!("sub_{rva:x}"));
                         let type_ctx = build_rtti_context_for_func(rtti, symbols, rva, &mut sent_types);
 
+                        let gf = graph.func(rva);
+                        let job_timeout_ms = compute_timeout_ms(cfg, gf);
                         let call_t0 = Instant::now();
                         let w = worker.as_mut().expect("worker initialized");
                         let rpc = w.decompile_one(
@@ -436,7 +466,7 @@ impl DecompPool {
                             &name,
                             &type_ctx.c_decls,
                             type_ctx.prototype.as_deref(),
-                            cfg.timeout_ms,
+                            job_timeout_ms,
                         );
                         let wall_ms = call_t0.elapsed().as_millis() as u64;
 
@@ -511,10 +541,15 @@ impl DecompPool {
                                     elapsed_ms: wall_ms,
                                     deduped_from_rva: None,
                                     worker_pid: Some(dead_pid),
-                                    error: Some(format!(
-                                        "decompilation timed out after {} ms",
-                                        cfg.timeout_ms
-                                    )),
+                                    error: Some(match gf {
+                                        Some(f) => format!(
+                                            "decompilation timed out after {} ms ({} insns, {} bytes)",
+                                            job_timeout_ms, f.insn_count, f.size_bytes
+                                        ),
+                                        None => {
+                                            format!("decompilation timed out after {job_timeout_ms} ms")
+                                        }
+                                    }),
                                 }
                             }
                             Err(WorkerCallError::Crashed(msg)) => {
@@ -690,4 +725,82 @@ fn check_child_inclusive_rss(
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use graph::FunctionProvenance;
+    use pe64::AddrRange;
+
+    use super::*;
+
+    fn test_cfg() -> DecompPoolConfig {
+        DecompPoolConfig::new(WorkerBinary {
+            bin_path: PathBuf::from("mock-worker"),
+            sleigh_dir: PathBuf::from("mock-sleigh"),
+        })
+    }
+
+    fn make_fn(insn_count: u32, size_bytes: u32, chunk_count: usize) -> GraphFunction {
+        let chunks = (0..chunk_count)
+            .map(|i| {
+                let start = 0x1000u32 + (i as u32) * 0x1000;
+                AddrRange::new(start, start + 0x20)
+            })
+            .collect();
+        GraphFunction {
+            primary_rva: 0x1000,
+            chunks,
+            is_leaf_inferred: false,
+            provenance: FunctionProvenance::Pdata,
+            is_thunk: false,
+            thunk_target: None,
+            size_bytes,
+            insn_count,
+            has_cold_chunks: chunk_count > 1,
+            icf_group_id: None,
+            masked_icf_group_id: None,
+        }
+    }
+
+    #[test]
+    fn compute_timeout_scales_with_function_size_and_chunks() {
+        let cfg = test_cfg();
+        assert_eq!(cfg.timeout_ms, 15_000);
+        assert_eq!(cfg.max_timeout_ms, 120_000);
+        assert!(cfg.adaptive_timeout);
+
+        assert_eq!(compute_timeout_ms(&cfg, None), 15_000);
+        for insns in [0u32, 500, 1_000] {
+            let gf = make_fn(insns, 0, 1);
+            assert_eq!(compute_timeout_ms(&cfg, Some(&gf)), 15_000);
+        }
+        assert_eq!(compute_timeout_ms(&cfg, Some(&make_fn(2_000, 0, 1))), 30_000);
+        assert_eq!(compute_timeout_ms(&cfg, Some(&make_fn(4_000, 0, 1))), 60_000);
+        // OpenMW largest function (9,168 insns) clears ~28s with wide margin up to ceiling.
+        assert_eq!(
+            compute_timeout_ms(&cfg, Some(&make_fn(9_168, 0, 1))),
+            120_000
+        );
+        // size_bytes-only fallback: 8,000 / 4 = 2,000 effective insns -> 30,000 ms.
+        assert_eq!(compute_timeout_ms(&cfg, Some(&make_fn(0, 8_000, 1))), 30_000);
+        // Multi-chunk bonus: +2,000 ms per extra chunk above 1.
+        assert_eq!(compute_timeout_ms(&cfg, Some(&make_fn(2_000, 0, 3))), 34_000);
+    }
+
+    #[test]
+    fn compute_timeout_respects_ceiling_floor_and_fixed_mode() {
+        let mut cfg = test_cfg();
+        cfg.max_timeout_ms = 40_000;
+        assert_eq!(compute_timeout_ms(&cfg, Some(&make_fn(4_000, 0, 1))), 40_000);
+
+        cfg.max_timeout_ms = 5_000;
+        assert_eq!(compute_timeout_ms(&cfg, Some(&make_fn(4_000, 0, 1))), 15_000);
+
+        cfg.max_timeout_ms = 120_000;
+        cfg.adaptive_timeout = false;
+        assert_eq!(compute_timeout_ms(&cfg, Some(&make_fn(9_168, 0, 3))), 15_000);
+    }
 }

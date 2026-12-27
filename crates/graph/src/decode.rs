@@ -889,7 +889,7 @@ fn scan_exec_gaps_for_leaves(
         }
         let sec_bytes = pe.section_bytes(sec);
         if sec_bytes.len() >= pe64::MIN_ENTROPY_WARN_BYTES
-            && pe64::shannon_entropy(sec_bytes) > pe64::HIGH_ENTROPY_THRESHOLD
+            && pe.section_entropy(sec) > pe64::HIGH_ENTROPY_THRESHOLD
         {
             continue;
         }

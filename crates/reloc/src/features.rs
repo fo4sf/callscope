@@ -265,6 +265,18 @@ fn is_trivial_constant(raw_u64: u64) -> bool {
     false
 }
 
+/// True if `val` exceeds `0xFFFF` in magnitude in both 64-bit and 32-bit signed/unsigned forms.
+#[inline]
+fn is_large_shape_constant(val: u64) -> bool {
+    if (val as i64).unsigned_abs().min(val) <= 0xFFFF {
+        return false;
+    }
+    if val <= u32::MAX as u64 && u64::from(((val as u32) as i32).unsigned_abs()) <= 0xFFFF {
+        return false;
+    }
+    true
+}
+
 /// Canonical import display key (`dll!name` or `dll!#ord`, lowercase DLL name).
 pub(crate) fn canonical_import_key(imp: &graph::ResolvedImport) -> String {
     let dll = imp.dll.to_ascii_lowercase();
@@ -402,7 +414,7 @@ fn extract_function_features(
                         if !is_trivial_constant(val) {
                             raw_constants.push(val);
                         }
-                        if val > 0xFFFF {
+                        if is_large_shape_constant(val) {
                             shape_hash = (shape_hash ^ val).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                         }
                     }

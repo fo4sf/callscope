@@ -74,6 +74,9 @@ fn run_mock_worker() {
                 if mode == "timeout_once" && name == "entry_alpha" {
                     thread::sleep(Duration::from_secs(3));
                 }
+                if mode == "sleep_400ms" {
+                    thread::sleep(Duration::from_millis(400));
+                }
                 if mode == "crash_once" && name == "entry_alpha" {
                     std::process::exit(139);
                 }
@@ -342,6 +345,52 @@ fn main() {
     assert_eq!(res_icf[1].status, DecompStatus::Ok);
     println!("test pool_mock::exact_icf_dedup ... ok");
 
+    // 6. Adaptive timeout scales with function size; small functions and fixed mode stay at base timeout.
+    std::env::set_var("CALLSCOPE_MOCK_MODE", "sleep_400ms");
+    for gf in &mut graph.functions {
+        if gf.primary_rva == dispatch {
+            gf.insn_count = 3_000;
+        } else if gf.primary_rva == clean {
+            gf.insn_count = 4;
+        }
+    }
+    let mut cfg_scale = DecompPoolConfig::new(wb.clone());
+    cfg_scale.workers = Some(1);
+    cfg_scale.timeout_ms = 200;
+    cfg_scale.max_timeout_ms = 2_000;
+    let (res_sc, sum_sc) =
+        DecompPool::decompile_batch(&pe, &pe_path, &graph, &rtti, &symbols, &[dispatch, clean], &cfg_scale, None)
+            .expect("adaptive timeout batch");
+    assert_eq!(sum_sc.succeeded, 1, "expected 3000-insn fn to succeed under adaptive timeout, got {res_sc:?}");
+    assert_eq!(sum_sc.timed_out, 1, "expected 4-insn fn to time out at 200 ms, got {res_sc:?}");
+    assert!(matches!(res_sc[0].status, DecompStatus::Ok));
+    assert!(matches!(res_sc[1].status, DecompStatus::TimedOut));
+    assert!(
+        res_sc[1]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("200 ms") && e.contains("4 insns")),
+        "expected TimedOut error to report effective timeout and insn count, got {:?}",
+        res_sc[1].error
+    );
+
+    let mut cfg_fixed = cfg_scale.clone();
+    cfg_fixed.adaptive_timeout = false;
+    let (res_fx, sum_fx) =
+        DecompPool::decompile_batch(&pe, &pe_path, &graph, &rtti, &symbols, &[dispatch], &cfg_fixed, None)
+            .expect("fixed timeout batch");
+    assert_eq!(sum_fx.timed_out, 1, "expected 3000-insn fn to time out when adaptive_timeout=false, got {res_fx:?}");
+    assert!(matches!(res_fx[0].status, DecompStatus::TimedOut));
+    assert!(
+        res_fx[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("200 ms") && e.contains("3000 insns")),
+        "expected fixed-mode TimedOut error to report 200 ms and 3000 insns, got {:?}",
+        res_fx[0].error
+    );
+    println!("test pool_mock::adaptive_timeout_scales_with_size ... ok");
+
     let _ = std::fs::remove_dir_all(&tmp);
-    println!("test result: ok. 5 passed; 0 failed; 0 ignored");
+    println!("test result: ok. 6 passed; 0 failed; 0 ignored");
 }

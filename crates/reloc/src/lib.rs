@@ -1226,5 +1226,64 @@ mod tests {
         );
         assert!(matches!(callee_m.status, RelocStatus::Ambiguous { .. }));
     }
+
+    #[test]
+    fn shape_hash_ignores_small_negative_constants_and_keeps_large_immediates() {
+        let mut rdata = vec![0u8; 0x40];
+        rdata[0..4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+
+        let mut text = vec![0xCCu8; 0x100];
+        let mut pdata = Vec::new();
+        let mut add_fn = |off: u32, code: &[u8]| {
+            let start = off as usize;
+            text[start..start + code.len()].copy_from_slice(code);
+            pdata.push((TEXT_RVA + off, TEXT_RVA + off + code.len() as u32, RDATA_RVA));
+        };
+
+        // Shared tail-call target at 0xC0: `ret`.
+        add_fn(0xC0, &[0xC3]);
+
+        // Sign-extended Immediate8to64: `add rcx, -0x18; jmp 0x10C0` vs `add rcx, -0x20; jmp 0x10C0`.
+        let mut f_add18 = vec![0x48, 0x83, 0xC1, 0xE8];
+        let disp1 = ((TEXT_RVA + 0xC0) as i64 - (TEXT_RVA + 4 + 5) as i64) as i32;
+        f_add18.push(0xE9);
+        f_add18.extend_from_slice(&disp1.to_le_bytes());
+        add_fn(0x00, &f_add18);
+
+        let mut f_add20 = vec![0x48, 0x83, 0xC1, 0xE0];
+        let disp2 = ((TEXT_RVA + 0xC0) as i64 - (TEXT_RVA + 0x20 + 4 + 5) as i64) as i32;
+        f_add20.push(0xE9);
+        f_add20.extend_from_slice(&disp2.to_le_bytes());
+        add_fn(0x20, &f_add20);
+
+        // 32-bit negative Immediate32: `mov eax, -0x18; ret` vs `mov eax, -0x20; ret`.
+        add_fn(0x40, &[0xB8, 0xE8, 0xFF, 0xFF, 0xFF, 0xC3]);
+        add_fn(0x60, &[0xB8, 0xE0, 0xFF, 0xFF, 0xFF, 0xC3]);
+
+        // Large 32-bit Immediate32: `mov eax, 0x12345678; ret` vs `mov eax, 0x87654321; ret`.
+        add_fn(0x80, &[0xB8, 0x78, 0x56, 0x34, 0x12, 0xC3]);
+        add_fn(0xA0, &[0xB8, 0x21, 0x43, 0x65, 0x87, 0xC3]);
+
+        let pe = build_synthetic_pe(&text, &rdata, &pdata, &[]);
+        let graph = CallGraph::build(&pe);
+        let feats = features::BinaryFeatures::extract_checked(&pe, &graph, 64, None)
+            .expect("feature extraction");
+
+        assert_eq!(
+            feats.get(TEXT_RVA).unwrap().shape_hash,
+            feats.get(TEXT_RVA + 0x20).unwrap().shape_hash,
+            "add rcx, -0x18 and add rcx, -0x20 must share shape_hash"
+        );
+        assert_eq!(
+            feats.get(TEXT_RVA + 0x40).unwrap().shape_hash,
+            feats.get(TEXT_RVA + 0x60).unwrap().shape_hash,
+            "mov eax, -0x18 and mov eax, -0x20 must share shape_hash"
+        );
+        assert_ne!(
+            feats.get(TEXT_RVA + 0x80).unwrap().shape_hash,
+            feats.get(TEXT_RVA + 0xA0).unwrap().shape_hash,
+            "large constants 0x12345678 and 0x87654321 must yield distinct shape_hash values"
+        );
+    }
 }
 
