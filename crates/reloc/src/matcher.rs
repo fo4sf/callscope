@@ -32,6 +32,15 @@ const ALL_PAIRS_THRESHOLD: usize = 200_000;
 /// Maximum candidate pool per old function in large-binary Wave 2 mode.
 const LARGE_BINARY_MAX_CANDIDATES: usize = 128;
 
+/// Maximum fanout of a single matched neighbor when expanding Wave 3 candidate pools.
+/// Mega-hub utilities (e.g. `__security_check_cookie`, allocators) with thousands of callers
+/// provide little discriminative signal for candidate generation and would otherwise cause
+/// quadratic blowup; they are still counted during overlap scoring.
+const MAX_WAVE3_HUB_DEGREE: usize = 128;
+
+/// Maximum ranked candidates scored per unmatched old function in a Wave 3 iteration.
+const MAX_WAVE3_CANDIDATES: usize = 128;
+
 /// Configurable options for [`relocate_binaries`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RelocOptions {
@@ -1347,13 +1356,15 @@ impl LargeBinaryCandidateIndex {
     }
 
     fn candidates_for(&self, of: &FunctionFeatures) -> Vec<u32> {
-        let mut set: BTreeSet<u32> = BTreeSet::new();
+        let mut priority: Vec<u32> = Vec::new();
+        let mut votes: FastU32Map<u32> = new_u32_map(64);
 
         // Exact masked-body hash matches ensure ICF twins are always recovered in O(1).
         if of.masked_len > 0 {
             if let Some(list) = self.by_masked_hash.get(&of.masked_hash) {
                 for &rva in list.iter().take(16) {
-                    set.insert(rva);
+                    priority.push(rva);
+                    *votes.entry(rva).or_insert(0) += 100;
                 }
             }
         }
@@ -1361,21 +1372,27 @@ impl LargeBinaryCandidateIndex {
         for &c in of.constants.keys() {
             if let Some(list) = self.by_constant.get(&c) {
                 if list.len() <= 64 {
-                    set.extend(list.iter().copied());
+                    for &rva in list {
+                        *votes.entry(rva).or_insert(0) += 4;
+                    }
                 }
             }
         }
         for imp in of.imports.keys() {
             if let Some(list) = self.by_import.get(imp) {
                 if list.len() <= 64 {
-                    set.extend(list.iter().copied());
+                    for &rva in list {
+                        *votes.entry(rva).or_insert(0) += 3;
+                    }
                 }
             }
         }
         for s in &of.strings {
             if let Some(list) = self.by_string.get(s) {
                 if list.len() <= 64 {
-                    set.extend(list.iter().copied());
+                    for &rva in list {
+                        *votes.entry(rva).or_insert(0) += 8;
+                    }
                 }
             }
         }
@@ -1388,7 +1405,7 @@ impl LargeBinaryCandidateIndex {
         );
         if let Some(list) = self.by_profile.get(&pkey) {
             for &rva in list.iter().take(64) {
-                set.insert(rva);
+                *votes.entry(rva).or_insert(0) += 2;
             }
         }
 
@@ -1400,10 +1417,26 @@ impl LargeBinaryCandidateIndex {
         let lo = pos.saturating_sub(half);
         let hi = (pos + half).min(self.by_insn_sorted.len());
         for &(_, _, rva) in &self.by_insn_sorted[lo..hi] {
-            set.insert(rva);
+            *votes.entry(rva).or_insert(0) += 1;
         }
 
-        set.into_iter().collect()
+        if votes.len() <= LARGE_BINARY_MAX_CANDIDATES {
+            let mut out: Vec<u32> = votes.into_keys().collect();
+            out.sort_unstable();
+            return out;
+        }
+
+        let mut ranked: Vec<(u32, u32)> = votes.into_iter().collect();
+        ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(LARGE_BINARY_MAX_CANDIDATES);
+        let mut out: Vec<u32> = ranked.into_iter().map(|(rva, _)| rva).collect();
+        for rva in priority {
+            if !out.contains(&rva) {
+                out.push(rva);
+            }
+        }
+        out.sort_unstable();
+        out
     }
 }
 
@@ -1451,6 +1484,14 @@ impl RelationalIndex {
                     .or_default()
                     .push((edge.caller_rva, edge.kind));
             }
+        }
+        for list in callees.values_mut() {
+            list.sort_unstable();
+            list.dedup();
+        }
+        for list in callers.values_mut() {
+            list.sort_unstable();
+            list.dedup();
         }
 
         for xref in &graph.data_xrefs {
@@ -1533,6 +1574,76 @@ impl RelationalIndex {
     }
 }
 
+/// Precomputed sorted matched-neighbor vectors for a single function during a Wave 3 iteration.
+struct NeighborVecs {
+    callers: Vec<(u32, CallKind)>,
+    callees: Vec<(u32, CallKind)>,
+    refs: Vec<u32>,
+    takes: Vec<u32>,
+}
+
+#[inline]
+fn sorted_inter_union<T: Ord>(a: &[T], b: &[T]) -> (usize, usize) {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    let mut inter = 0usize;
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = a.len() + b.len() - inter;
+    (inter, union)
+}
+
+fn has_single_unmatched_callee_old(
+    c_old: u32,
+    old_rel: &RelationalIndex,
+    state: &MatchState,
+) -> bool {
+    let Some(list) = old_rel.callees.get(&c_old) else {
+        return false;
+    };
+    let mut first: Option<u32> = None;
+    for &(k, _) in list {
+        if !state.is_old_matched(k) {
+            match first {
+                None => first = Some(k),
+                Some(prev) if prev == k => {}
+                Some(_) => return false,
+            }
+        }
+    }
+    first.is_some()
+}
+
+fn has_single_unmatched_callee_new(
+    c_new: u32,
+    new_rel: &RelationalIndex,
+    state: &MatchState,
+) -> bool {
+    let Some(list) = new_rel.callees.get(&c_new) else {
+        return false;
+    };
+    let mut first: Option<u32> = None;
+    for &(k, _) in list {
+        if !state.is_new_matched(k) {
+            match first {
+                None => first = Some(k),
+                Some(prev) if prev == k => {}
+                Some(_) => return false,
+            }
+        }
+    }
+    first.is_some()
+}
+
 /// Wave 3: iterative fixed-point propagation across matched callers, callees (direct + tail),
 /// `addr_taken_by`, aligned `data_ptr_xref` tables, thunks, and RTTI class membership.
 #[allow(clippy::too_many_arguments)]
@@ -1547,8 +1658,10 @@ fn wave3_callgraph_propagation(
     opts: &RelocOptions,
     state: &mut MatchState,
 ) {
-    let old_rel = RelationalIndex::build(old_graph, old_rtti);
-    let new_rel = RelationalIndex::build(new_graph, new_rtti);
+    let (old_rel, new_rel) = rayon::join(
+        || RelationalIndex::build(old_graph, old_rtti),
+        || RelationalIndex::build(new_graph, new_rtti),
+    );
 
     // Precompute matched RTTI class mangled names.
     let matched_classes: BTreeSet<String> = match_rtti_classes(old_rtti, new_rtti)
@@ -1585,6 +1698,20 @@ fn wave3_callgraph_propagation(
         }
     }
 
+    // Pre-index new `DataPtrTable`s once so `align_data_ptr_tables` runs in O(T) per iteration.
+    let mut new_tables_by_ref: FastU32Map<Vec<usize>> = new_u32_map(new_rel.tables.len());
+    let mut new_tables_by_entry: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+    for (ntid, nt) in new_rel.tables.iter().enumerate() {
+        for &r in &nt.referenced_by {
+            new_tables_by_ref.entry(r).or_default().push(ntid);
+        }
+        for &(off, tgt) in &nt.entries {
+            new_tables_by_entry.entry((off, tgt)).or_default().push(ntid);
+        }
+    }
+
+    let strong_floor = opts.min_propagation_score - opts.ambiguity_margin;
+
     for _iter in 0..opts.max_propagation_iters {
         let old_unmatched: Vec<u32> = old_feats
             .ordered_rvas
@@ -1595,231 +1722,418 @@ fn wave3_callgraph_propagation(
         if old_unmatched.is_empty() {
             break;
         }
+        let new_unmatched: Vec<u32> = new_feats
+            .ordered_rvas
+            .iter()
+            .copied()
+            .filter(|r| !state.is_new_matched(*r))
+            .collect();
+        if new_unmatched.is_empty() {
+            break;
+        }
 
-        // Align `data_ptr_xref` tables between old and new based on currently matched targets/referencers.
-        let aligned_tables = align_data_ptr_tables(&old_rel.tables, &new_rel.tables, state);
+        // Align `data_ptr_xref` tables in O(T) based on currently matched targets/referencers.
+        let aligned_tables = align_data_ptr_tables(
+            &old_rel.tables,
+            &new_tables_by_ref,
+            &new_tables_by_entry,
+            state,
+        );
 
-        // Generate candidate pairs `(old_rva, new_rva)` connected via at least one matched neighbor.
-        let mut best_for_old: BTreeMap<u32, (u32, f64, f64, String)> = BTreeMap::new();
-        let mut best_for_new: FastU32Map<(u32, f64, f64)> = new_u32_map(old_unmatched.len());
-
-        for &old_rva in &old_unmatched {
-            let Some(of) = old_feats.get(old_rva) else {
-                continue;
-            };
-            let Some(old_gf) = old_graph.func(old_rva) else {
-                continue;
-            };
-
-            let mut candidate_news: BTreeSet<u32> = BTreeSet::new();
-
-            // 1. From matched callers: unmatched callees of the matched new caller.
-            if let Some(old_callers) = old_rel.callers.get(&old_rva) {
-                for &(c_old, _) in old_callers {
-                    if let Some(c_new) = state.mapped_new(c_old) {
-                        if let Some(new_callees) = new_rel.callees.get(&c_new) {
-                            for &(k_new, _) in new_callees {
-                                if !state.is_new_matched(k_new) {
-                                    candidate_news.insert(k_new);
-                                }
-                            }
-                        }
-                    }
+        // Precompute which matched callers have exactly one unmatched callee in both builds.
+        let single_unm_callers: FastU32Map<()> = {
+            let mut map = new_u32_map(state.old_to_new.len() / 8 + 16);
+            for (&c_old, cm) in &state.old_to_new {
+                if has_single_unmatched_callee_old(c_old, &old_rel, state)
+                    && has_single_unmatched_callee_new(cm.new_rva, &new_rel, state)
+                {
+                    map.insert(cm.new_rva, ());
                 }
             }
+            map
+        };
 
-            // 2. From matched callees: unmatched callers of the matched new callee.
-            if let Some(old_callees) = old_rel.callees.get(&old_rva) {
-                for &(k_old, _) in old_callees {
-                    if let Some(k_new) = state.mapped_new(k_old) {
-                        if let Some(new_callers) = new_rel.callers.get(&k_new) {
-                            for &(c_new, _) in new_callers {
-                                if !state.is_new_matched(c_new) {
-                                    candidate_news.insert(c_new);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        // Precompute sorted matched-neighbor vectors for every unmatched new function once per iteration.
+        let new_neighbor_pairs: Vec<(u32, NeighborVecs)> = new_unmatched
+            .par_iter()
+            .map(|&new_rva| {
+                let mut callers: Vec<(u32, CallKind)> = new_rel
+                    .callers
+                    .get(&new_rva)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&(c, _)| state.is_new_matched(c))
+                    .collect();
+                callers.sort_unstable();
+                callers.dedup();
 
-            // 3. From matched `addr_taken_by` referencers.
-            if let Some(old_refs) = old_rel.addr_taken_by.get(&old_rva) {
-                for &r_old in old_refs {
-                    if let Some(r_new) = state.mapped_new(r_old) {
-                        if let Some(new_takes) = new_rel.addr_takes.get(&r_new) {
-                            for &t_new in new_takes {
-                                if !state.is_new_matched(t_new) {
-                                    candidate_news.insert(t_new);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+                let mut callees: Vec<(u32, CallKind)> = new_rel
+                    .callees
+                    .get(&new_rva)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&(k, _)| state.is_new_matched(k))
+                    .collect();
+                callees.sort_unstable();
+                callees.dedup();
 
-            // 4. From matched `addr_takes` targets.
-            if let Some(old_takes) = old_rel.addr_takes.get(&old_rva) {
-                for &t_old in old_takes {
-                    if let Some(t_new) = state.mapped_new(t_old) {
-                        if let Some(new_refs) = new_rel.addr_taken_by.get(&t_new) {
-                            for &r_new in new_refs {
-                                if !state.is_new_matched(r_new) {
-                                    candidate_news.insert(r_new);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+                let refs: Vec<u32> = new_rel
+                    .addr_taken_by
+                    .get(&new_rva)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&r| state.is_new_matched(r))
+                    .collect();
+                let takes: Vec<u32> = new_rel
+                    .addr_takes
+                    .get(&new_rva)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&t| state.is_new_matched(t))
+                    .collect();
 
-            // 5. From aligned `data_ptr_xref` tables (same table & matching slot offset).
-            if let Some(old_slots) = old_rel.func_table_slots.get(&old_rva) {
-                for &(old_tid, off) in old_slots {
-                    if let Some(new_tids) = aligned_tables.get(&old_tid) {
-                        for &new_tid in new_tids {
-                            for &(n_off, n_target) in &new_rel.tables[new_tid].entries {
-                                if n_off == off && !state.is_new_matched(n_target) {
-                                    candidate_news.insert(n_target);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 6. From thunk targets (transparent JMP, `this`-adjustor, or import thunks) in O(1).
-            match &old_gf.thunk_target {
-                Some(ThunkTarget::Function(ot)) => {
-                    if let Some(nt) = state.mapped_new(*ot) {
-                        if let Some(thunks) = new_fn_thunks.get(&nt) {
-                            for &r in thunks {
-                                if !state.is_new_matched(r) {
-                                    candidate_news.insert(r);
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(ThunkTarget::ThisAdjustor {
-                    target_rva: ot,
-                    displacement: od,
-                }) => {
-                    if let Some(nt) = state.mapped_new(*ot) {
-                        if let Some(thunks) = new_adj_thunks.get(&(nt, *od)) {
-                            for &r in thunks {
-                                if !state.is_new_matched(r) {
-                                    candidate_news.insert(r);
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(ThunkTarget::Import(oi)) => {
-                    let key = (oi.dll.to_ascii_lowercase(), oi.name.clone(), oi.ordinal);
-                    if let Some(thunks) = new_imp_thunks.get(&key) {
-                        for &r in thunks {
-                            if !state.is_new_matched(r) {
-                                candidate_news.insert(r);
-                            }
-                        }
-                    }
-                }
-                None => {}
-            }
-
-            // 7. From matched RTTI class ctors/dtors.
-            if let Some(old_classes) = old_rel.ctor_dtor_classes.get(&old_rva) {
-                for cls_name in old_classes {
-                    if matched_classes.contains(cls_name) {
-                        if let Some(new_cls) = new_rtti.class_by_name(cls_name) {
-                            for &r in new_cls.ctors.iter().chain(new_cls.dtors.iter()) {
-                                if !state.is_new_matched(r) {
-                                    candidate_news.insert(r);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            if candidate_news.is_empty() {
-                continue;
-            }
-
-            let mut old_best_rva = 0u32;
-            let mut old_best_score = -1.0f64;
-            let mut old_second_score = -1.0f64;
-            let mut old_best_reason = String::new();
-
-            for new_rva in candidate_news {
-                let Some(nf) = new_feats.get(new_rva) else {
-                    continue;
-                };
-                let Some(new_gf) = new_graph.func(new_rva) else {
-                    continue;
-                };
-
-                let Some((score, reason)) = score_propagation_candidate(
-                    old_rva,
+                (
                     new_rva,
-                    of,
-                    nf,
-                    old_gf.thunk_target.as_ref(),
-                    new_gf.thunk_target.as_ref(),
-                    &old_rel,
-                    &new_rel,
-                    &aligned_tables,
-                    idf,
-                    state,
-                ) else {
-                    continue;
+                    NeighborVecs {
+                        callers,
+                        callees,
+                        refs,
+                        takes,
+                    },
+                )
+            })
+            .collect();
+        let mut new_neighbors: FastU32Map<NeighborVecs> = new_u32_map(new_neighbor_pairs.len());
+        for (rva, nv) in new_neighbor_pairs {
+            new_neighbors.insert(rva, nv);
+        }
+
+        struct Wave3OldScore {
+            old_rva: u32,
+            best: Option<(u32, f64, f64, String)>,
+            strong_pairs: Vec<(u32, f64)>,
+        }
+
+        // Parallel candidate generation & scoring across all unmatched old functions.
+        let per_old: Vec<Wave3OldScore> = old_unmatched
+            .par_iter()
+            .filter_map(|&old_rva| {
+                let of = old_feats.get(old_rva)?;
+                let old_gf = old_graph.func(old_rva)?;
+
+                let mut cand_votes: FastU32Map<u32> = new_u32_map(16);
+
+                // 1. From matched callers: unmatched callees of the matched new caller (capped for mega-hubs).
+                if let Some(old_callers) = old_rel.callers.get(&old_rva) {
+                    for &(c_old, _) in old_callers {
+                        if let Some(c_new) = state.mapped_new(c_old) {
+                            if let Some(new_callees) = new_rel.callees.get(&c_new) {
+                                if new_callees.len() <= MAX_WAVE3_HUB_DEGREE {
+                                    for &(k_new, _) in new_callees {
+                                        if !state.is_new_matched(k_new) {
+                                            *cand_votes.entry(k_new).or_insert(0) += 4;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. From matched callees: unmatched callers of the matched new callee (skip mega-hubs).
+                if let Some(old_callees) = old_rel.callees.get(&old_rva) {
+                    for &(k_old, _) in old_callees {
+                        if let Some(k_new) = state.mapped_new(k_old) {
+                            if let Some(new_callers) = new_rel.callers.get(&k_new) {
+                                if new_callers.len() <= MAX_WAVE3_HUB_DEGREE {
+                                    for &(c_new, _) in new_callers {
+                                        if !state.is_new_matched(c_new) {
+                                            *cand_votes.entry(c_new).or_insert(0) += 3;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. From matched `addr_taken_by` referencers.
+                if let Some(old_refs) = old_rel.addr_taken_by.get(&old_rva) {
+                    for &r_old in old_refs {
+                        if let Some(r_new) = state.mapped_new(r_old) {
+                            if let Some(new_takes) = new_rel.addr_takes.get(&r_new) {
+                                if new_takes.len() <= MAX_WAVE3_HUB_DEGREE {
+                                    for &t_new in new_takes {
+                                        if !state.is_new_matched(t_new) {
+                                            *cand_votes.entry(t_new).or_insert(0) += 5;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 4. From matched `addr_takes` targets.
+                if let Some(old_takes) = old_rel.addr_takes.get(&old_rva) {
+                    for &t_old in old_takes {
+                        if let Some(t_new) = state.mapped_new(t_old) {
+                            if let Some(new_refs) = new_rel.addr_taken_by.get(&t_new) {
+                                if new_refs.len() <= MAX_WAVE3_HUB_DEGREE {
+                                    for &r_new in new_refs {
+                                        if !state.is_new_matched(r_new) {
+                                            *cand_votes.entry(r_new).or_insert(0) += 5;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 5. From aligned `data_ptr_xref` tables (same table & matching slot offset).
+                if let Some(old_slots) = old_rel.func_table_slots.get(&old_rva) {
+                    for &(old_tid, off) in old_slots {
+                        if let Some(new_tids) = aligned_tables.get(&old_tid) {
+                            for &new_tid in new_tids {
+                                for &(n_off, n_target) in &new_rel.tables[new_tid].entries {
+                                    if n_off == off && !state.is_new_matched(n_target) {
+                                        *cand_votes.entry(n_target).or_insert(0) += 12;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 6. From thunk targets (transparent JMP, `this`-adjustor, or import thunks) in O(1).
+                match &old_gf.thunk_target {
+                    Some(ThunkTarget::Function(ot)) => {
+                        if let Some(nt) = state.mapped_new(*ot) {
+                            if let Some(thunks) = new_fn_thunks.get(&nt) {
+                                for &r in thunks {
+                                    if !state.is_new_matched(r) {
+                                        *cand_votes.entry(r).or_insert(0) += 20;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(ThunkTarget::ThisAdjustor {
+                        target_rva: ot,
+                        displacement: od,
+                    }) => {
+                        if let Some(nt) = state.mapped_new(*ot) {
+                            if let Some(thunks) = new_adj_thunks.get(&(nt, *od)) {
+                                for &r in thunks {
+                                    if !state.is_new_matched(r) {
+                                        *cand_votes.entry(r).or_insert(0) += 20;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(ThunkTarget::Import(oi)) => {
+                        let key = (oi.dll.to_ascii_lowercase(), oi.name.clone(), oi.ordinal);
+                        if let Some(thunks) = new_imp_thunks.get(&key) {
+                            for &r in thunks {
+                                if !state.is_new_matched(r) {
+                                    *cand_votes.entry(r).or_insert(0) += 20;
+                                }
+                            }
+                        }
+                    }
+                    None => {}
+                }
+
+                // 7. From matched RTTI class ctors/dtors.
+                if let Some(old_classes) = old_rel.ctor_dtor_classes.get(&old_rva) {
+                    for cls_name in old_classes {
+                        if matched_classes.contains(cls_name) {
+                            if let Some(new_cls) = new_rtti.class_by_name(cls_name) {
+                                for &r in new_cls.ctors.iter().chain(new_cls.dtors.iter()) {
+                                    if !state.is_new_matched(r) {
+                                        *cand_votes.entry(r).or_insert(0) += 12;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if cand_votes.is_empty() {
+                    return None;
+                }
+
+                // Bound candidate pool deterministically by highest shared-neighbor vote count.
+                let candidate_news: Vec<u32> = if cand_votes.len() <= MAX_WAVE3_CANDIDATES {
+                    let mut v: Vec<u32> = cand_votes.into_keys().collect();
+                    v.sort_unstable();
+                    v
+                } else {
+                    let mut ranked: Vec<(u32, u32)> = cand_votes.into_iter().collect();
+                    ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    ranked.truncate(MAX_WAVE3_CANDIDATES);
+                    let mut v: Vec<u32> = ranked.into_iter().map(|(r, _)| r).collect();
+                    v.sort_unstable();
+                    v
                 };
 
-                // Update reverse best for `new_rva`.
-                let rev = best_for_new.entry(new_rva).or_insert((0, -1.0, -1.0));
-                if score > rev.1 || (score == rev.1 && old_rva < rev.0) {
-                    rev.2 = rev.1;
-                    rev.1 = score;
-                    rev.0 = old_rva;
-                } else if score > rev.2 {
-                    rev.2 = score;
+                // Precompute `old_rva`'s mapped neighbor slices ONCE across all candidates.
+                let mut old_mapped_callers: Vec<(u32, CallKind)> = old_rel
+                    .callers
+                    .get(&old_rva)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|&(c, k)| state.mapped_new(c).map(|cn| (cn, k)))
+                    .collect();
+                old_mapped_callers.sort_unstable();
+                old_mapped_callers.dedup();
+
+                let mut old_mapped_callees: Vec<(u32, CallKind)> = old_rel
+                    .callees
+                    .get(&old_rva)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|&(k, kind)| state.mapped_new(k).map(|kn| (kn, kind)))
+                    .collect();
+                old_mapped_callees.sort_unstable();
+                old_mapped_callees.dedup();
+
+                let mut old_mapped_refs: Vec<u32> = old_rel
+                    .addr_taken_by
+                    .get(&old_rva)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|&r| state.mapped_new(r))
+                    .collect();
+                old_mapped_refs.sort_unstable();
+                old_mapped_refs.dedup();
+
+                let mut old_mapped_takes: Vec<u32> = old_rel
+                    .addr_takes
+                    .get(&old_rva)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|&t| state.mapped_new(t))
+                    .collect();
+                old_mapped_takes.sort_unstable();
+                old_mapped_takes.dedup();
+
+                let old_nv = NeighborVecs {
+                    callers: old_mapped_callers,
+                    callees: old_mapped_callees,
+                    refs: old_mapped_refs,
+                    takes: old_mapped_takes,
+                };
+
+                let mut old_best_rva = 0u32;
+                let mut old_best_score = -1.0f64;
+                let mut old_second_score = -1.0f64;
+                let mut old_best_reason = String::new();
+                let mut strong_pairs: Vec<(u32, f64)> = Vec::new();
+
+                for new_rva in candidate_news {
+                    let Some(nf) = new_feats.get(new_rva) else {
+                        continue;
+                    };
+                    let Some(new_gf) = new_graph.func(new_rva) else {
+                        continue;
+                    };
+                    let Some(new_nv) = new_neighbors.get(&new_rva) else {
+                        continue;
+                    };
+
+                    let Some((score, reason)) = score_propagation_candidate(
+                        old_rva,
+                        new_rva,
+                        of,
+                        nf,
+                        old_gf.thunk_target.as_ref(),
+                        new_gf.thunk_target.as_ref(),
+                        &old_nv,
+                        new_nv,
+                        &old_rel,
+                        &new_rel,
+                        &aligned_tables,
+                        &single_unm_callers,
+                        idf,
+                        state,
+                    ) else {
+                        continue;
+                    };
+
+                    if score >= strong_floor {
+                        strong_pairs.push((new_rva, score));
+                    }
+
+                    if score > old_best_score
+                        || (score == old_best_score && new_rva < old_best_rva)
+                    {
+                        old_second_score = old_best_score;
+                        old_best_score = score;
+                        old_best_rva = new_rva;
+                        old_best_reason = reason;
+                    } else if score > old_second_score {
+                        old_second_score = score;
+                    }
                 }
 
-                // Update forward best for `old_rva`.
-                if score > old_best_score || (score == old_best_score && new_rva < old_best_rva) {
-                    old_second_score = old_best_score;
-                    old_best_score = score;
-                    old_best_rva = new_rva;
-                    old_best_reason = reason;
-                } else if score > old_second_score {
-                    old_second_score = score;
-                }
-            }
-
-            if old_best_score >= opts.min_propagation_score {
-                best_for_old.insert(
-                    old_rva,
-                    (
+                let best = if old_best_score >= opts.min_propagation_score {
+                    Some((
                         old_best_rva,
                         old_best_score,
                         old_second_score.max(0.0),
                         old_best_reason,
-                    ),
-                );
+                    ))
+                } else {
+                    None
+                };
+
+                if best.is_none() && strong_pairs.is_empty() {
+                    None
+                } else {
+                    Some(Wave3OldScore {
+                        old_rva,
+                        best,
+                        strong_pairs,
+                    })
+                }
+            })
+            .collect();
+
+        // Aggregate reverse best & second-best per `new_rva`.
+        let mut best_for_new: FastU32Map<(u32, f64, f64)> = new_u32_map(per_old.len());
+        for entry_old in &per_old {
+            for &(new_rva, score) in &entry_old.strong_pairs {
+                let rev = best_for_new.entry(new_rva).or_insert((0, -1.0, -1.0));
+                if score > rev.1 || (score == rev.1 && entry_old.old_rva < rev.0) {
+                    rev.2 = rev.1;
+                    rev.1 = score;
+                    rev.0 = entry_old.old_rva;
+                } else if score > rev.2 {
+                    rev.2 = score;
+                }
             }
         }
 
         // Commit mutual-best Wave 3 matches exceeding `min_propagation_score` and `ambiguity_margin`.
         let mut mutual: Vec<(u32, u32, f64, String)> = Vec::new();
-        for (old_rva, (new_rva, old_best, old_second, reason)) in best_for_old {
+        for entry_old in per_old {
+            let Some((new_rva, old_best, old_second, reason)) = entry_old.best else {
+                continue;
+            };
             if old_best - old_second < opts.ambiguity_margin {
                 continue;
             }
             if let Some(&(rev_old, new_best, new_second)) = best_for_new.get(&new_rva) {
                 let rev_margin = new_best - new_second.max(0.0);
-                if rev_old == old_rva && rev_margin >= opts.ambiguity_margin {
-                    mutual.push((old_rva, new_rva, old_best, reason));
+                if rev_old == entry_old.old_rva && rev_margin >= opts.ambiguity_margin {
+                    mutual.push((entry_old.old_rva, new_rva, old_best, reason));
                 }
             }
         }
@@ -1880,45 +2194,40 @@ fn thunk_targets_match(
     }
 }
 
-/// Align old `DataPtrTable`s to new `DataPtrTable`s sharing matched target functions at matching
-/// offsets OR referenced by the same already-matched function.
+/// Align old `DataPtrTable`s to new `DataPtrTable`s in O(T) via inverted `new_tables` maps.
 fn align_data_ptr_tables(
     old_tables: &[DataPtrTable],
-    new_tables: &[DataPtrTable],
+    new_tables_by_ref: &FastU32Map<Vec<usize>>,
+    new_tables_by_entry: &BTreeMap<(u32, u32), Vec<usize>>,
     state: &MatchState,
 ) -> BTreeMap<usize, Vec<usize>> {
     let mut aligned: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (otid, ot) in old_tables.iter().enumerate() {
-        let mapped_refs: BTreeSet<u32> = ot
-            .referenced_by
-            .iter()
-            .filter_map(|&r| state.mapped_new(r))
-            .collect();
-        let mapped_entries: BTreeSet<(u32, u32)> = ot
-            .entries
-            .iter()
-            .filter_map(|&(off, tgt)| state.mapped_new(tgt).map(|nt| (off, nt)))
-            .collect();
-
-        if mapped_refs.is_empty() && mapped_entries.is_empty() {
-            continue;
-        }
-
-        for (ntid, nt) in new_tables.iter().enumerate() {
-            let shared_ref = mapped_refs.iter().any(|r| nt.referenced_by.contains(r));
-            let shared_entry = nt
-                .entries
-                .iter()
-                .any(|&(off, tgt)| mapped_entries.contains(&(off, tgt)));
-            if shared_ref || shared_entry {
-                aligned.entry(otid).or_default().push(ntid);
+        let mut hits: Vec<usize> = Vec::new();
+        for &r in &ot.referenced_by {
+            if let Some(rn) = state.mapped_new(r) {
+                if let Some(ntids) = new_tables_by_ref.get(&rn) {
+                    hits.extend_from_slice(ntids);
+                }
             }
+        }
+        for &(off, tgt) in &ot.entries {
+            if let Some(nt) = state.mapped_new(tgt) {
+                if let Some(ntids) = new_tables_by_entry.get(&(off, nt)) {
+                    hits.extend_from_slice(ntids);
+                }
+            }
+        }
+        if !hits.is_empty() {
+            hits.sort_unstable();
+            hits.dedup();
+            aligned.insert(otid, hits);
         }
     }
     aligned
 }
 
-/// Score a Wave 3 propagation candidate `(old_rva, new_rva)`.
+/// Score a Wave 3 propagation candidate `(old_rva, new_rva)` using precomputed sorted neighbor slices.
 #[allow(clippy::too_many_arguments)]
 fn score_propagation_candidate(
     old_rva: u32,
@@ -1927,9 +2236,12 @@ fn score_propagation_candidate(
     nf: &FunctionFeatures,
     old_thunk: Option<&ThunkTarget>,
     new_thunk: Option<&ThunkTarget>,
+    old_nv: &NeighborVecs,
+    new_nv: &NeighborVecs,
     old_rel: &RelationalIndex,
     new_rel: &RelationalIndex,
     aligned_tables: &BTreeMap<usize, Vec<usize>>,
+    single_unm_callers: &FastU32Map<()>,
     idf: &IdfTable,
     state: &MatchState,
 ) -> Option<(f64, String)> {
@@ -1950,76 +2262,38 @@ fn score_propagation_candidate(
     let mut rel_weight = 0.0f64;
     let mut unique_neighbor_bonus = 0.0f64;
 
-    // 1. Matched callers overlap.
-    let old_mapped_callers: BTreeSet<(u32, CallKind)> = old_rel
-        .callers
-        .get(&old_rva)
-        .into_iter()
-        .flatten()
-        .filter_map(|&(c, k)| state.mapped_new(c).map(|cn| (cn, k)))
-        .collect();
-    let new_matched_callers: BTreeSet<(u32, CallKind)> = new_rel
-        .callers
-        .get(&new_rva)
-        .into_iter()
-        .flatten()
-        .filter(|&&(c, _)| state.is_new_matched(c))
-        .copied()
-        .collect();
-    if !old_mapped_callers.is_empty() || !new_matched_callers.is_empty() {
-        let inter = old_mapped_callers.intersection(&new_matched_callers).count();
-        let union = old_mapped_callers.union(&new_matched_callers).count();
+    // 1. Matched callers overlap (zero-allocation sorted slice scan).
+    if !old_nv.callers.is_empty() || !new_nv.callers.is_empty() {
+        let mut i = 0usize;
+        let mut j = 0usize;
+        let mut inter = 0usize;
+        while i < old_nv.callers.len() && j < new_nv.callers.len() {
+            match old_nv.callers[i].cmp(&new_nv.callers[j]) {
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+                std::cmp::Ordering::Equal => {
+                    inter += 1;
+                    let c_new = old_nv.callers[i].0;
+                    if unique_neighbor_bonus == 0.0 && single_unm_callers.contains_key(&c_new) {
+                        unique_neighbor_bonus = 0.12;
+                    }
+                    i += 1;
+                    j += 1;
+                }
+            }
+        }
+        let union = old_nv.callers.len() + new_nv.callers.len() - inter;
         let jacc = if union > 0 { inter as f64 / union as f64 } else { 0.0 };
         rel_accum += 0.40 * jacc;
         rel_weight += 0.40;
         if inter > 0 {
             signals.push(format!("{inter} shared matched caller(s)"));
-            // Check unique unmatched callee in a shared matched caller.
-            for &(c_new, _) in old_mapped_callers.intersection(&new_matched_callers) {
-                if let Some(&c_old) = state.new_to_old.get(&c_new) {
-                    let old_unm_callees: BTreeSet<u32> = old_rel
-                        .callees
-                        .get(&c_old)
-                        .into_iter()
-                        .flatten()
-                        .map(|&(k, _)| k)
-                        .filter(|k| !state.is_old_matched(*k))
-                        .collect();
-                    let new_unm_callees: BTreeSet<u32> = new_rel
-                        .callees
-                        .get(&c_new)
-                        .into_iter()
-                        .flatten()
-                        .map(|&(k, _)| k)
-                        .filter(|k| !state.is_new_matched(*k))
-                        .collect();
-                    if old_unm_callees.len() == 1 && new_unm_callees.len() == 1 {
-                        unique_neighbor_bonus = unique_neighbor_bonus.max(0.12);
-                    }
-                }
-            }
         }
     }
 
     // 2. Matched callees overlap.
-    let old_mapped_callees: BTreeSet<(u32, CallKind)> = old_rel
-        .callees
-        .get(&old_rva)
-        .into_iter()
-        .flatten()
-        .filter_map(|&(k, kind)| state.mapped_new(k).map(|kn| (kn, kind)))
-        .collect();
-    let new_matched_callees: BTreeSet<(u32, CallKind)> = new_rel
-        .callees
-        .get(&new_rva)
-        .into_iter()
-        .flatten()
-        .filter(|&&(k, _)| state.is_new_matched(k))
-        .copied()
-        .collect();
-    if !old_mapped_callees.is_empty() || !new_matched_callees.is_empty() {
-        let inter = old_mapped_callees.intersection(&new_matched_callees).count();
-        let union = old_mapped_callees.union(&new_matched_callees).count();
+    if !old_nv.callees.is_empty() || !new_nv.callees.is_empty() {
+        let (inter, union) = sorted_inter_union(&old_nv.callees, &new_nv.callees);
         let jacc = if union > 0 { inter as f64 / union as f64 } else { 0.0 };
         rel_accum += 0.35 * jacc;
         rel_weight += 0.35;
@@ -2029,24 +2303,8 @@ fn score_propagation_candidate(
     }
 
     // 3. `addr_taken_by` overlap.
-    let old_mapped_refs: BTreeSet<u32> = old_rel
-        .addr_taken_by
-        .get(&old_rva)
-        .into_iter()
-        .flatten()
-        .filter_map(|&r| state.mapped_new(r))
-        .collect();
-    let new_matched_refs: BTreeSet<u32> = new_rel
-        .addr_taken_by
-        .get(&new_rva)
-        .into_iter()
-        .flatten()
-        .filter(|&&r| state.is_new_matched(r))
-        .copied()
-        .collect();
-    if !old_mapped_refs.is_empty() || !new_matched_refs.is_empty() {
-        let inter = old_mapped_refs.intersection(&new_matched_refs).count();
-        let union = old_mapped_refs.union(&new_matched_refs).count();
+    if !old_nv.refs.is_empty() || !new_nv.refs.is_empty() {
+        let (inter, union) = sorted_inter_union(&old_nv.refs, &new_nv.refs);
         let jacc = if union > 0 { inter as f64 / union as f64 } else { 0.0 };
         rel_accum += 0.30 * jacc;
         rel_weight += 0.30;
@@ -2056,24 +2314,8 @@ fn score_propagation_candidate(
     }
 
     // 4. `addr_takes` overlap.
-    let old_mapped_takes: BTreeSet<u32> = old_rel
-        .addr_takes
-        .get(&old_rva)
-        .into_iter()
-        .flatten()
-        .filter_map(|&t| state.mapped_new(t))
-        .collect();
-    let new_matched_takes: BTreeSet<u32> = new_rel
-        .addr_takes
-        .get(&new_rva)
-        .into_iter()
-        .flatten()
-        .filter(|&&t| state.is_new_matched(t))
-        .copied()
-        .collect();
-    if !old_mapped_takes.is_empty() || !new_matched_takes.is_empty() {
-        let inter = old_mapped_takes.intersection(&new_matched_takes).count();
-        let union = old_mapped_takes.union(&new_matched_takes).count();
+    if !old_nv.takes.is_empty() || !new_nv.takes.is_empty() {
+        let (inter, union) = sorted_inter_union(&old_nv.takes, &new_nv.takes);
         let jacc = if union > 0 { inter as f64 / union as f64 } else { 0.0 };
         rel_accum += 0.30 * jacc;
         rel_weight += 0.30;
@@ -2091,7 +2333,7 @@ fn score_propagation_candidate(
         for &(otid, ooff) in oslots {
             if let Some(ntids) = aligned_tables.get(&otid) {
                 for &(ntid, noff) in nslots {
-                    if ooff == noff && ntids.contains(&ntid) {
+                    if ooff == noff && ntids.binary_search(&ntid).is_ok() {
                         table_hit = true;
                         break;
                     }
@@ -2426,5 +2668,108 @@ mod large_index_tests {
             "candidate set should stay tightly bounded, got {}",
             cands.len()
         );
+    }
+
+    #[test]
+    fn large_candidate_index_caps_constant_heavy_functions_while_preserving_twins() {
+        let n = 800u32;
+        let mut by_rva = new_u32_map(n as usize);
+        let mut ordered_rvas = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let rva = 0x1000 + i * 0x20;
+            let hash = if i == 7 || i == 777 {
+                0xDEAD_BEEF_CAFE_0001
+            } else {
+                0x2000_0000 + u64::from(i)
+            };
+            let mut feat = dummy_feature(rva, 20 + (i % 40), 32, hash);
+            // Bucket 50 functions per constant across 16 constants -> raw union would be 800.
+            let bucket = u64::from(i / 50);
+            feat.constants.insert(0xA000 + bucket, 1);
+            by_rva.insert(rva, feat);
+            ordered_rvas.push(rva);
+        }
+        let new_feats = BinaryFeatures {
+            by_rva,
+            ordered_rvas: ordered_rvas.clone(),
+        };
+        let index = LargeBinaryCandidateIndex::build(&ordered_rvas, &new_feats);
+
+        let mut query = dummy_feature(0x9000, 20, 32, 0xDEAD_BEEF_CAFE_0001);
+        for bucket in 0..16u64 {
+            query.constants.insert(0xA000 + bucket, 1);
+        }
+        let cands = index.candidates_for(&query);
+        assert!(
+            cands.len() <= LARGE_BINARY_MAX_CANDIDATES + 16,
+            "constant-heavy candidate pool was not capped: {}",
+            cands.len()
+        );
+        assert!(cands.contains(&(0x1000 + 7 * 0x20)));
+        assert!(cands.contains(&(0x1000 + 777 * 0x20)));
+    }
+
+    #[test]
+    fn sorted_inter_union_and_indexed_table_alignment_are_exact() {
+        assert_eq!(sorted_inter_union(&[1u32, 3, 5, 7], &[2, 3, 5, 8, 9]), (2, 7));
+        assert_eq!(sorted_inter_union::<u32>(&[], &[1, 2]), (0, 2));
+        assert_eq!(sorted_inter_union(&[4u32, 8], &[4, 8]), (2, 2));
+
+        let mut state = MatchState::new(4);
+        state.try_commit(
+            0x1000,
+            0x2000,
+            MatchWave::ExactAnchor,
+            None,
+            1.0,
+            "seed".to_string(),
+        );
+        state.try_commit(
+            0x1100,
+            0x2100,
+            MatchWave::ExactAnchor,
+            None,
+            1.0,
+            "ref".to_string(),
+        );
+
+        let old_tables = [
+            DataPtrTable {
+                start_rva: 0x5000,
+                entries: vec![(0, 0x1000), (8, 0x1200)],
+                referenced_by: BTreeSet::from([0x1100]),
+            },
+            DataPtrTable {
+                start_rva: 0x6000,
+                entries: vec![(0, 0x1999)],
+                referenced_by: BTreeSet::new(),
+            },
+        ];
+        let new_tables = [
+            DataPtrTable {
+                start_rva: 0x7000,
+                entries: vec![(0, 0x2000), (8, 0x2200)],
+                referenced_by: BTreeSet::from([0x2100]),
+            },
+            DataPtrTable {
+                start_rva: 0x8000,
+                entries: vec![(0, 0x2999)],
+                referenced_by: BTreeSet::new(),
+            },
+        ];
+        let mut by_ref: FastU32Map<Vec<usize>> = new_u32_map(2);
+        let mut by_entry: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+        for (ntid, nt) in new_tables.iter().enumerate() {
+            for &r in &nt.referenced_by {
+                by_ref.entry(r).or_default().push(ntid);
+            }
+            for &(off, tgt) in &nt.entries {
+                by_entry.entry((off, tgt)).or_default().push(ntid);
+            }
+        }
+
+        let aligned = align_data_ptr_tables(&old_tables, &by_ref, &by_entry, &state);
+        assert_eq!(aligned.get(&0), Some(&vec![0]));
+        assert_eq!(aligned.get(&1), None);
     }
 }
