@@ -153,11 +153,31 @@ else()
     endif()
 endif()
 
+# Upstream Ghidra 12.2 slghscan.cc uses std::stoul() for 64-bit SLEIGH integer literals,
+# which overflows 32-bit `unsigned long` on Windows LLP64 (MSVC). Patch a build-tree copy
+# to std::stoull() without mutating the pinned _ghidra_src checkout.
+set(SLGHSCAN_PATCHED "${CMAKE_BINARY_DIR}/slghscan_patched.cc")
+file(READ "${GHIDRA_CPP_DIR}/slghscan.cc" _slghscan_src)
+string(FIND "${_slghscan_src}" "std::stoul(numtext" _stoul_pos)
+if(_stoul_pos EQUAL -1)
+    message(FATAL_ERROR "Expected std::stoul(numtext in ${GHIDRA_CPP_DIR}/slghscan.cc")
+endif()
+string(REPLACE "std::stoul(numtext" "std::stoull(numtext" _slghscan_out "${_slghscan_src}")
+file(WRITE "${SLGHSCAN_PATCHED}.tmp" "${_slghscan_out}")
+execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${SLGHSCAN_PATCHED}.tmp" "${SLGHSCAN_PATCHED}"
+    RESULT_VARIABLE _rc
+)
+if(NOT _rc EQUAL 0)
+    message(FATAL_ERROR "Failed to stage ${SLGHSCAN_PATCHED}")
+endif()
+file(REMOVE "${SLGHSCAN_PATCHED}.tmp")
+
 # Host SLEIGH compiler for producing x86-64.sla from pinned x86-64.slaspec (no Java needed).
 set(SLACOMP_SRCS ${GHIDRA_CORE_SRCS} ${GHIDRA_SLEIGH_SRCS}
     "${GHIDRA_CPP_DIR}/slgh_compile.cc"
     "${GHIDRA_CPP_DIR}/slghparse.cc"
-    "${GHIDRA_CPP_DIR}/slghscan.cc"
+    "${SLGHSCAN_PATCHED}"
 )
 add_executable(sleigh_compiler ${SLACOMP_SRCS})
 target_include_directories(sleigh_compiler PRIVATE "${GHIDRA_CPP_DIR}")
