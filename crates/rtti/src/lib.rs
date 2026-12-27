@@ -10,7 +10,7 @@ use std::collections::hash_map::RandomState;
 
 use graph::CallGraph;
 use hashbrown::HashMap as FastMap;
-use pe64::Pe64;
+use pe64::{MemoryGuard, MemoryLimitExceeded, Pe64};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
@@ -608,9 +608,23 @@ impl RttiIndex {
 
     /// Scan a Win64 PE32+ image and [`CallGraph`] with explicit [`RttiScanOptions`].
     pub fn scan_with_options(pe: &Pe64, graph: &CallGraph, opts: RttiScanOptions) -> Self {
+        Self::scan_checked(pe, graph, opts, None)
+            .expect("scan without a memory guard cannot exceed a limit")
+    }
+
+    /// Like [`Self::scan_with_options`], but stops with [`MemoryLimitExceeded`] as soon as the
+    /// explicit memory cap of `guard` is exceeded instead of only after the scan has finished.
+    pub fn scan_checked(
+        pe: &Pe64,
+        graph: &CallGraph,
+        opts: RttiScanOptions,
+        guard: Option<&MemoryGuard>,
+    ) -> Result<Self, MemoryLimitExceeded> {
+        let check = |stage: &str| guard.map_or(Ok(()), |g| g.check(stage).map(|_| ()));
         let (classes, vtables) = scanner::scan_rtti(pe, graph);
+        check("after scanning RTTI classes")?;
         let vcall_resolutions = if opts.resolve_vcalls {
-            vcall::resolve_vcalls_with_limit(pe, graph, &classes, opts.max_inline_candidates)
+            vcall::resolve_vcalls_with_limit(pe, graph, &classes, opts.max_inline_candidates, guard)?
         } else {
             Vec::new()
         };
@@ -630,8 +644,9 @@ impl RttiIndex {
             vcall_by_site: new_u32_map(0),
             classes_by_ctor: new_u32_map(0),
         };
+        check("after resolving virtual calls")?;
         index.rebuild_indices();
-        index
+        Ok(index)
     }
 
     /// Re-run virtual call resolution using this index's recovered class/vtable metadata.
@@ -1754,6 +1769,15 @@ mod tests {
         assert!(rtti_capped.vcall_matches_target(vc, 0x1010));
         assert!(rtti_capped.vcall_matches_target(vc, 0x1020));
         assert!(!rtti_capped.vcall_matches_target(vc, 0x1040));
+
+        // An explicit memory cap stops the scan itself, not only the stages around it.
+        let guard = |spec| MemoryGuard::from_spec(spec, None);
+        let tiny = guard(pe64::MemoryLimitSpec::Bytes(1));
+        let options = RttiScanOptions::default();
+        assert!(RttiIndex::scan_checked(&pe, &cg, options, Some(&tiny)).is_err());
+        let unlimited = guard(pe64::MemoryLimitSpec::Unlimited);
+        let checked = RttiIndex::scan_checked(&pe, &cg, options, Some(&unlimited)).unwrap();
+        assert_eq!(checked, RttiIndex::scan(&pe, &cg));
 
         // 3. On-demand expansion returns all 3 sorted candidates matching uncapped scan.
         let expanded = rtti_capped.vcall_candidates(vc);

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use graph::CallGraph;
 use indexmap::IndexMap;
 use pe64::Pe64;
+use rayon::prelude::*;
 
 use crate::demangle::demangle_rtti_name;
 use crate::thunk;
@@ -290,63 +291,52 @@ fn scan_vtables(
 
     // Pass 1: locate all `col_ptr_rva` where `*(u64*)col_ptr_rva == image_base + col_rva`
     // and `vtable[0] = *(u64*)(col_ptr_rva + 8)` points into an executable section.
-    let mut candidate_ptrs: Vec<(u32, u32, u32)> = Vec::new();
-    let mut seen_col_ptrs: HashSet<u32> = HashSet::new();
-
-    let mut check_col_ptr = |ptr_rva: u32| {
-        if !seen_col_ptrs.insert(ptr_rva) {
-            return;
-        }
-        let Some(va) = pe.read_u64(ptr_rva) else {
-            return;
-        };
-        let Some(col_rva) = pe.va_to_rva(va) else {
-            return;
-        };
+    let check_col_ptr = |ptr_rva: u32| -> Option<(u32, u32, u32)> {
+        let col_rva = pe.va_to_rva(pe.read_u64(ptr_rva)?)?;
         if !cols.contains_key(&col_rva) {
-            return;
+            return None;
         }
-        let Some(vtable_rva) = ptr_rva.checked_add(8) else {
-            return;
-        };
-        let Some(slot0_va) = pe.read_u64(vtable_rva) else {
-            return;
-        };
-        let Some(slot0_rva) = pe.va_to_rva(slot0_va) else {
-            return;
-        };
-        if pe.is_exec_rva(slot0_rva) && pe.read_u8(slot0_rva).is_some() {
-            candidate_ptrs.push((ptr_rva, vtable_rva, col_rva));
-        }
+        let vtable_rva = ptr_rva.checked_add(8)?;
+        let slot0_rva = pe.va_to_rva(pe.read_u64(vtable_rva)?)?;
+        (pe.is_exec_rva(slot0_rva) && pe.read_u8(slot0_rva).is_some())
+            .then_some((ptr_rva, vtable_rva, col_rva))
     };
+    let mut candidate_ptrs: Vec<(u32, u32, u32)> = Vec::new();
 
     for sec in pe.data_sections() {
         let backed = pe.section_bytes(sec).len();
         if backed < 16 {
             continue;
         }
-        let mut rel = 0usize;
-        while rel + 16 <= backed {
-            check_col_ptr(sec.virtual_address.wrapping_add(rel as u32));
-            rel += 8;
-        }
+        candidate_ptrs.par_extend(
+            (0..(backed - 8) / 8)
+                .into_par_iter()
+                .with_min_len(4096)
+                .filter_map(|i| check_col_ptr(sec.virtual_address.wrapping_add((i * 8) as u32))),
+        );
     }
     // Also inspect any 4-byte aligned DIR64 relocation in data sections in case a vtable
     // is not 8-byte aligned relative to its section start.
-    for &ptr_rva in &pe.relocs_dir64 {
-        if let Some(sec) = pe.section_of_rva(ptr_rva) {
-            if sec.is_read() && !sec.is_exec() && !sec.is_discardable() {
-                check_col_ptr(ptr_rva);
-            }
-        }
-    }
+    candidate_ptrs.par_extend(
+        pe.relocs_dir64
+            .par_iter()
+            .with_min_len(4096)
+            .filter_map(|&ptr_rva| {
+                let sec = pe.section_of_rva(ptr_rva)?;
+                if sec.is_read() && !sec.is_exec() && !sec.is_discardable() {
+                    check_col_ptr(ptr_rva)
+                } else {
+                    None
+                }
+            }),
+    );
 
-    candidate_ptrs.sort_unstable_by_key(|&(ptr_rva, _, _)| ptr_rva);
+    candidate_ptrs.sort_unstable();
+    candidate_ptrs.dedup();
     let all_col_ptr_rvas: HashSet<u32> = candidate_ptrs.iter().map(|&(p, _, _)| p).collect();
 
     // Pass 2: walk slots `vtable[0..N]` for each discovered vtable.
-    let mut vtables = Vec::with_capacity(candidate_ptrs.len());
-    for (col_ptr_rva, vtable_rva, col_rva) in candidate_ptrs {
+    let walk_vtable = |&(col_ptr_rva, vtable_rva, col_rva): &(u32, u32, u32)| {
         let col = &cols[&col_rva];
         let require_dir64 = pe.is_dir64_reloc(col_ptr_rva) && pe.is_dir64_reloc(vtable_rva);
 
@@ -392,11 +382,11 @@ fn scan_vtables(
         }
 
         if slots.is_empty() {
-            continue;
+            return None;
         }
 
         let base_subobject = find_secondary_subobject_base(&col.bases, col.subobject_offset);
-        vtables.push(VtableInfo {
+        Some(VtableInfo {
             class_name: col.demangled_name.clone(),
             mangled_class_name: col.mangled_name.clone(),
             vtable_rva,
@@ -406,8 +396,13 @@ fn scan_vtables(
             is_primary: col.subobject_offset == 0,
             base_subobject,
             slots,
-        });
-    }
+        })
+    };
+    let mut vtables: Vec<VtableInfo> = candidate_ptrs
+        .par_iter()
+        .with_min_len(64)
+        .filter_map(walk_vtable)
+        .collect();
 
     vtables.sort_unstable_by_key(|v| v.vtable_rva);
     vtables

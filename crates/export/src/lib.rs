@@ -494,6 +494,31 @@ mod tests {
     }
 
     #[test]
+    fn prebuilt_display_names_match_single_lookups() {
+        let mut bundle = synthetic_bundle();
+        // Without symbols, labels fall through to imports, vtables, slots and `sub_<rva>`.
+        for with_symbols in [true, false] {
+            if !with_symbols {
+                bundle.symbols.clear();
+                for f in &mut bundle.functions {
+                    f.name = None;
+                }
+            }
+            let mut rvas: Vec<u32> = vec![0, 0x1234_5678];
+            rvas.extend(bundle.functions.iter().map(|f| f.primary_rva));
+            rvas.extend(bundle.call_edges.iter().map(|e| e.callee_rva));
+            for vt in &bundle.vtables {
+                rvas.push(vt.vtable_rva);
+                rvas.extend(vt.slots.iter().flat_map(|s| [s.func_rva, s.resolved_target_rva]));
+            }
+            let names = bundle.display_names();
+            for rva in rvas {
+                assert_eq!(names.get(rva), bundle.display_name(rva), "label for {rva:#x}");
+            }
+        }
+    }
+
+    #[test]
     fn neighborhood_diagram_filters_by_depth_and_styles_edges() {
         let bundle = synthetic_bundle();
 

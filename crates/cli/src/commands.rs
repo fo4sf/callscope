@@ -1,6 +1,7 @@
 //! Target resolution and execution of all 18 `callscope` subcommands.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -34,8 +35,8 @@ use reloc::{
     RelocOptions, RelocReport, RelocStatus, VtableDiff, VtableSlotStatus,
 };
 use rtti::{
-    ClassInfo, RttiIndex, RttiSummary, SlotOverride, VcallConfidence, VcallResolution, VtableInfo,
-    VtableSlotRef,
+    ClassInfo, NarrowedRoot, RttiIndex, RttiScanOptions, RttiSummary, SlotOverride,
+    VcallCandidate, VcallConfidence, VcallResolution, VtableInfo, VtableSlotRef,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -158,11 +159,15 @@ impl AnalysisContext {
             pe_path.display()
         ))?;
 
-        let rtti = if resolve_vcalls {
-            RttiIndex::scan(&pe, &graph)
-        } else {
-            RttiIndex::scan_without_vcalls(&pe, &graph)
-        };
+        let rtti = RttiIndex::scan_checked(
+            &pe,
+            &graph,
+            RttiScanOptions {
+                resolve_vcalls,
+                ..RttiScanOptions::default()
+            },
+            Some(guard),
+        )?;
         guard.check(&format!("after scanning RTTI for `{}`", pe_path.display()))?;
 
         let mut symbols = pe.symbol_table();
@@ -2631,7 +2636,7 @@ fn render_vtable(out: &mut String, vt: &VtableInfo, ctx: &AnalysisContext) {
 // ============================================================================
 
 #[derive(Serialize)]
-struct VcallOutput {
+struct VcallOutput<'a> {
     count: usize,
     slot_offset_filter: Option<u32>,
     func_filter: Option<u32>,
@@ -2639,7 +2644,7 @@ struct VcallOutput {
     guard_cf: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
-    vcalls: Vec<VcallResolution>,
+    vcalls: Vec<Cow<'a, VcallResolution>>,
 }
 
 fn parse_vcall_slot_offset(rtti: &RttiIndex, raw: &str) -> Result<u32, String> {
@@ -2688,6 +2693,15 @@ fn parse_vcall_slot_offset(rtti: &RttiIndex, raw: &str) -> Result<u32, String> {
     }
 }
 
+/// Matching candidates listed per truncated site by `vcall --class`.
+const MAX_CLASS_MATCHES_PER_SITE: usize = 32;
+/// Matching candidates listed across all truncated sites by `vcall --class`.
+const MAX_CLASS_MATCHES_TOTAL: usize = 250_000;
+/// Number of collected call sites between live memory-cap checks.
+const VCALL_GUARD_INTERVAL: usize = 1024;
+/// Narrowed class names shown per row in the `vcall` text table.
+const MAX_NARROWED_IN_TABLE: usize = 8;
+
 fn cmd_vcall(
     args: &VcallArgs,
     global: &GlobalOpts,
@@ -2711,58 +2725,24 @@ fn cmd_vcall(
         None => None,
     };
     let class_lower = args.class_pat.as_ref().map(|c| c.to_ascii_lowercase());
+    // Sites with the same confidence, scope and slot share one (potentially huge) expansion:
+    // the number of matching classes plus the first few of them.
+    type ExpansionKey = (VcallConfidence, Vec<NarrowedRoot>, usize);
+    let mut class_matches: HashMap<ExpansionKey, (usize, Vec<VcallCandidate>)> = HashMap::new();
+    let mut expanded_total = 0usize;
+    let mut sites_without_list = 0usize;
 
-    let vcalls: Vec<VcallResolution> = ctx
-        .rtti
-        .vcall_resolutions
-        .iter()
-        .filter_map(|vc| {
-            if let Some(off) = slot_offset_filter {
-                if vc.slot_offset != off {
-                    return None;
-                }
-            }
-            if let Some(fn_rva) = func_filter {
-                if vc.caller_rva != fn_rva {
-                    return None;
-                }
-            }
-            if let Some(pat) = &class_lower {
-                let narrowed_hit = vc
-                    .narrowed_root_classes()
-                    .iter()
-                    .any(|n| n.to_ascii_lowercase().contains(pat));
-                if !vc.candidates_truncated {
-                    let cand_hit = vc.candidates.iter().any(|c| {
-                        c.class_name.to_ascii_lowercase().contains(pat)
-                            || c.mangled_class_name.to_ascii_lowercase().contains(pat)
-                    });
-                    if !narrowed_hit && !cand_hit {
-                        return None;
-                    }
-                    return Some(vc.clone());
-                }
-                let matched: Vec<_> = ctx
-                    .rtti
-                    .vcall_candidates(vc)
-                    .into_iter()
-                    .filter(|c| {
-                        c.class_name.to_ascii_lowercase().contains(pat)
-                            || c.mangled_class_name.to_ascii_lowercase().contains(pat)
-                    })
-                    .collect();
-                if !narrowed_hit && matched.is_empty() {
-                    return None;
-                }
-                let mut out_vc = vc.clone();
-                if !matched.is_empty() {
-                    let total = out_vc.candidate_count().max(matched.len());
-                    out_vc.total_candidate_count = total;
-                    out_vc.candidates = matched;
-                    out_vc.candidates_truncated = out_vc.candidates.len() < total;
-                }
-                return Some(out_vc);
-            }
+    let mut vcalls: Vec<Cow<'_, VcallResolution>> = Vec::new();
+    for vc in &ctx.rtti.vcall_resolutions {
+        if slot_offset_filter.is_some_and(|off| vc.slot_offset != off)
+            || func_filter.is_some_and(|fn_rva| vc.caller_rva != fn_rva)
+        {
+            continue;
+        }
+        if vcalls.len().is_multiple_of(VCALL_GUARD_INTERVAL) {
+            guard.check("while collecting virtual call sites")?;
+        }
+        let Some(pat) = &class_lower else {
             if func_filter.is_some() && vc.candidates_truncated {
                 let mut out_vc = vc.clone();
                 let mut expanded = ctx.rtti.vcall_candidates(vc);
@@ -2771,14 +2751,68 @@ fn cmd_vcall(
                 out_vc.total_candidate_count = total;
                 out_vc.candidates = expanded;
                 out_vc.candidates_truncated = out_vc.candidates.len() < total;
-                return Some(out_vc);
+                vcalls.push(Cow::Owned(out_vc));
+            } else {
+                vcalls.push(Cow::Borrowed(vc));
             }
-            Some(vc.clone())
-        })
-        .collect();
+            continue;
+        };
+
+        let class_hit = |c: &VcallCandidate| {
+            c.class_name.to_ascii_lowercase().contains(pat)
+                || c.mangled_class_name.to_ascii_lowercase().contains(pat)
+        };
+        let narrowed_hit = vc
+            .narrowed_root_classes()
+            .iter()
+            .any(|n| n.to_ascii_lowercase().contains(pat));
+        if !vc.candidates_truncated {
+            if narrowed_hit || vc.candidates.iter().any(class_hit) {
+                vcalls.push(Cow::Borrowed(vc));
+            }
+            continue;
+        }
+        let (match_count, matched) = class_matches
+            .entry((vc.confidence, vc.narrowed_root_scopes(), vc.slot_index))
+            .or_insert_with(|| {
+                let mut all = ctx.rtti.vcall_candidates(vc);
+                all.retain(class_hit);
+                let count = all.len();
+                all.truncate(MAX_CLASS_MATCHES_PER_SITE);
+                all.shrink_to_fit();
+                (count, all)
+            });
+        if *match_count == 0 {
+            if narrowed_hit {
+                vcalls.push(Cow::Borrowed(vc));
+            }
+            continue;
+        }
+        let mut out_vc = vc.clone();
+        let total = out_vc.candidate_count().max(*match_count);
+        // A broad pattern can match thousands of classes at each of 100,000+ sites. Every site is
+        // still reported with its exact count, but only a bounded number of candidates is copied.
+        out_vc.candidates = if expanded_total + matched.len() <= MAX_CLASS_MATCHES_TOTAL {
+            expanded_total += matched.len();
+            matched.clone()
+        } else {
+            sites_without_list += 1;
+            Vec::new()
+        };
+        out_vc.total_candidate_count = total;
+        out_vc.candidates_truncated = out_vc.candidates.len() < total;
+        vcalls.push(Cow::Owned(out_vc));
+    }
 
     let mut warnings = Vec::new();
     if let Some(w) = guard_cf_vcall_warning(&ctx.pe, &ctx.graph.summary()) {
+        eprintln!("warning: {w}");
+        warnings.push(w);
+    }
+    if sites_without_list > 0 {
+        let w = format!(
+            "`--class` pattern is very broad: {sites_without_list} matching call site(s) are listed with candidate counts only; use a more specific --class, --slot or --func to list their candidates"
+        );
         eprintln!("warning: {w}");
         warnings.push(w);
     }
@@ -2822,6 +2856,8 @@ fn cmd_vcall(
         ("Narrowed", Align::Left),
         ("Candidates", Align::Left),
     ]);
+    let mut labels: HashMap<u32, String> = HashMap::new();
+    let mut label = |rva: u32| labels.entry(rva).or_insert_with(|| ctx.label(rva)).clone();
     for vc in &payload.vcalls {
         let conf_str = match vc.confidence {
             VcallConfidence::ExactLocal => "ExactLocal",
@@ -2832,7 +2868,7 @@ fn cmd_vcall(
             .candidates
             .iter()
             .map(|c| {
-                let sym = ctx.label(c.resolved_target_rva);
+                let sym = label(c.resolved_target_rva);
                 let adj = c
                     .adjustor_delta
                     .map(|d| format!(" adj:{d:+}"))
@@ -2860,10 +2896,16 @@ fn cmd_vcall(
         let narrowed_display = if narrowed_roots.is_empty() {
             "-".to_string()
         } else {
-            narrowed_roots.join(", ")
+            // One very long cell would pad this column in every row; `--json` lists them all.
+            let shown = narrowed_roots.len().min(MAX_NARROWED_IN_TABLE);
+            let mut text = narrowed_roots[..shown].join(", ");
+            if narrowed_roots.len() > shown {
+                let _ = write!(text, ", ... (+{} more)", narrowed_roots.len() - shown);
+            }
+            text
         };
         tbl.push_row([
-            format!("{} ({})", ctx.label(vc.caller_rva), fmt_rva(vc.caller_rva)),
+            format!("{} ({})", label(vc.caller_rva), fmt_rva(vc.caller_rva)),
             fmt_rva(vc.site_rva),
             format!("#{} (+0x{:x})", vc.slot_index, vc.slot_offset),
             vc.base_reg.clone().unwrap_or_else(|| "-".to_string()),
@@ -6238,7 +6280,15 @@ fn cmd_export(
             &GraphBuildOptions::for_profile(reloc_profile),
             Some(guard),
         )?;
-        let new_rtti = RttiIndex::scan_without_vcalls(&new_pe, &new_graph);
+        let new_rtti = RttiIndex::scan_checked(
+            &new_pe,
+            &new_graph,
+            RttiScanOptions {
+                resolve_vcalls: false,
+                ..RttiScanOptions::default()
+            },
+            Some(guard),
+        )?;
         guard.check("after loading new PE for export reloc")?;
         let reloc_opts = RelocOptions {
             use_export_names: args.use_exports,

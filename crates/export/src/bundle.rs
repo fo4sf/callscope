@@ -2,7 +2,7 @@
 //! MSVC x64 RTTI/vtables, hook safety audits, cross-build relocation, crash unwind,
 //! dynamic trace merge, Address Library validation, and contract verification reports.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use addrlib::{AddrLibValidationReport, ContractReport};
 use graph::{CallEdge, CallGraph, CallGraphSummary, IndirectCallSite};
@@ -74,6 +74,37 @@ impl ExportFunction {
     /// True if `rva` falls inside any chunk of this function.
     pub fn contains_rva(&self, rva: u32) -> bool {
         self.chunks.iter().any(|c| c.contains(rva))
+    }
+}
+
+/// Label for a vtable itself (`slot == None`) or for one of its slots.
+fn vtable_label(vt: &VtableInfo, slot: Option<usize>) -> String {
+    match (slot, &vt.base_subobject) {
+        (None, Some(base)) => format!("{}::`vftable'{{for `{base}`}}", vt.class_name),
+        (None, None) => format!("{}::`vftable'", vt.class_name),
+        (Some(slot), Some(base)) => format!("{}[{base}]::slot_{slot}", vt.class_name),
+        (Some(slot), None) => format!("{}::slot_{slot}", vt.class_name),
+    }
+}
+
+/// Prebuilt label lookup returned by [`CallMapBundle::display_names`].
+pub(crate) struct DisplayNames<'a> {
+    bundle: &'a CallMapBundle,
+    imports: HashMap<u32, &'a graph::ResolvedImport>,
+    vtable_entries: HashMap<u32, (&'a VtableInfo, Option<usize>)>,
+}
+
+impl DisplayNames<'_> {
+    pub(crate) fn get(&self, rva: u32) -> String {
+        if let Some(name) = self.bundle.symbol_name(rva) {
+            name.to_string()
+        } else if let Some(imp) = self.imports.get(&rva) {
+            imp.display_name()
+        } else if let Some(&(vt, slot)) = self.vtable_entries.get(&rva) {
+            vtable_label(vt, slot)
+        } else {
+            format!("sub_{rva:x}")
+        }
     }
 }
 
@@ -296,21 +327,40 @@ impl CallMapBundle {
         }
         for vt in &self.vtables {
             if vt.vtable_rva == rva {
-                return match &vt.base_subobject {
-                    Some(base) => format!("{}::`vftable'{{for `{base}`}}", vt.class_name),
-                    None => format!("{}::`vftable'", vt.class_name),
-                };
+                return vtable_label(vt, None);
             }
             for slot in &vt.slots {
                 if slot.resolved_target_rva == rva || slot.func_rva == rva {
-                    return match &vt.base_subobject {
-                        Some(base) => format!("{}[{base}]::slot_{}", vt.class_name, slot.index),
-                        None => format!("{}::slot_{}", vt.class_name, slot.index),
-                    };
+                    return vtable_label(vt, Some(slot.index));
                 }
             }
         }
         format!("sub_{rva:x}")
+    }
+
+    /// Index every label source once, for callers that label many addresses.
+    /// [`DisplayNames::get`] returns the same label as [`Self::display_name`].
+    pub(crate) fn display_names(&self) -> DisplayNames<'_> {
+        let mut imports = HashMap::new();
+        for edge in &self.call_edges {
+            if let Some(imp) = &edge.import {
+                imports.entry(edge.callee_rva).or_insert(imp);
+            }
+        }
+        let mut vtable_entries = HashMap::new();
+        for vt in &self.vtables {
+            vtable_entries.entry(vt.vtable_rva).or_insert((vt, None));
+            for slot in &vt.slots {
+                for rva in [slot.resolved_target_rva, slot.func_rva] {
+                    vtable_entries.entry(rva).or_insert((vt, Some(slot.index)));
+                }
+            }
+        }
+        DisplayNames {
+            bundle: self,
+            imports,
+            vtable_entries,
+        }
     }
 
     /// Serialize this bundle to compact JSON.
