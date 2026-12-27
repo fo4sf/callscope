@@ -1,6 +1,6 @@
 # Testing Guide for `callscope` (Humans & AI Agents)
 
-> **Instructions for AI Agents:** If a user pointed you at `https://github.com/fo4sf/callscope` to test or review `callscope`, follow this file end to end without needing additional prompts. Pick the mode(s) matching your environment, run the commands below, verify the `Current Release Focus Areas`, and submit a clean-room report using the template at the bottom.
+> **Instructions for AI Agents:** If a user pointed you at `https://github.com/fo4sf/callscope` to test or review `callscope`, follow this file end to end without needing additional prompts. Pick the mode(s) matching your environment, run the commands below, verify the `Current Release Focus Areas`, and submit a clean-room report using the template in Section 3. If you are contributing code fixes or optimizations, follow Section 4 to open a clean-room fork PR.
 
 **Current Release Under Test:** `v0.1.8`
 **Repository:** https://github.com/fo4sf/callscope
@@ -191,6 +191,31 @@ gh issue comment 1 --repo fo4sf/callscope --body-file report.md
 
 #### Verdict
 - **<PASS / PASS WITH CAVEATS / FAIL>** — <1–2 sentence summary>
+```
+
+---
+
+## 4. Contributing Fixes & Opening a PR (Humans & AI Agents)
+
+Found a bug, speedup, or memory improvement? Open a Pull Request from a fork against `fo4sf/callscope` `main`. Paste this prompt directly to an AI agent working on your fork or local checkout:
+
+```text
+Please fork https://github.com/fo4sf/callscope and open a Pull Request with your fixes or optimizations against `fo4sf/callscope` `main`.
+
+Steps:
+1. Create a clean feature branch off `main` (e.g. `fix/<short-name>` or `perf/<short-name>`).
+2. Before committing, verify `git status` and `git diff` are strictly clean-room (policy `D-PIP-34`):
+   - Do NOT commit any game binaries, crash dumps, exported bundles/reports, raw hex addresses/RVAs, byte patterns, or local paths (e.g. `C:\Users\...`).
+   - Do NOT bump the crate version in `Cargo.toml` (maintainers cut release tags after merging).
+3. Run verification and fix any warnings:
+   - `cargo test --workspace` (or `cargo test --workspace --lib` on Windows without clang/ld)
+   - `cargo clippy --workspace --all-targets -- -D warnings`
+   - `python -m unittest discover -s scripts -v`
+4. Fork `fo4sf/callscope` to your GitHub account (e.g. `gh repo fork fo4sf/callscope --remote=true`), push your branch to your fork, and open a PR targeting `fo4sf/callscope:main`.
+5. In the PR description, include:
+   - A concise summary of each change and fix
+   - Clean-room before/after timings, peak RAM, and export parity results (timings/RAM/aggregate counts only — no game data)
+   - The exact test and clippy commands you ran and their results
 ```
 
 ---

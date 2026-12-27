@@ -59,9 +59,17 @@ flowchart LR
 
 ## Quick-Start: Download or Build
 
-### Testing & Reviewing (Humans & AI Agents)
+### Testing, Reviewing & Contributing (Humans & AI Agents)
 
-> **Want to test `callscope` (or point an AI agent at this repo to test it)?** See **[`TESTING.md`](TESTING.md)** — it is kept up to date on every release with exact focus areas, copy-paste commands for source/binary/plugin testing, clean-room rules, and the report template for **[Issue #1](https://github.com/fo4sf/callscope/issues/1)**.
+> **Want to test, review, or contribute to `callscope` (or point an AI agent at this repo)?** See **[`TESTING.md`](TESTING.md)** — it is kept up to date on every release with exact focus areas, copy-paste commands for source/binary/plugin testing, clean-room rules, the report template for **[Issue #1](https://github.com/fo4sf/callscope/issues/1)** / **[Discussions](https://github.com/fo4sf/callscope/discussions)**, and the fork PR guide.
+
+**Copy-paste prompt for any AI agent:**
+```text
+Point yourself at https://github.com/fo4sf/callscope and read TESTING.md first.
+
+- If testing or benchmarking: run the matching mode(s) in TESTING.md (Mode A source/fixtures, Mode B release binary, Mode C plugin scanner), verify the Current Release Focus Areas, and post a clean-room report using the template on Issue #1 or Discussions.
+- If contributing fixes or optimizations: fork https://github.com/fo4sf/callscope, create a feature branch off `main`, do NOT bump `Cargo.toml` version, keep everything strictly clean-room (no game binaries, crash dumps, exported reports, raw hex addresses/RVAs, byte patterns, or local paths), run `cargo test --workspace` (or `--lib` on Windows without clang/ld), `cargo clippy --workspace --all-targets -- -D warnings`, and `python -m unittest discover -s scripts -v`, then push to your fork and open a PR targeting `fo4sf/callscope:main` with a concise summary, clean-room before/after timings & peak RAM (if applicable), and exact verification results.
+```
 
 ### Option 1 — Download Pre-Built Binary (Recommended for Testing)
 
