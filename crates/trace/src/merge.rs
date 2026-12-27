@@ -693,11 +693,15 @@ pub fn merge_trace(
             if let Some(vc) = rtti.vcall_at(site_rva) {
                 if let Some(cand) = vc.candidates.iter().find(|c| c.func_rva == callee_rva) {
                     callee_rva = cand.resolved_target_rva;
-                } else if vc.candidates_truncated {
+                } else if vc.candidates_truncated && rtti.vcall_matches_target(vc, callee_rva) {
                     if let Some(slot_ref) = rtti
                         .vtables_containing_func(callee_rva)
                         .into_iter()
-                        .find(|s| s.func_rva == callee_rva && s.slot_index == vc.slot_index)
+                        .find(|s| {
+                            s.func_rva == callee_rva
+                                && s.slot_index == vc.slot_index
+                                && rtti.vcall_matches_target(vc, s.resolved_target_rva)
+                        })
                     {
                         callee_rva = slot_ref.resolved_target_rva;
                     }
@@ -721,35 +725,11 @@ pub fn merge_trace(
         let entry = edge_map.entry(key).or_insert_with(|| {
             // For truncated (>32 candidate) vcall sites we deliberately omit seeding all
             // untraced Cartesian pairs in `edge_map`; instead verify each observed dynamic edge
-            // directly against RTTI in O(1)/O(H) so known static targets stay `StaticAndDynamic`.
+            // directly against RTTI (preserving multi-root hierarchies and pure-stub exclusion)
+            // so known static targets stay `StaticAndDynamic` and excluded stubs stay `DynamicOnly`.
             if let Some(vc) = rtti.vcall_at(site_rva) {
                 if vc.candidates_truncated && rtti.vcall_matches_target(vc, callee_rva) {
-                    let mut matched_classes: Vec<String> = rtti
-                        .vtables_containing_func(callee_rva)
-                        .into_iter()
-                        .filter(|s| s.slot_index == vc.slot_index)
-                        .filter(|s| {
-                            if vc.confidence != rtti::VcallConfidence::HierarchyNarrowed {
-                                return true;
-                            }
-                            let Some(root_name) = vc.narrowed_class.as_deref() else {
-                                return true;
-                            };
-                            let Some(root) = rtti.class_by_name(root_name) else {
-                                return true;
-                            };
-                            s.mangled_class_name == root.mangled_name
-                                || rtti.class_by_name(&s.mangled_class_name).is_some_and(|c| {
-                                    c.bases
-                                        .iter()
-                                        .skip(1)
-                                        .any(|b| b.mangled_name == root.mangled_name)
-                                })
-                        })
-                        .map(|s| s.class_name)
-                        .collect();
-                    matched_classes.sort();
-                    matched_classes.dedup();
+                    let matched_classes = rtti.vcall_matching_classes(vc, callee_rva);
                     return MergedEdge {
                         caller_rva,
                         site_rva,

@@ -910,6 +910,126 @@ class TestCallmapSqlite(unittest.TestCase):
         self.assertEqual(callees_txt.returncode, 0, msg=callees_txt.stderr)
         self.assertIn("(33 candidates omitted)", callees_txt.stdout)
 
+    def test_ingest_rejects_missing_required_field_preserving_existing_db(self) -> None:
+        before_bytes = self.db_path.read_bytes()
+
+        incomplete = json.loads(json.dumps(self.bundle))
+        del incomplete["functions"]
+        bad_path = self.tmp_dir / "missing_functions.json"
+        bad_path.write_text(json.dumps(incomplete), encoding="utf-8")
+
+        res = run_cli("callmap_sqlite.py", ["ingest", str(bad_path), "--db", str(self.db_path)])
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("missing required field 'functions'", res.stderr)
+        self.assertEqual(self.db_path.read_bytes(), before_bytes)
+
+    def test_multi_root_hierarchy_and_pure_stub_exclusion_in_sqlite(self) -> None:
+        bundle = json.loads(json.dumps(self.bundle))
+        # Add a pure-virtual stub slot at slot_index=3 targeting a new function 0x1600 (`pure_trap_stub`)
+        bundle["functions"].append(
+            {
+                "primary_rva": 0x1600,
+                "name": "pure_trap_stub",
+                "chunks": [{"start": 0x1600, "end": 0x1604}],
+                "size_bytes": 4,
+                "insn_count": 1,
+                "is_leaf_inferred": False,
+                "is_thunk": False,
+                "has_cold_chunks": False,
+                "icf_group_id": None,
+                "prolog_size": 0,
+                "stack_alloc_bytes": 0,
+                "has_ehandler": False,
+                "eh_kind": "None",
+                "callers_count": 0,
+                "callees_count": 0,
+                "strings": [],
+            }
+        )
+        bundle["vtables"].append(
+            {
+                "class_name": "TrapClass",
+                "mangled_class_name": ".?AVTrapClass@@",
+                "vtable_rva": 0x2200,
+                "col_rva": 0x21F0,
+                "subobject_offset": 0,
+                "cd_offset": 0,
+                "is_primary": True,
+                "base_subobject": None,
+                "slots": [
+                    {
+                        "index": 3,
+                        "byte_offset": 24,
+                        "func_rva": 0x1600,
+                        "is_pure_stub": True,
+                        "adjustor_delta": None,
+                        "resolved_target_rva": 0x1600,
+                    }
+                ],
+            }
+        )
+        # 1. Multi-root truncated HierarchyNarrowed (`narrowed_class=None`, `narrowed_classes=["BaseA", "Derived"]`)
+        bundle["vcall_resolutions"].append(
+            {
+                "caller_rva": 4096,
+                "site_rva": 4130,
+                "slot_offset": 24,
+                "slot_index": 3,
+                "base_reg": "rax",
+                "is_tail": False,
+                "confidence": "HierarchyNarrowed",
+                "narrowed_class": None,
+                "narrowed_classes": ["BaseA", "Derived"],
+                "candidates": [],
+                "total_candidate_count": 34,
+                "candidates_truncated": True,
+            }
+        )
+        # 2. Truncated SlotWide site at slot_index=3 (concrete slots exist, so pure_trap_stub must be excluded!)
+        bundle["vcall_resolutions"].append(
+            {
+                "caller_rva": 4096,
+                "site_rva": 4140,
+                "slot_offset": 24,
+                "slot_index": 3,
+                "base_reg": "rax",
+                "is_tail": False,
+                "confidence": "SlotWide",
+                "narrowed_class": None,
+                "narrowed_classes": [],
+                "candidates": [],
+                "total_candidate_count": 35,
+                "candidates_truncated": True,
+            }
+        )
+
+        test_path = self.tmp_dir / "multi_root_pure.json"
+        test_db = self.tmp_dir / "multi_root_pure.sqlite3"
+        test_path.write_text(json.dumps(bundle), encoding="utf-8")
+        res = run_cli("callmap_sqlite.py", ["ingest", str(test_path), "--db", str(test_db), "--json"])
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+
+        # Concrete target `LeafDerived::render` (5248) is matched by BOTH the multi-root HierarchyNarrowed
+        # site (4130) and the SlotWide site (4140).
+        callers_concrete = json.loads(
+            run_cli(
+                "callmap_sqlite.py",
+                ["callers", "LeafDerived::render", "--db", str(test_db), "--json"],
+            ).stdout
+        )
+        sites_concrete = {v["site_rva"] for v in callers_concrete["vcall_callers"]}
+        self.assertIn(4130, sites_concrete)
+        self.assertIn(4140, sites_concrete)
+
+        # Excluded pure-virtual stub `pure_trap_stub` (0x1600) must NOT match either truncated site!
+        callers_pure = json.loads(
+            run_cli(
+                "callmap_sqlite.py",
+                ["callers", "pure_trap_stub", "--db", str(test_db), "--json"],
+            ).stdout
+        )
+        self.assertEqual(callers_pure["vcall_callers"], [])
+
     def test_stats_json_and_text(self) -> None:
         res_json = run_cli("callmap_sqlite.py", ["stats", "--db", str(self.db_path), "--json"])
         self.assertEqual(res_json.returncode, 0, msg=res_json.stderr)

@@ -2391,9 +2391,9 @@ fn cmd_vcall(args: &VcallArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
             }
             if let Some(pat) = &class_lower {
                 let narrowed_hit = vc
-                    .narrowed_class
-                    .as_deref()
-                    .is_some_and(|n| n.to_ascii_lowercase().contains(pat));
+                    .narrowed_root_classes()
+                    .iter()
+                    .any(|n| n.to_ascii_lowercase().contains(pat));
                 if !vc.candidates_truncated {
                     let cand_hit = vc.candidates.iter().any(|c| {
                         c.class_name.to_ascii_lowercase().contains(pat)
@@ -2425,7 +2425,7 @@ fn cmd_vcall(args: &VcallArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
                 }
                 return Some(out_vc);
             }
-            if func_filter.is_some() && vc.candidates_truncated && vc.candidates.is_empty() {
+            if func_filter.is_some() && vc.candidates_truncated {
                 let mut out_vc = vc.clone();
                 let mut expanded = ctx.rtti.vcall_candidates(vc);
                 let total = out_vc.candidate_count().max(expanded.len());
@@ -2504,13 +2504,19 @@ fn cmd_vcall(args: &VcallArgs, global: &GlobalOpts) -> Result<CommandOutcome, St
                 cands.push(format!("... (+{omitted} more, {total} total)"));
             }
         }
+        let narrowed_roots = vc.narrowed_root_classes();
+        let narrowed_display = if narrowed_roots.is_empty() {
+            "-".to_string()
+        } else {
+            narrowed_roots.join(", ")
+        };
         tbl.push_row([
             format!("{} ({})", ctx.label(vc.caller_rva), fmt_rva(vc.caller_rva)),
             fmt_rva(vc.site_rva),
             format!("#{} (+0x{:x})", vc.slot_index, vc.slot_offset),
             vc.base_reg.clone().unwrap_or_else(|| "-".to_string()),
             conf_str.to_string(),
-            vc.narrowed_class.clone().unwrap_or_else(|| "-".to_string()),
+            narrowed_display,
             cands.join("; "),
         ]);
     }

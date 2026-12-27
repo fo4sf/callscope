@@ -85,7 +85,7 @@ impl DiagramOptions {
 enum NodeKey {
     Function(u32),
     Import(u32),
-    VcallOmitted(u32, usize),
+    VcallOmitted(u32, u32, usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -144,7 +144,7 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
 
     let mut import_labels: FastMap<u32, String, RandomState> =
         FastMap::with_hasher(RandomState::new());
-    let mut vcall_omitted_labels: FastMap<(u32, usize), String, RandomState> =
+    let mut vcall_omitted_labels: FastMap<(u32, u32, usize), String, RandomState> =
         FastMap::with_hasher(RandomState::new());
     let mut edge_map: IndexMap<(NodeKey, NodeKey, DiagramEdgeKind), DiagramEdge> = IndexMap::new();
 
@@ -217,20 +217,20 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
                 let total = vc.candidate_count();
                 let omitted = total.saturating_sub(vc.candidates.len());
                 if omitted > 0 {
-                    let to = NodeKey::VcallOmitted(vc.caller_rva, vc.slot_index);
+                    let to = NodeKey::VcallOmitted(vc.caller_rva, vc.site_rva, vc.slot_index);
                     let label = if vc.candidates.is_empty() {
                         format!(
-                            "vcall slot #{}\n({total} candidates omitted)",
-                            vc.slot_index
+                            "vcall slot #{} @ 0x{:x}\n({total} candidates omitted)",
+                            vc.slot_index, vc.site_rva
                         )
                     } else {
                         format!(
-                            "vcall slot #{}\n(+{omitted} omitted / {total} total)",
-                            vc.slot_index
+                            "vcall slot #{} @ 0x{:x}\n(+{omitted} omitted / {total} total)",
+                            vc.slot_index, vc.site_rva
                         )
                     };
                     vcall_omitted_labels
-                        .entry((vc.caller_rva, vc.slot_index))
+                        .entry((vc.caller_rva, vc.site_rva, vc.slot_index))
                         .or_insert(label);
                     edge_map.entry((from, to, kind)).or_insert(DiagramEdge {
                         from,
@@ -415,10 +415,10 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
                 .get(&iat_rva)
                 .cloned()
                 .unwrap_or_else(|| bundle.display_name(iat_rva)),
-            NodeKey::VcallOmitted(caller_rva, slot_index) => vcall_omitted_labels
-                .get(&(caller_rva, slot_index))
+            NodeKey::VcallOmitted(caller_rva, site_rva, slot_index) => vcall_omitted_labels
+                .get(&(caller_rva, site_rva, slot_index))
                 .cloned()
-                .unwrap_or_else(|| format!("vcall slot #{slot_index} (omitted)")),
+                .unwrap_or_else(|| format!("vcall slot #{slot_index} @ 0x{site_rva:x} (omitted)")),
         };
         nodes.insert(*key, label);
     }
@@ -440,7 +440,7 @@ fn dot_node_id(key: NodeKey) -> String {
     match key {
         NodeKey::Function(rva) => format!("fn_{rva:x}"),
         NodeKey::Import(rva) => format!("imp_{rva:x}"),
-        NodeKey::VcallOmitted(rva, slot) => format!("vcall_omit_{rva:x}_{slot}"),
+        NodeKey::VcallOmitted(_, site_rva, slot) => format!("vcall_omit_{site_rva:x}_{slot}"),
     }
 }
 
@@ -448,7 +448,7 @@ fn mermaid_node_id(key: NodeKey) -> String {
     match key {
         NodeKey::Function(rva) => format!("n_{rva:x}"),
         NodeKey::Import(rva) => format!("imp_{rva:x}"),
-        NodeKey::VcallOmitted(rva, slot) => format!("vcall_omit_{rva:x}_{slot}"),
+        NodeKey::VcallOmitted(_, site_rva, slot) => format!("vcall_omit_{site_rva:x}_{slot}"),
     }
 }
 
@@ -525,7 +525,7 @@ pub fn export_dot(bundle: &CallMapBundle, opts: &DiagramOptions) -> String {
                     );
                 }
             }
-            NodeKey::VcallOmitted(_, _) => {
+            NodeKey::VcallOmitted(_, _, _) => {
                 let _ = writeln!(
                     out,
                     "  {id} [label=\"{}\", shape=box, style=\"dashed,filled\", fillcolor=\"#2e1065\", color=\"#a78bfa\", fontcolor=\"#ede9fe\"];",
@@ -671,7 +671,7 @@ pub fn export_mermaid_calls(bundle: &CallMapBundle, opts: &DiagramOptions) -> St
                     import_ids.push(id);
                 }
             }
-            NodeKey::VcallOmitted(_, _) => {
+            NodeKey::VcallOmitted(_, _, _) => {
                 let _ = writeln!(out, "    {id}[\"{safe_label}\"]");
                 vcall_omit_ids.push(id);
             }

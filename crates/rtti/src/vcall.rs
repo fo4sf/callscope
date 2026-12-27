@@ -1227,6 +1227,7 @@ impl<'a> ResolveCtx<'a> {
                         .find(|v| v.subobject_offset == *subobject_offset)
                     {
                         if let Some(cand) = self.make_candidate(*class_idx, vt, slot_index, false) {
+                            let name = cls.demangled_name.clone();
                             return Some(VcallResolution {
                                 caller_rva: site.caller_rva,
                                 site_rva: site.site_rva,
@@ -1235,7 +1236,8 @@ impl<'a> ResolveCtx<'a> {
                                 base_reg: site.base_reg.clone(),
                                 is_tail: site.is_tail,
                                 confidence: VcallConfidence::ExactLocal,
-                                narrowed_class: Some(cls.demangled_name.clone()),
+                                narrowed_class: Some(name.clone()),
+                                narrowed_classes: vec![name],
                                 candidates: vec![cand],
                                 total_candidate_count: 1,
                                 candidates_truncated: false,
@@ -1254,6 +1256,7 @@ impl<'a> ResolveCtx<'a> {
                         slot_index,
                     );
                     if total_count > 0 {
+                        let name = self.classes[*class_idx].demangled_name.clone();
                         return Some(VcallResolution {
                             caller_rva: site.caller_rva,
                             site_rva: site.site_rva,
@@ -1262,7 +1265,8 @@ impl<'a> ResolveCtx<'a> {
                             base_reg: site.base_reg.clone(),
                             is_tail: site.is_tail,
                             confidence: VcallConfidence::HierarchyNarrowed,
-                            narrowed_class: Some(self.classes[*class_idx].demangled_name.clone()),
+                            narrowed_class: Some(name.clone()),
+                            narrowed_classes: vec![name],
                             candidates: cands,
                             total_candidate_count: total_count,
                             candidates_truncated: truncated,
@@ -1294,11 +1298,14 @@ impl<'a> ResolveCtx<'a> {
                         }
                     }
                     if !refs.is_empty() {
-                        let unique_class = if refs
+                        let mut narrowed_classes: Vec<String> = refs
                             .iter()
-                            .all(|&(ci, _)| self.classes[ci].demangled_name == self.classes[refs[0].0].demangled_name)
-                        {
-                            Some(self.classes[refs[0].0].demangled_name.clone())
+                            .map(|&(ci, _)| self.classes[ci].demangled_name.clone())
+                            .collect();
+                        narrowed_classes.sort();
+                        narrowed_classes.dedup();
+                        let unique_class = if narrowed_classes.len() == 1 {
+                            Some(narrowed_classes[0].clone())
                         } else {
                             None
                         };
@@ -1317,6 +1324,7 @@ impl<'a> ResolveCtx<'a> {
                             is_tail: site.is_tail,
                             confidence: VcallConfidence::HierarchyNarrowed,
                             narrowed_class: unique_class,
+                            narrowed_classes,
                             candidates: cands,
                             total_candidate_count: total_count,
                             candidates_truncated: truncated,
@@ -1334,8 +1342,8 @@ impl<'a> ResolveCtx<'a> {
             let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
             let mut hint_classes: HashSet<usize> = HashSet::new();
             for (root_idx, off_opt) in hints {
-                hint_classes.insert(root_idx);
                 let root = &self.classes[root_idx];
+                let mut matched_root = false;
                 for c_idx in std::iter::once(root_idx)
                     .chain(self.descendants_by_class[root_idx].iter().copied())
                 {
@@ -1345,6 +1353,7 @@ impl<'a> ResolveCtx<'a> {
                         if let Some(vt) = find_corresponding_vtable(cls, root, is_root, off) {
                             if let Some(slot) = vt.slots.get(slot_index) {
                                 if !slot.is_pure_stub {
+                                    matched_root = true;
                                     if let Some(vt_idx) = cls
                                         .vtables
                                         .iter()
@@ -1364,18 +1373,22 @@ impl<'a> ResolveCtx<'a> {
                     } else {
                         for (vt_idx, vt) in cls.vtables.iter().enumerate() {
                             if let Some(slot) = vt.slots.get(slot_index) {
-                                if !slot.is_pure_stub
-                                    && seen.insert((
+                                if !slot.is_pure_stub {
+                                    matched_root = true;
+                                    if seen.insert((
                                         cls.demangled_name.as_str(),
                                         vt.subobject_offset,
                                         slot.resolved_target_rva,
-                                    ))
-                                {
-                                    refs.push((c_idx, vt_idx));
+                                    )) {
+                                        refs.push((c_idx, vt_idx));
+                                    }
                                 }
                             }
                         }
                     }
+                }
+                if matched_root {
+                    hint_classes.insert(root_idx);
                 }
             }
             if !refs.is_empty() {
@@ -1385,9 +1398,14 @@ impl<'a> ResolveCtx<'a> {
                     slot_index,
                     self.max_inline_candidates,
                 );
-                let narrowed_class = if hint_classes.len() == 1 {
-                    let only = *hint_classes.iter().next().unwrap();
-                    Some(self.classes[only].demangled_name.clone())
+                let mut narrowed_classes: Vec<String> = hint_classes
+                    .iter()
+                    .map(|&ci| self.classes[ci].demangled_name.clone())
+                    .collect();
+                narrowed_classes.sort();
+                narrowed_classes.dedup();
+                let narrowed_class = if narrowed_classes.len() == 1 {
+                    Some(narrowed_classes[0].clone())
                 } else {
                     None
                 };
@@ -1400,6 +1418,7 @@ impl<'a> ResolveCtx<'a> {
                     is_tail: site.is_tail,
                     confidence: VcallConfidence::HierarchyNarrowed,
                     narrowed_class,
+                    narrowed_classes,
                     candidates: cands,
                     total_candidate_count: total_count,
                     candidates_truncated: truncated,
@@ -1423,6 +1442,7 @@ impl<'a> ResolveCtx<'a> {
             is_tail: site.is_tail,
             confidence: VcallConfidence::SlotWide,
             narrowed_class: None,
+            narrowed_classes: Vec::new(),
             candidates,
             total_candidate_count,
             candidates_truncated,
@@ -1614,58 +1634,75 @@ pub(crate) fn slot_wide_candidates_for_classes(
 }
 
 /// On-demand full hierarchy candidate computation for `root_idx` and all its derived classes.
+#[allow(dead_code)]
 pub(crate) fn hierarchy_candidates_for_class(
     classes: &[ClassInfo],
     root_idx: usize,
     root_subobj_offset: Option<u32>,
     slot_index: usize,
 ) -> Vec<VcallCandidate> {
-    let Some(root) = classes.get(root_idx) else {
+    hierarchy_candidates_for_classes(classes, &[root_idx], root_subobj_offset, slot_index)
+}
+
+/// On-demand full hierarchy candidate computation across one or more root classes and all of
+/// their derived classes, applying the same non-pure stub exclusion as [`resolve_vcalls`].
+pub(crate) fn hierarchy_candidates_for_classes(
+    classes: &[ClassInfo],
+    root_indices: &[usize],
+    root_subobj_offset: Option<u32>,
+    slot_index: usize,
+) -> Vec<VcallCandidate> {
+    if root_indices.is_empty() {
         return Vec::new();
-    };
+    }
     let mut refs = Vec::new();
     let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
 
-    for (c_idx, cls) in classes.iter().enumerate() {
-        let is_root = c_idx == root_idx;
-        let in_hierarchy = is_root
-            || cls
-                .bases
-                .iter()
-                .skip(1)
-                .any(|b| b.mangled_name == root.mangled_name);
-        if !in_hierarchy {
+    for &root_idx in root_indices {
+        let Some(root) = classes.get(root_idx) else {
             continue;
-        }
-        if let Some(off) = root_subobj_offset {
-            if let Some(vt) = find_corresponding_vtable(cls, root, is_root, off) {
-                if let Some(slot) = vt.slots.get(slot_index) {
-                    if !slot.is_pure_stub {
-                        if let Some(vt_idx) =
-                            cls.vtables.iter().position(|v| v.vtable_rva == vt.vtable_rva)
-                        {
-                            if seen.insert((
-                                cls.demangled_name.as_str(),
-                                vt.subobject_offset,
-                                slot.resolved_target_rva,
-                            )) {
-                                refs.push((c_idx, vt_idx));
+        };
+        for (c_idx, cls) in classes.iter().enumerate() {
+            let is_root = c_idx == root_idx;
+            let in_hierarchy = is_root
+                || cls
+                    .bases
+                    .iter()
+                    .skip(1)
+                    .any(|b| b.mangled_name == root.mangled_name);
+            if !in_hierarchy {
+                continue;
+            }
+            if let Some(off) = root_subobj_offset {
+                if let Some(vt) = find_corresponding_vtable(cls, root, is_root, off) {
+                    if let Some(slot) = vt.slots.get(slot_index) {
+                        if !slot.is_pure_stub {
+                            if let Some(vt_idx) =
+                                cls.vtables.iter().position(|v| v.vtable_rva == vt.vtable_rva)
+                            {
+                                if seen.insert((
+                                    cls.demangled_name.as_str(),
+                                    vt.subobject_offset,
+                                    slot.resolved_target_rva,
+                                )) {
+                                    refs.push((c_idx, vt_idx));
+                                }
                             }
                         }
                     }
                 }
-            }
-        } else {
-            for (vt_idx, vt) in cls.vtables.iter().enumerate() {
-                if let Some(slot) = vt.slots.get(slot_index) {
-                    if !slot.is_pure_stub
-                        && seen.insert((
-                            cls.demangled_name.as_str(),
-                            vt.subobject_offset,
-                            slot.resolved_target_rva,
-                        ))
-                    {
-                        refs.push((c_idx, vt_idx));
+            } else {
+                for (vt_idx, vt) in cls.vtables.iter().enumerate() {
+                    if let Some(slot) = vt.slots.get(slot_index) {
+                        if !slot.is_pure_stub
+                            && seen.insert((
+                                cls.demangled_name.as_str(),
+                                vt.subobject_offset,
+                                slot.resolved_target_rva,
+                            ))
+                        {
+                            refs.push((c_idx, vt_idx));
+                        }
                     }
                 }
             }

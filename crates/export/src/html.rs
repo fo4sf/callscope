@@ -590,12 +590,27 @@ const HTML_SCRIPT: &str = r###"(function () {
 
       const vcallsHtml = vcalls.length
         ? '<table><thead><tr><th>Site</th><th>Slot</th><th>Confidence</th><th>Candidates</th></tr></thead><tbody>' +
-          vcalls.map(vc =>
-            '<tr><td class="mono">' + hex(vc.site_rva) + '</td>' +
-            '<td class="mono">slot ' + vc.slot_index + ' (+' + hex(vc.slot_offset) + ')</td>' +
-            '<td><span class="badge ' + (vc.confidence === 'ExactLocal' ? 'b-safe' : (vc.confidence === 'HierarchyNarrowed' ? 'b-info' : 'b-caution')) + '">' + esc(vc.confidence) + '</span>' + (vc.narrowed_class ? ' <span class="mono">' + esc(vc.narrowed_class) + '</span>' : '') + '</td>' +
-            '<td>' + (vc.candidates || []).map(c => '<div>' + esc(c.class_name) + (c.adjustor_delta != null ? ' <span class="badge b-purple">this' + c.adjustor_delta + '</span>' : '') + ' &rarr; ' + fnLink(c.resolved_target_rva) + '</div>').join("") + '</td></tr>'
-          ).join("") + '</tbody></table>'
+          vcalls.map(vc => {
+            const cands = vc.candidates || [];
+            const total = Math.max(vc.total_candidate_count || 0, cands.length);
+            const roots = (vc.narrowed_classes && vc.narrowed_classes.length)
+              ? vc.narrowed_classes
+              : (vc.narrowed_class ? [vc.narrowed_class] : []);
+            let candHtml = cands.map(c => '<div>' + esc(c.class_name) + (c.adjustor_delta != null ? ' <span class="badge b-purple">this' + c.adjustor_delta + '</span>' : '') + ' &rarr; ' + fnLink(c.resolved_target_rva) + '</div>').join("");
+            if (vc.candidates_truncated) {
+              if (cands.length === 0) {
+                candHtml = '<span class="badge b-caution">truncated</span> ' + total + ' candidates omitted';
+              } else {
+                candHtml += '<div><span class="badge b-caution">+' + (total - cands.length) + ' more (' + total + ' total)</span></div>';
+              }
+            } else if (total === 0) {
+              candHtml = '<span style="color:var(--muted)">no RTTI slot match (0 candidates)</span>';
+            }
+            return '<tr><td class="mono">' + hex(vc.site_rva) + '</td>' +
+              '<td class="mono">slot ' + vc.slot_index + ' (+' + hex(vc.slot_offset) + ')</td>' +
+              '<td><span class="badge ' + (vc.confidence === 'ExactLocal' ? 'b-safe' : (vc.confidence === 'HierarchyNarrowed' ? 'b-info' : 'b-caution')) + '">' + esc(vc.confidence) + '</span>' + (roots.length ? ' <span class="mono">' + esc(roots.join(', ')) + '</span>' : '') + '</td>' +
+              '<td>' + candHtml + '</td></tr>';
+          }).join("") + '</tbody></table>'
         : (indirects.length
           ? '<ul class="list-clean">' + indirects.map(ic => '<li class="mono">' + hex(ic.site_rva) + ' · ' + esc(ic.kind) + (ic.base_reg ? ' (' + esc(ic.base_reg) + ')' : '') + '</li>').join("") + '</ul>'
           : '<div class="kpi-sub">No indirect or virtual call sites.</div>');
@@ -765,11 +780,17 @@ const HTML_SCRIPT: &str = r###"(function () {
     const vcallAll = DATA.vcall_resolutions || [];
     const vcallRows = vcallAll.filter(vc => {
       if (!q) return true;
-      const hay = (nameOf(vc.caller_rva) + " " + hex(vc.site_rva) + " " + (vc.narrowed_class || "") + " " + (vc.candidates || []).map(c => c.class_name).join(" ")).toLowerCase();
+      const roots = (vc.narrowed_classes && vc.narrowed_classes.length)
+        ? vc.narrowed_classes
+        : (vc.narrowed_class ? [vc.narrowed_class] : []);
+      const hay = (nameOf(vc.caller_rva) + " " + hex(vc.site_rva) + " " + roots.join(" ") + " " + (vc.candidates || []).map(c => c.class_name).join(" ")).toLowerCase();
       return hay.includes(q);
     }).map(vc => {
       const cands = vc.candidates || [];
       const total = Math.max(vc.total_candidate_count || 0, cands.length);
+      const roots = (vc.narrowed_classes && vc.narrowed_classes.length)
+        ? vc.narrowed_classes
+        : (vc.narrowed_class ? [vc.narrowed_class] : []);
       let candHtml = cands.map(c => esc(c.class_name) + ' &rarr; ' + fnLink(c.resolved_target_rva)).join('<br>');
       if (vc.candidates_truncated) {
         if (cands.length === 0) {
@@ -783,7 +804,7 @@ const HTML_SCRIPT: &str = r###"(function () {
       return '<tr><td>' + fnLink(vc.caller_rva) + '</td>' +
         '<td class="mono">' + hex(vc.site_rva) + '</td>' +
         '<td class="mono">slot ' + vc.slot_index + ' (+' + hex(vc.slot_offset) + ')</td>' +
-        '<td><span class="badge ' + (vc.confidence === 'ExactLocal' ? 'b-safe' : (vc.confidence === 'HierarchyNarrowed' ? 'b-info' : 'b-caution')) + '">' + esc(vc.confidence) + '</span>' + (vc.narrowed_class ? ' ' + esc(vc.narrowed_class) : '') + '</td>' +
+        '<td><span class="badge ' + (vc.confidence === 'ExactLocal' ? 'b-safe' : (vc.confidence === 'HierarchyNarrowed' ? 'b-info' : 'b-caution')) + '">' + esc(vc.confidence) + '</span>' + (roots.length ? ' ' + esc(roots.join(', ')) : '') + '</td>' +
         '<td>' + candHtml + '</td></tr>';
     }).join("");
 

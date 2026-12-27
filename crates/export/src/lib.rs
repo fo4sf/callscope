@@ -633,8 +633,23 @@ mod tests {
                 is_tail: false,
                 confidence: rtti::VcallConfidence::SlotWide,
                 narrowed_class: None,
+                narrowed_classes: Vec::new(),
                 candidates: Vec::new(),
                 total_candidate_count: 33,
+                candidates_truncated: true,
+            },
+            rtti::VcallResolution {
+                caller_rva: 0x1000,
+                site_rva: 0x1018,
+                slot_offset: 0,
+                slot_index: 0,
+                base_reg: Some("rax".to_string()),
+                is_tail: false,
+                confidence: rtti::VcallConfidence::HierarchyNarrowed,
+                narrowed_class: None,
+                narrowed_classes: vec!["Type0".to_string(), "Type1".to_string()],
+                candidates: Vec::new(),
+                total_candidate_count: 50,
                 candidates_truncated: true,
             },
             rtti::VcallResolution {
@@ -646,6 +661,7 @@ mod tests {
                 is_tail: false,
                 confidence: rtti::VcallConfidence::SlotWide,
                 narrowed_class: None,
+                narrowed_classes: Vec::new(),
                 candidates: Vec::new(),
                 total_candidate_count: 0,
                 candidates_truncated: false,
@@ -659,6 +675,7 @@ mod tests {
                 is_tail: false,
                 confidence: rtti::VcallConfidence::ExactLocal,
                 narrowed_class: Some("Widget".to_string()),
+                narrowed_classes: vec!["Widget".to_string()],
                 candidates: vec![rtti::VcallCandidate {
                     class_name: "Widget".to_string(),
                     mangled_class_name: ".?AVWidget@@".to_string(),
@@ -672,21 +689,30 @@ mod tests {
                 candidates_truncated: false,
             },
         ];
-        bundle.rtti_summary.vcall_count = 3;
+        bundle.rtti_summary.vcall_count = 4;
         bundle.rtti_summary.exact_local_vcall_count = 1;
+        bundle.rtti_summary.hierarchy_narrowed_vcall_count = 1;
         bundle.rtti_summary.slot_wide_vcall_count = 2;
 
-        // DOT & Mermaid emit a summary node for the truncated 33-candidate site rather than dropping it.
+        // DOT & Mermaid emit distinct summary nodes for each truncated site in the same function
+        // even when both target slot #0 with different omission counts (33 vs 50).
         let full_dot = export_dot(&bundle, &DiagramOptions::full());
         let full_mmd = export_mermaid_calls(&bundle, &DiagramOptions::full());
-        assert!(full_dot.contains("vcall_omit_1000_0"));
+        assert!(full_dot.contains("vcall_omit_1010_0"));
         assert!(full_dot.contains("33 candidates omitted"));
-        assert!(full_mmd.contains("vcall_omit_1000_0"));
+        assert!(full_dot.contains("vcall_omit_1018_0"));
+        assert!(full_dot.contains("50 candidates omitted"));
+        assert!(full_mmd.contains("vcall_omit_1010_0"));
         assert!(full_mmd.contains("33 candidates omitted"));
+        assert!(full_mmd.contains("vcall_omit_1018_0"));
+        assert!(full_mmd.contains("50 candidates omitted"));
 
-        // HTML explorer includes truncated-candidate rendering logic.
+        // HTML explorer includes truncated-candidate rendering logic in BOTH Functions and RTTI tabs.
         let html = export_html(&bundle);
-        assert!(html.contains("candidates omitted"));
+        assert!(
+            html.matches("candidates omitted").count() >= 2,
+            "HTML must render omission labels in both Functions and RTTI tabs"
+        );
         assert!(html.contains("no RTTI slot match"));
 
         // Clean-room summary separates EHANDLER vs UHANDLER-only and RTTI-matched vs empty vcalls.
@@ -694,17 +720,17 @@ mod tests {
         assert_eq!(safe.structure.eh_function_count, 1);
         assert_eq!(safe.structure.unwind_handler_only_count, 1);
         assert_eq!(safe.structure.eh_kind_counts.get("CxxFrameHandler4"), Some(&2));
-        assert_eq!(safe.rtti.vcall_count, 3);
-        assert_eq!(safe.rtti.resolved_vcall_count, 2);
+        assert_eq!(safe.rtti.vcall_count, 4);
+        assert_eq!(safe.rtti.resolved_vcall_count, 3);
         assert_eq!(safe.rtti.unique_target_vcall_count, 1);
-        assert_eq!(safe.rtti.multi_target_vcall_count, 1);
+        assert_eq!(safe.rtti.multi_target_vcall_count, 2);
         assert_eq!(safe.rtti.unresolved_empty_vcall_count, 1);
 
         let md = safe.to_markdown();
         assert!(md.contains("| Exception-Handler Functions (EHANDLER) | 1 |"));
         assert!(md.contains("| Unwind-Only Handler Functions (UHANDLER) | 1 |"));
         assert!(md.contains(
-            "Virtual Call Sites (Detected):** 3 (With RTTI targets: 2 [unique: 1, multi: 1], Unmatched/empty: 1;"
+            "Virtual Call Sites (Detected):** 4 (With RTTI targets: 3 [unique: 1, multi: 2], Unmatched/empty: 1;"
         ));
         assert!(
             check_clean_room_leaks(&md).is_empty(),
