@@ -1,8 +1,8 @@
 # callscope
 
-**`callscope`** is a standalone Win64 PE32+ static and hybrid binary analysis toolkit written in pure Rust, paired with zero-dependency Python 3.12 companion scripts for SQLite caching and interoperability with [`NoahBPeterson/c2scope`](https://github.com/NoahBPeterson/c2scope) and [`chaosen3/open-decomp-library`](https://github.com/chaosen3/open-decomp-library) (`odl`).
+**`callscope`** is a standalone Win64 PE32+ static, hybrid, and native decompilation toolkit organized as an **11-crate Rust workspace** plus an optional zero-Java, zero-Python **native C++ decompiler worker** (`callscope-decomp`, built from pinned `Ghidra_12.2_build`), paired with zero-dependency Python 3.12 companion scripts for interoperability with [`NoahBPeterson/c2scope`](https://github.com/NoahBPeterson/c2scope) and [`chaosen3/open-decomp-library`](https://github.com/chaosen3/open-decomp-library) (`odl`).
 
-It recovers `.pdata`/`.xdata` functions (including non-contiguous `UNW_FLAG_CHAININFO` cold chunks and inferred leaf functions), builds static call graphs and cross-references, reconstructs MSVC x64 RTTI class hierarchies and primary/secondary multiple-inheritance vtables, audits inline/vtable/callsite/IAT hook safety, relocates functions and hook portfolios across builds, unwinds Win64 minidumps, merges dynamic runtime call traces, validates Address Library v2/v5 mappings with fail-closed declarative contracts, and exports interactive single-file HTML5 explorers, Graphviz DOT, Mermaid diagrams, and zero-address redacted summaries (policy `D-PIP-34`).
+It recovers `.pdata`/`.xdata` functions (including non-contiguous `UNW_FLAG_CHAININFO` cold chunks and inferred leaf functions), builds static call graphs and cross-references, reconstructs MSVC x64 RTTI class hierarchies and primary/secondary multiple-inheritance vtables, audits inline/vtable/callsite/IAT hook safety, relocates functions and hook portfolios across builds, matches functions across divergent games/engines via structural "Rosetta Stone" anchoring (`rosetta`, e.g. Fallout 4 -> Creation Kit / Starfield), unwinds Win64 minidumps, merges dynamic runtime call traces, validates Address Library v2/v5 mappings with fail-closed declarative contracts, stores indexed pure-Rust SQLite caches (`export --sqlite` + `db`) and version-portable clean-room WAL annotation maps (`map` + `reloc --carry-over`), emits labeled `iced-x86` disassembly and native C++ Ghidra 12.2 decompilation (`dump --mode asm|c|both`), and exports interactive single-file HTML5 explorers, Graphviz DOT, Mermaid diagrams, and zero-address redacted summaries (policy `D-PIP-34`).
 
 ---
 
@@ -12,7 +12,8 @@ It recovers `.pdata`/`.xdata` functions (including non-contiguous `UNW_FLAG_CHAI
 
 - **Zero copyrighted binaries in tree:** Offline testing uses only deterministically compiled synthetic Win64 PE32+ DLLs, minidumps, traces, and Address Libraries built from scratch in `fixtures/src/`.
 - **Public container-format interoperability:** `pe64`, `rtti`, and `trace` implement standard Microsoft PE32+ / `.pdata` / `.xdata` / MSVC x64 RTTI / Windows `MDMP` formats, and `addrlib` reads and writes the publicly documented open-source Address Library v2 (`HEADER_V2`) and v5 (`HEADER_V5`) binary layouts.
-- **Zero-address redacted exports (`--safe-summary-md` / `--safe-summary-json`, policy `D-PIP-34`):** `D-PIP-34` is the clean-room redaction policy enforced by `callscope` for shareable reports. Whenever structural findings, RTTI hierarchies, slot shift deltas, or hook-safety verdicts must be shared in issues, pull requests, or clean-room repositories, `callscope export` produces purely symbolic summaries stripped of raw RVAs, virtual addresses (including bare or name-embedded `14xxxxxxx`/`18xxxxxxx`/`7ffxxxxxxxxx` addresses), `0x...` hex offsets, `.exe+0x`/`.dll+0x` expressions, disassembler/hook address-suffixed auto-symbols, byte signatures, x86-64 instruction listings, and reverse-engineering tool terms — deterministically verified fail-closed by `export::check_clean_room_leaks`.
+- **Zero-address redacted exports (`--safe-summary-md` / `--safe-summary-json` / `map export-jsonl --clean-room`, policy `D-PIP-34`):** `D-PIP-34` is the clean-room redaction policy enforced by `callscope` for shareable reports. Whenever structural findings, RTTI hierarchies, slot shift deltas, hook-safety verdicts, or map claims must be shared in issues, pull requests, or clean-room repositories, `callscope` produces purely symbolic outputs stripped of raw RVAs, virtual addresses (including bare or name-embedded `14xxxxxxx`/`18xxxxxxx`/`7ffxxxxxxxxx` addresses), `0x...` hex offsets, `.exe+0x`/`.dll+0x` expressions, disassembler/hook address-suffixed auto-symbols, byte signatures, x86-64 instruction listings, Ghidra-C pseudocode idioms (`CONCAT*`, `SUB*`, `ZEXT*`, `SEXT*`, `undefined*`, `uVar*`, `param_*`, `local_*`, `in_*`, `unaff_*`, `extraout_*`, pointer-cast derefs), and reverse-engineering tool terms — deterministically verified fail-closed by `export::check_clean_room_leaks`.
+- **Version-portable clean-room maps (`callscope.map.v1`):** Enforces a 3-tier boundary — *Tier A* (local-only retail binaries, `callmap.sqlite.v1` caches, `dump` disassembly/decompiled C), *Tier B* (version-portable WAL SQLite maps holding only names, signatures, confidence tiers `confirmed > carried_over > ai_guess`, clean-room notes, and signal-category provenance — zero game bytes or decompiled code), and *Tier C* (shareable D-PIP-34-gated summaries and `--clean-room` exports).
 - **Symbolic C++17 contract guards (`addrlib-check --cpp-out`):** Generated `constexpr` C++17 contract headers emit only symbolic Address Library IDs, class names, and 0-based vtable slot indices (zero raw RVAs, zero hex literals, zero byte dumps).
 - **Zero-leak cross-tool bridge (`scripts/c2scope_odl_bridge.py suggest-tools`):** Emits symbolic placeholders and verified `odl` vocabulary payloads audited fail-closed before output.
 
@@ -20,40 +21,51 @@ It recovers `.pdata`/`.xdata` functions (including non-contiguous `UNW_FLAG_CHAI
 
 ## Architecture Overview
 
-`callscope` is organized as a 9-crate Rust workspace plus zero-dependency Python 3.12 companion scripts and a deterministic Win64 PE32+ fixture suite:
+`callscope` is organized as an **11-crate Rust workspace** plus a standalone native C++ decompiler worker (`worker/`), zero-dependency Python 3.12 companion scripts, and a deterministic Win64 PE32+ fixture suite:
 
 ```mermaid
 flowchart LR
-    PE["pe64\nPE32+, .pdata/.xdata,\nCHAININFO, strings, symbols"] --> GR["graph\niced-x86 call graph,\nxrefs, indirects, ICF"]
+    PE["pe64\nPE32+, SHA-256, packed,\n.pdata/.xdata, CHAININFO"] --> GR["graph\niced-x86 call graph,\nprovenance, xrefs, ICF"]
     PE --> RTTI["rtti\nMSVC x64 COL/CHD/vtables,\nMI adjustors, vcall"]
     GR --> RTTI
     PE --> HA["hookaudit\n5B/14B detour audit,\nstrategy ranker, sigs"]
     GR --> HA
     RTTI --> HA
-    HA --> REL["reloc\n3-wave stripped matcher,\nvtable diffs, hook portfolio"]
+    HA --> REL["reloc\n3-wave stripped matcher,\nvtable diffs, hook portfolio,\ncross-game rosetta"]
     GR --> TR["trace\nMDMP .pdata/.xdata unwind,\ntrace.edge.v1 merge"]
     RTTI --> TR
     HA --> AL["addrlib\nVersionLib v2/v5 validator,\nplugin scanner, contracts"]
     REL --> EXP["export\ncallmap.v1, HTML5, DOT,\nMermaid, safe summary"]
     TR --> EXP
     AL --> EXP
-    EXP --> CLI["cli\nStandalone callscope binary\n(18 subcommands)"]
-    EXP --> PY1["scripts/callmap_sqlite.py\nIndexed SQLite cache"]
+    EXP --> DB["db\ncallmap.sqlite.v1 cache,\ncallscope.map.v1 WAL map"]
+    REL --> DB
+    PE --> DEC["decomp\niced-x86 labeled disasm,\nworker pool, lazy RTTI types"]
+    GR --> DEC
+    RTTI --> DEC
+    DEC --> WRK["worker/\ncallscope-decomp (C++)\npinned Ghidra 12.2, zero Java"]
+    EXP --> CLI["cli\nStandalone callscope binary\n(22 subcommands)"]
+    DB --> CLI
+    DEC --> CLI
+    EXP --> PY1["scripts/callmap_sqlite.py\nLegacy SQLite helper"]
     EXP --> PY2["scripts/c2scope_odl_bridge.py\nc2scope & odl bridge"]
 ```
 
 | Component | Path | Responsibility |
 | :--- | :--- | :--- |
-| **`pe64`** | `crates/pe64` | Pure-Rust Win64 PE32+ parser: sections, standard & delay imports, exports, `DIR64` relocs, Load Config `GuardCFFunctionTable` (`GFIDS`) RVAs, `.pdata`/`.xdata` unwind decoder, global `UNW_FLAG_CHAININFO` cold-chunk inversion, EH handler classification (`CxxFrameHandler3`, `CxxFrameHandler4`, `CScopeTable`), ASCII/UTF-16LE string scanner, multi-format `SymbolTable` overlay loader (`JSON`, `c2builds`, `JSONL`, `CSV`), and cross-platform hardware RAM detection + adaptive `MemoryProfile`/`MemoryGuard` (`memory.rs`). |
-| **`graph`** | `crates/graph` | Parallel or chunked low-RAM `iced-x86` x86-64 function decoder (`GraphBuildOptions`) covering `.pdata` chunks + `GFIDS` + gap-scanned and inferred non-`.pdata` leaves, direct/tail/import call edges with transparent thunk unwrapping, non-IAT indirect call classification (`VtableSlot`, `RipMem`, `RegDirect`, `OtherMem`), RIP-relative data/string/code-addr-taken xrefs, `DIR64` pointer xrefs, intra-function branches, and exact + RIP-masked ICF clustering. |
+| **`pe64`** | `crates/pe64` | Pure-Rust Win64 PE32+ parser: SHA-256 hashing, packed/high-entropy section detection, sections, standard & delay imports, exports, `DIR64` relocs, Load Config `GuardCFFunctionTable` (`GFIDS`) RVAs, `.pdata`/`.xdata` unwind decoder, global `UNW_FLAG_CHAININFO` cold-chunk inversion, EH handler classification (`CxxFrameHandler3`, `CxxFrameHandler4`, `CScopeTable`), ASCII/UTF-16LE string scanner, multi-format `SymbolTable` overlay loader (`JSON`, `c2builds`, `JSONL`, `CSV`), and cross-platform hardware RAM detection + adaptive `MemoryProfile`/`MemoryGuard` (`memory.rs`). |
+| **`graph`** | `crates/graph` | Parallel or chunked low-RAM `iced-x86` x86-64 function decoder (`GraphBuildOptions`) covering `.pdata` chunks + `GFIDS` + inferred non-`.pdata` leaves with `FunctionProvenance` tagging (unreferenced gap leaves skipped by default; opt in with `--include-unreferenced`), direct/tail/import call edges with transparent thunk unwrapping, non-IAT indirect call classification (`VtableSlot`, `RipMem`, `RegDirect`, `OtherMem`), RIP-relative data/string/code-addr-taken xrefs, `DIR64` pointer xrefs, intra-function branches, and exact + RIP-masked ICF clustering. |
 | **`rtti`** | `crates/rtti` | MSVC x64 RTTI (`RTTICompleteObjectLocator`, `TypeDescriptor`, `RTTIClassHierarchyDescriptor`, `RTTIBaseClassDescriptor`) scanner, RTTI name demangler, primary/secondary/virtual-base MI vtable recovery, `_purecall` stub detection, `this`-adjustor/`vtordisp` thunk decoding, shape-based deleting destructors, ctor/dtor identification, per-slot override matrices, and object-based dataflow `VcallResolution` (`ExactLocal`, `HierarchyNarrowed`, `SlotWide`). |
 | **`hookaudit`** | `crates/hookaudit` | Automated hook-site safety auditor: 5-byte `rel32` and 14-byte `abs64` stolen-byte analysis, RIP-relative relocation patching, branch-into-stolen-bytes hazards, `.xdata` prologue overlap/split checks, LTCG non-standard register liveness, hotpatch padding & single-pass `CaveMap` feasibility, ranked strategies (`IatHook`, `VtableSwap`, `CallsitePatch`, `InlineDetour5B`, `InlineDetour14B`), single-callsite audit, and verified-unique masked byte signatures with ICF anchor suggestions. |
-| **`reloc`** | `crates/reloc` | 3-wave stripped/hinted cross-build binary relocation (`ExactAnchor` -> `StructuralFingerprint` -> `CallgraphPropagation`) with bracketed exact-code disambiguation, `code_changed` detection on matched functions, compact 256-bit streaming RIP-masked digests and staged `PreparedRelocBinary` low-RAM mode (releasing `old_pe` + `old_graph` before loading `new_pe`), tightened `InlinedIntoCallers` and `Ambiguous` classification, RTTI vtable slot diffing (`Inserted`, `Removed`, `SlotShifted`, `TargetChanged`), and hook portfolio re-auditing. |
+| **`reloc`** | `crates/reloc` | 3-wave stripped/hinted cross-build binary relocation (`ExactAnchor` -> `StructuralFingerprint` -> `CallgraphPropagation`) with bracketed exact-code disambiguation, `code_changed` detection, compact 256-bit streaming RIP-masked digests and staged `PreparedRelocBinary` low-RAM mode (releasing `old_pe` + `old_graph` before loading `new_pe`), `InlinedIntoCallers` and `Ambiguous` classification, RTTI vtable slot diffing, hook portfolio re-auditing, and the cross-game **`rosetta`** structural matcher (inverted anchor indexes, `--use-rtti` auto-labeling, hub-guarded 1-hop propagation, sequential PE staging). |
 | **`trace`** | `crates/trace` | Native Windows `MDMP` minidump parser (`ThreadListStream`, `ModuleListStream`, `MemoryListStream`, `ExceptionStream`, `Memory64ListStream`), true `.pdata`/`.xdata` virtual stack unwinder with call-graph edge verification and rejected stale-pointer diagnostics, plus `trace.edge.v1` JSONL dynamic trace fusion onto the static call graph with runtime RTTI `rcx_col_rva` annotation. |
 | **`addrlib`** | `crates/addrlib` | Address Library v2 (`HEADER_V2` delta-compressed) and v5 (`HEADER_V5` dense `[u32]`) binary reader/writer, PE/`.pdata`/RTTI/vtable cross-validator catching mid-function, out-of-image, duplicate-RVA, non-code, and ICF-aliased IDs, cross-build diffing (including staged `OldAddrLibSnapshot`), C++/CommonLib plugin contract scanner (`scanner.rs`), fail-closed declarative `callscope.contract.v1` verifier (27 explicit `RefuseStep` codes), and symbolic C++17 `constexpr` guard header emitter. |
-| **`export`** | `crates/export` | Unified `callmap.v1` streaming JSON bundle serializer (`write_json_pretty`), Graphviz DOT and Mermaid (`flowchart LR` + `classDiagram`) exporters, self-contained zero-CDN single-file HTML5 explorer (6 interactive tabs + SVG call neighborhood graph), and zero-address redacted Markdown/JSON exporter (`D-PIP-34` policy) + `check_clean_room_leaks` auditor. |
-| **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all 18 subcommands (`sysinfo`, `info`..`export`, `scan-contracts`, `update-check`) with hardware-aware adaptive memory scaling (`--max-ram`, `--low-ram`, `--threads`), plain-English summaries, terminal tables, `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
-| **`scripts/`** | `scripts/` | 100% Python 3.12 stdlib companion tools: `callmap_sqlite.py` (indexed SQLite cache + read-only SQL helper), `c2scope_odl_bridge.py` (`c2builds` & `odl/pdb_reader` symbol converters + zero-leak `c2scope`/`odl` diagnostic router), and `test_scripts.py` (`unittest` suite). |
+| **`export`** | `crates/export` | Unified `callmap.v1` streaming JSON bundle serializer (`write_json_pretty`), Graphviz DOT and Mermaid (`flowchart LR` + `classDiagram`) exporters, self-contained zero-CDN single-file HTML5 explorer (6 interactive tabs + SVG call neighborhood graph), and zero-address redacted Markdown/JSON exporter (`D-PIP-34` policy) + `check_clean_room_leaks` auditor (including Ghidra-C pseudocode idioms). |
+| **`db`** | `crates/db` | Pure-Rust bundled SQLite (`rusqlite`) backing both `callmap.sqlite.v1` direct cache ingest/queries (`export --sqlite` + `db`, no Python required) and version-portable WAL `callscope.map.v1` maps (confidence tiers `confirmed > carried_over > ai_guess`, claim/anchor audit history, atomic batch rollback, `reloc --carry-over`, `rosetta --seed-map`, and D-PIP-34-checked `--clean-room` JSONL export). |
+| **`decomp`** | `crates/decomp` | Labeled Intel-syntax `iced-x86` disassembly (`dump --mode asm`) with cold-chunk/import/vcall/string/vtable/`--map` overlays, plus multi-process native decompiler pool (`dump --mode c\|both`) with per-function timeouts, worker recycling, crash recovery, child-inclusive `MemoryGuard`, exact-ICF deduplication, lazy RTTI C type generation, and callee discovery filtering. |
+| **`worker/`** | `worker/` | Optional standalone native C++ `callscope-decomp` worker compiled from pinned `Ghidra_12.2_build` (`8ca9077040cc43cd790babcfccf19475622a3e9a`; Apache-2.0 + bundled zlib only, zero Java/Python/GPL) with a native `sleigh_compiler` generating `sleigh/x86-64.sla`. Links MSVC `/MT` static CRT on Windows (`KERNEL32.dll` only — no `VCRUNTIME140.dll` or `MSVCP140.dll`). |
+| **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all **22 subcommands** (`sysinfo`, `info`..`export`, `scan-contracts`, `update-check`, `db`, `map`, `dump`, `rosetta`) with hardware-aware adaptive memory scaling (`--max-ram`, `--low-ram`, `--threads`), plain-English summaries, terminal tables, `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
+| **`scripts/`** | `scripts/` | 100% Python 3.12 stdlib companion tools: `c2scope_odl_bridge.py` (`c2builds` & `odl/pdb_reader` symbol converters + zero-leak `c2scope`/`odl` diagnostic router), `callmap_sqlite.py` (legacy SQLite cache kept for compatibility/parity alongside the built-in Rust `export --sqlite` + `callscope db`), and `test_scripts.py` (`unittest` suite). |
 
 ---
 
@@ -73,7 +85,7 @@ Point yourself at https://github.com/fo4sf/callscope and read TESTING.md first.
 
 ### Option 1 — Download Pre-Built Binary (Recommended for Testing)
 
-Pre-built Windows (`callscope.exe`, statically linked against the MSVC CRT so no Visual C++ Redistributable is required) and Linux (`callscope`) release binaries plus `SHA256SUMS.txt` are built automatically by GitHub Actions and attached to [GitHub Releases](https://github.com/fo4sf/callscope/releases/latest) (no Rust or Visual Studio installation required):
+Pre-built Windows (`callscope.exe` — statically linked against the MSVC CRT so no Visual C++ Redistributable is required) and Linux (`callscope`) release binaries plus `SHA256SUMS.txt` are built automatically by GitHub Actions and attached to [GitHub Releases](https://github.com/fo4sf/callscope/releases/latest) (no Rust or Visual Studio installation required). Starting after `v0.1.10`, release archives also bundle the native C++ decompiler worker (`callscope-decomp[.exe]`, also statically linked with MSVC `/MT` on Windows — `KERNEL32.dll` only) and `sleigh/`:
 
 **Windows (PowerShell):**
 ```powershell
@@ -99,7 +111,8 @@ tar -xzf callscope-*-x86_64-unknown-linux-gnu.tar.gz
 
 #### Prerequisites
 - **Rust toolchain** (pinned to `1.101.0` in `rust-toolchain.toml`, `rust-version = "1.100"` in `Cargo.toml`, 2021 edition)
-- **Windows only — Microsoft C++ Build Tools:** Building from source on Windows with the default `x86_64-pc-windows-msvc` target requires [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload (provides `link.exe` and Windows SDK libraries).
+- **Windows only — Microsoft C++ Build Tools:** Building from source on Windows with the default `x86_64-pc-windows-msvc` target requires [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) with the **Desktop development with C++** workload (provides `link.exe`, `cl.exe`, and Windows SDK libraries).
+- **Optional — native decompiler worker (`callscope-decomp`, for `dump --mode c|both`):** `cmake` (`>= 3.20`), a C++17 compiler (`g++`/`clang++` on Linux, or the VS Build Tools above on Windows), and `git` to fetch the pinned `Ghidra_12.2_build` sparse subset. Zero Java or Python required at runtime.
 - **Python 3.12** (standard library only — required for `scripts/` and `fixtures/build_fixtures.py`)
 - **Fixture toolchain (required for full `cargo test --workspace` integration & CLI E2E tests on a fresh clone):** `clang`, `clang++`, GNU `binutils` (`ld` with `i386pep`, `objdump`, `nm`)
 
@@ -110,6 +123,10 @@ tar -xzf callscope-*-x86_64-unknown-linux-gnu.tar.gz
 cargo build --release --bin callscope
 ./target/release/callscope --version
 ./target/release/callscope --help
+
+# Optional: build native C++ decompiler worker + Win64 SLEIGH specs (no Java/Python)
+cmake -S worker -B target/worker-build -DCMAKE_BUILD_TYPE=Release
+cmake --build target/worker-build -j "$(nproc)"
 ```
 
 **Windows (PowerShell / cmd):**
@@ -117,6 +134,10 @@ cargo build --release --bin callscope
 cargo build --release --bin callscope
 .\target\release\callscope.exe --version
 .\target\release\callscope.exe --help
+
+# Optional: build native C++ decompiler worker (MSVC /MT static CRT) + Win64 SLEIGH specs
+cmake -S worker -B target/worker-build
+cmake --build target/worker-build --config Release --parallel
 ```
 
 *(When building in an offline environment with a pre-populated cargo cache, append `--offline` to `cargo` commands.)*
@@ -414,8 +435,8 @@ callscope rosetta OldEngine.exe NewEngine.exe --source-map out/old.map.sqlite3 -
 
 Runs completely offline with zero retail game binaries. GitHub Actions (`.github/workflows/ci.yml`, pinned to Rust `1.101.0` via `rust-toolchain.toml`) verifies both platforms:
 
-- **Ubuntu 24.04 (`verify-linux`):** builds the deterministic Win64 PE32+ fixture suite (`fixtures/build_fixtures.py`), runs the full Rust workspace unit + integration + CLI E2E suite (`cargo test --workspace`), Clippy (`-D warnings`), Python companion script tests (`scripts/test_scripts.py`), and release binary build + smoke test.
-- **Windows (`verify-windows`):** runs Rust workspace unit tests (`cargo test --workspace --lib`), Clippy (`-D warnings`), Python 3.12 companion script tests (`scripts/test_scripts.py`), and native `callscope.exe` release build + smoke test. (Synthesizing `fixtures/build/` requires `clang++` + GNU `ld` with `i386pep`, so full fixture integration tests run on Linux CI or locally whenever that toolchain is installed.)
+- **Ubuntu 24.04 (`verify-linux`):** builds the deterministic Win64 PE32+ fixture suite (`fixtures/build_fixtures.py`), builds the native C++ `callscope-decomp` worker (pinned `Ghidra_12.2_build`), runs the full Rust workspace unit + integration + CLI E2E suite with `CALLSCOPE_REQUIRE_NATIVE_DECOMP=1 cargo test --workspace`, Clippy (`-D warnings`), Python companion script tests (`scripts/test_scripts.py`), and release binary build + `info`/`dump --mode c` smoke tests.
+- **Windows (`verify-windows`):** builds the native C++ `callscope-decomp.exe` worker (MSVC `/MT` static CRT), verifies zero `vcruntime`/`msvcp`/`concrt`/`vcomp` PE imports on `callscope-decomp.exe` (`KERNEL32.dll` only), runs Rust workspace unit tests (`cargo test --workspace --lib`) plus fixture-independent `cargo test -p decomp --test pool_mock`, Clippy (`-D warnings`), Python 3.12 companion script tests (`scripts/test_scripts.py`), and native `callscope.exe` release build + smoke test. (Synthesizing `fixtures/build/` requires `clang++` + GNU `ld` with `i386pep`, so full fixture integration tests run on Linux CI or locally whenever that toolchain is installed.)
 
 The deterministic Win64 PE32+ fixture suite in `fixtures/build/` (built via `python3 fixtures/build_fixtures.py`) contains:
 - `synthetic_host.dll` (IAT import target)
@@ -461,13 +482,14 @@ python scripts/c2scope_odl_bridge.py from-c2build path\to\c2scope\tools\c2builds
 .\target\release\callscope.exe info "C:\BuildTools\c2.dll" --symbols c2_1929_symbols.json
 .\target\release\callscope.exe callees "C:\BuildTools\c2.dll" @Color@4 --symbols c2_1929_symbols.json --depth 2
 
-# 5. Export local SQLite cache + shareable D-PIP-34-clean summary
+# 5. Pure-Rust SQLite cache, shareable D-PIP-34-clean summary, Rosetta matcher & scoped decompilation
 .\target\release\callscope.exe export "C:\Targets\TargetApp\TargetApp.exe" `
-  --bundle local_cache\target_app.callmap.json `
-  --html local_cache\target_app.explorer.html `
+  --sqlite local_cache\target_app.sqlite3 `
   --safe-summary-md shareable\target_app_safe_summary.md `
   --safe-summary-json shareable\target_app_safe_summary.json
-python scripts/callmap_sqlite.py ingest local_cache\target_app.callmap.json --db local_cache\target_app.sqlite3
+.\target\release\callscope.exe db stats --db local_cache\target_app.sqlite3
+.\target\release\callscope.exe rosetta "C:\Targets\OldApp.exe" "C:\Targets\TargetApp\TargetApp.exe" --use-rtti --matched-only --limit 50
+.\target\release\callscope.exe dump "C:\Targets\TargetApp\TargetApp.exe" --filter BaseObject --limit 25 --mode c --workers 4 --json --out local_cache\dump_sample.json
 ```
 
 ### Tier 3 — Cross-Build Patch Relocation Test
@@ -502,6 +524,8 @@ Check exit status after `addrlib-check --contracts`: a non-zero exit code indica
 Both scripts use **100% Python 3.12 standard library** with zero third-party dependencies. Pre-built release archives bundle `scripts/callmap_sqlite.py` alongside the `callscope` binary.
 
 ### 1. Indexed SQLite Cache — `scripts/callmap_sqlite.py`
+
+> **Pure-Rust replacement available:** Built-in `callscope export --sqlite <out.sqlite3>` and `callscope db` now implement the `callmap.sqlite.v1` cache and queries directly in Rust with no Python required. `scripts/callmap_sqlite.py` is kept for compatibility and parity checks.
 
 Ingests any `callmap.v1` JSON bundle into a normalized, B-tree-indexed SQLite database (`meta`, `symbols`, `functions`, `call_edges`, `indirect_calls`, `classes`, `vtables`, `vtable_slots`, `vcall_resolutions`, `hook_audits`, `strings`) for fast repeated queries on massive binaries:
 
@@ -558,12 +582,12 @@ python3 scripts/c2scope_odl_bridge.py suggest-tools out/fixture_v1.callmap.json 
 ## Contributors & Credits
 
 - **[`mauselol`](https://github.com/mauselol)** — Real-binary Windows game benchmarks, memory root-cause analyses, and safeguard reviews on [Issue #1](https://github.com/fo4sf/callscope/issues/1#issuecomment-8110264686) ([follow-up](https://github.com/fo4sf/callscope/issues/1#issuecomment-8110357608), [`v0.1.8` report](https://github.com/fo4sf/callscope/issues/1#issuecomment-8119225982)); performance, memory-safety, and output-safety fixes ([PR #2](https://github.com/fo4sf/callscope/pull/2)); object-based vcall dataflow, virtual-base matching (Rust & `scripts/callmap_sqlite.py`), `vtordisp` thunks, shape-based deleting destructors, single-pass `CaveMap`, `ManuallyDrop` single-image CLI loading, and the `--max-ram auto` system-RAM safety brake (`improve/vcall-accuracy-and-speed`, commits `8415387` & `429d977` in `v0.1.10`); and `scan-contracts` `.slots[N]` false-positive fix ([PR #3](https://github.com/fo4sf/callscope/pull/3)).
-- **[`kylechoidev`](https://github.com/kylechoidev)** — Real-binary Linux benchmarks and regression verification on [Issue #1](https://github.com/fo4sf/callscope/issues/1#issuecomment-8127308616) (`v0.1.9` on unpacked/SteamStub `Fallout4.exe` 1.10.163 and `CreationKit.exe` 1.10.162), discovering the `scan-contracts` `.slots[N] =` false positive, profiling `scripts/callmap_sqlite.py` memory usage, and reporting `--safe-summary-md` redaction behavior.
+- **[`kylechoidev`](https://github.com/kylechoidev)** (Kyle Choi) — Real-binary Linux test report and benchmarks on [Issue #1](https://github.com/fo4sf/callscope/issues/1#issuecomment-8127308616) (`v0.1.9` on unpacked and SteamStub-wrapped `Fallout4.exe` 1.10.163 and `CreationKit.exe` 1.10.162, plus `scan-contracts` across 27,147 C++ files), discovering the `scan-contracts` `.slots[N] =` false positive (fixed in [PR #3](https://github.com/fo4sf/callscope/pull/3)), profiling `scripts/callmap_sqlite.py` ingest memory (motivating the pure-Rust `export --sqlite` / `callscope db` engine), and reporting `--safe-summary-md` redaction behavior.
 
-*Contributors who file bug reports, real-binary test reports, or PRs on Issues/Discussions are credited here and in commit trailers (`Reported-by:`) when their reports drive fixes.*
+*Contributors who file bug reports, real-binary test reports, or PRs on Issues/Discussions are credited here and in commit trailers (`Reported-by:` / `Co-authored-by:`) when their reports drive fixes.*
 
 ---
 
 ## License
 
-Released under the [MIT License](LICENSE).
+Released under the [MIT License](LICENSE). The optional native `callscope-decomp` worker builds strictly Apache-2.0 and bundled zlib sources from pinned `Ghidra_12.2_build` (`8ca9077040cc43cd790babcfccf19475622a3e9a`, excluding GPLv3/BFD files) and stages `THIRD_PARTY_GHIDRA_LICENSE.txt` and `THIRD_PARTY_GHIDRA_NOTICE.txt` inside `sleigh/`.
