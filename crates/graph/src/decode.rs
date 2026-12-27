@@ -2,7 +2,7 @@
 //! transparent/IAT/`this`-adjustor thunk detection, indirect-call classification,
 //! RIP-relative xref & nearby-store tracking, and RIP-displacement masking.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 use pe64::{AddrRange, Pe64};
@@ -430,7 +430,7 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
 
     // Fixed-point worklist: bound each candidate leaf, scan it for transitive targets,
     // and re-bound any previously bounded leaf if a newly discovered start splits it.
-    let mut inferred_ranges: HashMap<u32, AddrRange> = HashMap::new();
+    let mut inferred_ranges: BTreeMap<u32, AddrRange> = BTreeMap::new();
     let mut worklist: Vec<u32> = candidate_set.into_iter().collect();
 
     while let Some(rva) = worklist.pop() {
@@ -454,9 +454,12 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
             }
             known_starts.insert(target_rva);
             // If `target_rva` lands strictly inside an already-bounded inferred leaf, re-bound that leaf.
+            // Bounded leaves never extend past the next known start, so only the nearest
+            // preceding leaf can contain it.
             let split_owner = inferred_ranges
-                .iter()
-                .find(|(&start, r)| start < target_rva && target_rva < r.end)
+                .range(..target_rva)
+                .next_back()
+                .filter(|(_, r)| target_rva < r.end)
                 .map(|(&start, _)| start);
             if let Some(owner_start) = split_owner {
                 if let Some(rebounded) =

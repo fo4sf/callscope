@@ -606,11 +606,24 @@ impl Pe64 {
     /// wrapping (e.g. SteamStub `.bind`), or binary packing.
     pub fn detect_packing_warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
+        let exec_bytes: usize = self
+            .sections
+            .iter()
+            .filter(|s| s.is_exec())
+            .map(|s| self.section_bytes(s).len())
+            .sum();
         for sec in &self.sections {
             let raw = self.section_bytes(sec);
             if sec.is_exec() && raw.len() >= MIN_ENTROPY_WARN_BYTES {
                 let ent = shannon_entropy(raw);
-                if ent >= HIGH_ENTROPY_THRESHOLD {
+                if ent >= HIGH_ENTROPY_THRESHOLD && raw.len() < exec_bytes / 20 {
+                    // E.g. the SteamStub `.bind` loader next to a large, readable `.text`.
+                    warnings.push(format!(
+                        "small executable section `{}` has high entropy ({ent:.2} bits/byte >= {HIGH_ENTROPY_THRESHOLD:.2}) but holds only {:.1}% of the code; that section may be encrypted or packed, other sections are judged separately",
+                        sec.name,
+                        raw.len() as f64 * 100.0 / exec_bytes as f64
+                    ));
+                } else if ent >= HIGH_ENTROPY_THRESHOLD {
                     warnings.push(format!(
                         "executable section `{}` has high entropy ({ent:.2} bits/byte >= {HIGH_ENTROPY_THRESHOLD:.2}); code may be encrypted, compressed, or packed and static call analysis may be incomplete",
                         sec.name
@@ -2231,5 +2244,26 @@ mod tests {
         assert_eq!(warnings.len(), 2, "expected high-entropy + .bind warnings: {warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("high entropy")));
         assert!(warnings.iter().any(|w| w.contains("SteamStub")));
+
+        // Encrypted wrapper stub next to a much larger readable `.text`: the warning must not
+        // suggest that the whole program is unreadable.
+        let mut stub_b = SyntheticPeBuilder::new();
+        stub_b.add_section(
+            ".text",
+            0x1000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            vec![0x90u8; 0x40000],
+        );
+        stub_b.add_section(
+            ".bind",
+            0x42000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            (0..8192).map(|i| (i & 0xFF) as u8).collect(),
+        );
+        let stub_pe = Pe64::from_bytes(stub_b.build()).expect("stub PE");
+        let warnings = stub_pe.detect_packing_warnings();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("small executable section `.bind`"));
+        assert!(!warnings[0].contains("static call analysis may be incomplete"));
     }
 }

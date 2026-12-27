@@ -247,6 +247,13 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
     // 3. Dynamic trace edges (DynamicOnly & StaticAndDynamic hit counts).
     if opts.include_dynamic_edges {
         if let Some(merged) = &bundle.merged_trace {
+            // Edge positions per `(from, to)`, so each trace edge finds its static counterparts
+            // without walking the whole graph. `edge_map` only grows, so positions stay valid.
+            let mut by_endpoints: FastMap<(NodeKey, NodeKey), Vec<usize>, RandomState> =
+                FastMap::with_hasher(RandomState::new());
+            for (idx, &(from, to, _)) in edge_map.keys().enumerate() {
+                by_endpoints.entry((from, to)).or_default().push(idx);
+            }
             for me in &merged.edges {
                 let from = NodeKey::Function(me.caller_rva);
                 let to = if me.import.is_some() {
@@ -263,6 +270,7 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
                     NodeKey::Function(me.callee_rva)
                 };
 
+                let edge_count = edge_map.len();
                 match me.provenance {
                     EdgeProvenance::DynamicOnly => {
                         let on_crash_stack = matches!(
@@ -285,14 +293,12 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
                             });
                     }
                     EdgeProvenance::StaticAndDynamic => {
-                        let mut matched_existing = false;
-                        for ((ef, et, _), e) in edge_map.iter_mut() {
-                            if *ef == from && *et == to {
-                                e.dynamic_count = e.dynamic_count.saturating_add(me.dynamic_count);
-                                matched_existing = true;
-                            }
+                        let existing_edges = by_endpoints.get(&(from, to));
+                        for &idx in existing_edges.into_iter().flatten() {
+                            edge_map[idx].dynamic_count =
+                                edge_map[idx].dynamic_count.saturating_add(me.dynamic_count);
                         }
-                        if !matched_existing {
+                        if existing_edges.is_none() {
                             let fallback_kind = if me.static_kind
                                 == Some(EdgeProvenance::StaticVtableResolved)
                             {
@@ -327,6 +333,9 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
                         }
                     }
                     _ => {}
+                }
+                if edge_map.len() > edge_count {
+                    by_endpoints.entry((from, to)).or_default().push(edge_count);
                 }
             }
         }
@@ -407,14 +416,15 @@ fn collect_diagram_graph(bundle: &CallMapBundle, opts: &DiagramOptions) -> Prepa
         }
     }
 
+    let names = bundle.display_names();
     let mut nodes: IndexMap<NodeKey, String> = IndexMap::with_capacity(selected_nodes.len());
     for key in &selected_nodes {
         let label = match *key {
-            NodeKey::Function(rva) => bundle.display_name(rva),
+            NodeKey::Function(rva) => names.get(rva),
             NodeKey::Import(iat_rva) => import_labels
                 .get(&iat_rva)
                 .cloned()
-                .unwrap_or_else(|| bundle.display_name(iat_rva)),
+                .unwrap_or_else(|| names.get(iat_rva)),
             NodeKey::VcallOmitted(caller_rva, site_rva, slot_index) => vcall_omitted_labels
                 .get(&(caller_rva, site_rva, slot_index))
                 .cloned()

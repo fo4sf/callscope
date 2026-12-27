@@ -1,10 +1,13 @@
 //! Per-slot override matrix construction and intra-function virtual call resolution.
 
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 
-use graph::{CallGraph, IndirectCallSite, IndirectKind};
+use graph::{CallEdge, CallGraph, GraphFunction, IndirectCallSite, IndirectKind};
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
-use pe64::Pe64;
+use pe64::{AddrRange, MemoryGuard, MemoryLimitExceeded, Pe64};
 use rayon::prelude::*;
 
 use crate::{
@@ -14,6 +17,15 @@ use crate::{
 
 /// Maximum basic-block visits per function during CFG dataflow to bound worst-case latency.
 const MAX_CFG_VISITS: usize = 128;
+
+/// Longest possible x86-64 instruction in bytes.
+const MAX_INSN_LEN: usize = 15;
+
+/// Number of virtual call sites resolved between live memory-cap checks.
+const GUARD_CHECK_INTERVAL: usize = 512;
+
+/// Class (and optionally one of its subobject vtables) a call site's object may belong to.
+type ClassHint = (usize, Option<u32>);
 
 // ---------------------------------------------------------------------------
 // Per-Slot Override Matrix
@@ -597,78 +609,20 @@ impl<'a> ResolveCtx<'a> {
             return HashMap::new();
         };
 
-        // Precompute direct call site -> resolved callee RVA for this function.
-        let call_targets: HashMap<u32, u32> = self
-            .graph
-            .calls_from(func_rva)
-            .into_iter()
-            .map(|e| (e.site_rva, e.callee_rva))
-            .collect();
-
-        // Decode all chunks into `(rva, insn)` list.
-        let mut insns: Vec<(u32, Instruction)> = Vec::new();
-        for &chunk in &func.chunks {
-            let Some(bytes) = self.pe.slice_rva(chunk.start, chunk.len() as usize) else {
-                continue;
-            };
-            let mut decoder =
-                Decoder::with_ip(64, bytes, self.pe.rva_to_va(chunk.start), DecoderOptions::NONE);
-            let mut insn = Instruction::default();
-            while decoder.can_decode() {
-                decoder.decode_out(&mut insn);
-                if insn.is_invalid() {
-                    continue;
-                }
-                if let Some(rva) = self.pe.va_to_rva(insn.ip()) {
-                    insns.push((rva, insn));
-                }
-            }
+        // Direct call edges ordered by site for resolved callee lookup.
+        let mut calls = self.graph.calls_from(func_rva);
+        if !calls.is_sorted_by_key(|e| e.site_rva) {
+            calls.sort_by_key(|e| e.site_rva);
         }
-        if insns.is_empty() {
+
+        // Only `MAX_CFG_VISITS` blocks are ever interpreted, so keep just the block boundaries and
+        // decode a block's instructions when it is visited. Obfuscated images can declare
+        // functions with tens of millions of instructions.
+        let blocks = self.basic_blocks(func);
+        if blocks.is_empty() {
             return HashMap::new();
         }
-        insns.sort_unstable_by_key(|&(rva, _)| rva);
-
-        // Identify basic block leaders (entry, chunk starts, branch targets, instruction after branch/ret).
-        let mut leaders: BTreeSet<u32> = BTreeSet::new();
-        leaders.insert(insns[0].0);
-        for &chunk in &func.chunks {
-            leaders.insert(chunk.start);
-        }
-        for target_rva in self.graph.intra_branch_targets(func_rva) {
-            leaders.insert(target_rva);
-        }
-        for i in 0..insns.len() {
-            let fc = insns[i].1.flow_control();
-            if matches!(
-                fc,
-                FlowControl::UnconditionalBranch
-                    | FlowControl::ConditionalBranch
-                    | FlowControl::Return
-                    | FlowControl::IndirectBranch
-                    | FlowControl::Exception
-            ) {
-                if let Some(&(next_rva, _)) = insns.get(i + 1) {
-                    leaders.insert(next_rva);
-                }
-            }
-        }
-
-        // Partition `insns` into basic blocks `(start_rva, range_in_insns)`.
-        let mut blocks: Vec<(u32, usize, usize)> = Vec::new();
-        let mut block_by_rva: HashMap<u32, usize> = HashMap::new();
-        let mut start_idx = 0usize;
-        while start_idx < insns.len() {
-            let start_rva = insns[start_idx].0;
-            let mut end_idx = start_idx + 1;
-            while end_idx < insns.len() && !leaders.contains(&insns[end_idx].0) {
-                end_idx += 1;
-            }
-            let b_idx = blocks.len();
-            block_by_rva.insert(start_rva, b_idx);
-            blocks.push((start_rva, start_idx, end_idx));
-            start_idx = end_idx;
-        }
+        let block_at = |rva: u32| blocks.binary_search_by_key(&rva, |b| b.start).ok();
 
         // Initial entry state:
         // - If `func_rva` is a known virtual method of class `C`, `rcx` starts as non-exact `Instance`.
@@ -687,8 +641,9 @@ impl<'a> ResolveCtx<'a> {
             entry_state.regs.insert(Register::RCX, AbsVal::Alias(1));
         }
 
-        let mut in_states: Vec<Option<AbstractState>> = vec![None; blocks.len()];
-        in_states[0] = Some(entry_state);
+        let mut in_states: HashMap<usize, AbstractState> = HashMap::new();
+        in_states.insert(0, entry_state);
+        let mut insns: Vec<(u32, Instruction)> = Vec::new();
 
         let mut worklist: VecDeque<usize> = VecDeque::new();
         worklist.push_back(0);
@@ -702,12 +657,12 @@ impl<'a> ResolveCtx<'a> {
             if visits > MAX_CFG_VISITS {
                 break;
             }
-            let Some(mut state) = in_states[b_idx].clone() else {
+            let Some(mut state) = in_states.get(&b_idx).cloned() else {
                 continue;
             };
-            let (_, lo, hi) = blocks[b_idx];
+            self.decode_block(blocks[b_idx], &mut insns);
 
-            for &(rva, ref insn) in &insns[lo..hi] {
+            for &(rva, ref insn) in &insns {
                 // Record abstract value at any queried `VtableSlot` site BEFORE stepping the call.
                 if target_sites.contains(&rva) {
                     let base = if insn.op_kind(0) == OpKind::Register {
@@ -729,24 +684,26 @@ impl<'a> ResolveCtx<'a> {
                         .or_insert(val);
                 }
 
-                self.step_instruction(rva, insn, &call_targets, &mut state, &mut next_alias_id);
+                self.step_instruction(rva, insn, &calls, &mut state, &mut next_alias_id);
             }
 
             // Propagate out-state to successor basic blocks.
-            let last_insn = &insns[hi - 1].1;
+            let Some((_, last_insn)) = insns.last() else {
+                continue;
+            };
             let mut succs: Vec<usize> = Vec::new();
             match last_insn.flow_control() {
                 FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception => {}
                 FlowControl::UnconditionalBranch => {
                     if let Some(t_rva) = self.pe.va_to_rva(last_insn.near_branch_target()) {
-                        if let Some(&sb) = block_by_rva.get(&t_rva) {
+                        if let Some(sb) = block_at(t_rva) {
                             succs.push(sb);
                         }
                     }
                 }
                 FlowControl::ConditionalBranch => {
                     if let Some(t_rva) = self.pe.va_to_rva(last_insn.near_branch_target()) {
-                        if let Some(&sb) = block_by_rva.get(&t_rva) {
+                        if let Some(sb) = block_at(t_rva) {
                             succs.push(sb);
                         }
                     }
@@ -762,13 +719,13 @@ impl<'a> ResolveCtx<'a> {
             }
 
             for sb in succs {
-                match &mut in_states[sb] {
-                    None => {
-                        in_states[sb] = Some(state.clone());
+                match in_states.entry(sb) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(state.clone());
                         worklist.push_back(sb);
                     }
-                    Some(existing) => {
-                        if existing.join_with(&state) {
+                    Entry::Occupied(mut existing) => {
+                        if existing.get_mut().join_with(&state) {
                             worklist.push_back(sb);
                         }
                     }
@@ -782,19 +739,111 @@ impl<'a> ResolveCtx<'a> {
             .collect()
     }
 
+    /// Split `func` into basic blocks ordered by RVA.
+    fn basic_blocks(&self, func: &GraphFunction) -> Vec<AddrRange> {
+        let mut chunks: Vec<AddrRange> = func
+            .chunks
+            .iter()
+            .copied()
+            .filter(|c| self.pe.slice_rva(c.start, c.len() as usize).is_some())
+            .collect();
+        chunks.sort_unstable_by_key(|c| (c.start, c.end));
+
+        // Block leaders besides fall-through: chunk starts and intra-function branch targets.
+        let mut leaders = self.graph.intra_branch_targets(func.primary_rva);
+        leaders.extend(chunks.iter().map(|c| c.start));
+        leaders.sort_unstable();
+        leaders.dedup();
+
+        // Decode overlapping chunks once.
+        let mut runs: Vec<AddrRange> = Vec::with_capacity(chunks.len());
+        for chunk in chunks {
+            match runs.last_mut() {
+                Some(prev) if chunk.start < prev.end => prev.end = prev.end.max(chunk.end),
+                _ => runs.push(chunk),
+            }
+        }
+
+        let mut blocks: Vec<AddrRange> = Vec::new();
+        let mut insn = Instruction::default();
+        for run in runs {
+            let Some(bytes) = self.pe.slice_rva(run.start, run.len() as usize) else {
+                continue;
+            };
+            let mut decoder =
+                Decoder::with_ip(64, bytes, self.pe.rva_to_va(run.start), DecoderOptions::NONE);
+            let mut next_leader = leaders.partition_point(|&l| l < run.start);
+            let mut starts_block = true;
+            while decoder.can_decode() {
+                let rva = run.start + decoder.position() as u32;
+                decoder.decode_out(&mut insn);
+                if insn.is_invalid() {
+                    continue;
+                }
+                while leaders.get(next_leader).is_some_and(|&l| l < rva) {
+                    next_leader += 1;
+                }
+                let end = rva + insn.len() as u32;
+                match blocks.last_mut() {
+                    Some(block) if !starts_block && leaders.get(next_leader) != Some(&rva) => {
+                        block.end = end;
+                    }
+                    _ => blocks.push(AddrRange::new(rva, end)),
+                }
+                starts_block = matches!(
+                    insn.flow_control(),
+                    FlowControl::UnconditionalBranch
+                        | FlowControl::ConditionalBranch
+                        | FlowControl::Return
+                        | FlowControl::IndirectBranch
+                        | FlowControl::Exception
+                );
+            }
+        }
+        blocks
+    }
+
+    /// Decode the valid instructions of one block produced by [`Self::basic_blocks`].
+    fn decode_block(&self, block: AddrRange, out: &mut Vec<(u32, Instruction)>) {
+        out.clear();
+        // Give the decoder the same lookahead it had when the block boundaries were found, so
+        // skipped invalid instructions near the end have the same length.
+        let len = block.len() as usize;
+        let Some(bytes) = self
+            .pe
+            .slice_rva(block.start, len + MAX_INSN_LEN)
+            .or_else(|| self.pe.slice_rva(block.start, len))
+        else {
+            return;
+        };
+        let mut decoder =
+            Decoder::with_ip(64, bytes, self.pe.rva_to_va(block.start), DecoderOptions::NONE);
+        while decoder.can_decode() {
+            let rva = block.start + decoder.position() as u32;
+            if rva >= block.end {
+                break;
+            }
+            let insn = decoder.decode();
+            if !insn.is_invalid() {
+                out.push((rva, insn));
+            }
+        }
+    }
+
     fn step_instruction(
         &self,
         rva: u32,
         insn: &Instruction,
-        call_targets: &HashMap<u32, u32>,
+        calls: &[&CallEdge],
         state: &mut AbstractState,
         next_alias_id: &mut u32,
     ) {
         match insn.flow_control() {
             FlowControl::Call => {
-                let callee = call_targets
-                    .get(&rva)
-                    .copied()
+                let callee = calls[..calls.partition_point(|e| e.site_rva <= rva)]
+                    .last()
+                    .filter(|e| e.site_rva == rva)
+                    .map(|e| e.callee_rva)
                     .or_else(|| self.pe.va_to_rva(insn.near_branch_target()));
                 if let Some(callee_rva) = callee {
                     if let Some(ctor_classes) = self.ctor_to_classes.get(&callee_rva) {
@@ -1206,31 +1255,31 @@ impl<'a> ResolveCtx<'a> {
         materialize_bounded_refs(self.classes, refs, slot_index, self.max_inline_candidates)
     }
 
-    /// Collect function-level local hints (preceding calls to known constructors or `lea` refs
-    /// to known vtables) when register-level dataflow could not prove exact provenance.
-    fn function_local_class_hints(&self, caller_rva: u32, site_rva: u32) -> Vec<(usize, Option<u32>)> {
-        let mut hints: Vec<(usize, Option<u32>)> = Vec::new();
+    /// Collect function-level local hints (calls to known constructors or `lea` refs to known
+    /// vtables) with the first site at which each one appears, sorted by hint. Computed once per
+    /// caller; a hint applies to the call sites after it when register-level dataflow could not
+    /// prove exact provenance.
+    fn function_local_class_hints(&self, caller_rva: u32) -> Vec<(ClassHint, u32)> {
+        let mut hints: Vec<(ClassHint, u32)> = Vec::new();
 
         for edge in self.graph.calls_from(caller_rva) {
-            if edge.site_rva < site_rva {
-                if let Some(ctor_classes) = self.ctor_to_classes.get(&edge.callee_rva) {
-                    for &c_idx in ctor_classes {
-                        hints.push((c_idx, None));
-                    }
+            if let Some(ctor_classes) = self.ctor_to_classes.get(&edge.callee_rva) {
+                for &c_idx in ctor_classes {
+                    hints.push(((c_idx, None), edge.site_rva));
                 }
             }
         }
 
         for xref in self.graph.xrefs_from(caller_rva) {
-            if xref.is_lea && xref.site_rva < site_rva {
+            if xref.is_lea {
                 if let Some(&(c_idx, sub_off)) = self.vtable_by_rva.get(&xref.target_rva) {
-                    hints.push((c_idx, Some(sub_off)));
+                    hints.push(((c_idx, Some(sub_off)), xref.site_rva));
                 }
             }
         }
 
         hints.sort_unstable();
-        hints.dedup();
+        hints.dedup_by_key(|(hint, _)| *hint);
         hints
     }
 
@@ -1238,6 +1287,7 @@ impl<'a> ResolveCtx<'a> {
         &self,
         site: &IndirectCallSite,
         observed: Option<&AbsVal>,
+        local_hints: &[(ClassHint, u32)],
     ) -> Option<VcallResolution> {
         let raw_off = site.slot_offset?;
         if raw_off < 0 || raw_off % 8 != 0 {
@@ -1388,7 +1438,11 @@ impl<'a> ResolveCtx<'a> {
         }
 
         // Tier 2: Function-level local narrowing (preceding ctor calls or vtable `lea` refs).
-        let hints = self.function_local_class_hints(site.caller_rva, site.site_rva);
+        let hints: Vec<ClassHint> = local_hints
+            .iter()
+            .filter(|&&(_, first_site)| first_site < site.site_rva)
+            .map(|&(hint, _)| hint)
+            .collect();
         if !hints.is_empty() {
             let mut refs: Vec<(usize, usize)> = Vec::new();
             let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
@@ -1784,7 +1838,8 @@ pub fn resolve_vcalls(
     graph: &CallGraph,
     classes: &[ClassInfo],
 ) -> Vec<VcallResolution> {
-    resolve_vcalls_with_limit(pe, graph, classes, DEFAULT_MAX_INLINE_VCALL_CANDIDATES)
+    resolve_vcalls_with_limit(pe, graph, classes, DEFAULT_MAX_INLINE_VCALL_CANDIDATES, None)
+        .expect("resolution without a memory guard cannot exceed a limit")
 }
 
 /// Resolve every [`IndirectKind::VtableSlot`] indirect call/jump site in `graph` in parallel
@@ -1794,7 +1849,8 @@ pub(crate) fn resolve_vcalls_with_limit(
     graph: &CallGraph,
     classes: &[ClassInfo],
     max_inline_candidates: usize,
-) -> Vec<VcallResolution> {
+    guard: Option<&MemoryGuard>,
+) -> Result<Vec<VcallResolution>, MemoryLimitExceeded> {
     let vcall_sites: Vec<&IndirectCallSite> = graph
         .all_indirect_calls()
         .iter()
@@ -1802,7 +1858,7 @@ pub(crate) fn resolve_vcalls_with_limit(
         .collect();
 
     if vcall_sites.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // Group sites by `caller_rva` (so each function is decoded & analyzed once) and collect
@@ -1826,18 +1882,46 @@ pub(crate) fn resolve_vcalls_with_limit(
     let ctx = ResolveCtx::new(pe, graph, classes, &queried_slots, max_inline_candidates);
 
     let caller_groups: Vec<(u32, Vec<&IndirectCallSite>)> = sites_by_caller.into_iter().collect();
+    // Check the memory cap from inside the parallel loop: this stage can grow far beyond what the
+    // call graph needed, and a single obfuscated function can hold tens of thousands of sites.
+    let sites_done = AtomicUsize::new(0);
+    let limit_error: OnceLock<MemoryLimitExceeded> = OnceLock::new();
+    let within_limit = || {
+        if let Some(g) = guard {
+            if limit_error.get().is_none()
+                && sites_done
+                    .fetch_add(1, Ordering::Relaxed)
+                    .is_multiple_of(GUARD_CHECK_INTERVAL)
+            {
+                if let Err(e) = g.check("while resolving virtual calls") {
+                    let _ = limit_error.set(e);
+                }
+            }
+        }
+        limit_error.get().is_none()
+    };
     let mut resolutions: Vec<VcallResolution> = caller_groups
         .par_iter()
         .flat_map_iter(|(caller_rva, sites)| {
+            if limit_error.get().is_some() {
+                return Vec::new();
+            }
             let target_set: HashSet<u32> = sites.iter().map(|s| s.site_rva).collect();
             let observed = ctx.analyze_function_vcalls(*caller_rva, &target_set);
+            let hints = ctx.function_local_class_hints(*caller_rva);
             sites
                 .iter()
-                .filter_map(|site| ctx.resolve_single_site(site, observed.get(&site.site_rva)))
+                .take_while(|_| within_limit())
+                .filter_map(|site| {
+                    ctx.resolve_single_site(site, observed.get(&site.site_rva), &hints)
+                })
                 .collect::<Vec<_>>()
         })
         .collect();
+    if let Some(e) = limit_error.into_inner() {
+        return Err(e);
+    }
 
-    resolutions.sort_unstable_by_key(|r| (r.caller_rva, r.site_rva));
-    resolutions
+    resolutions.par_sort_unstable_by_key(|r| (r.caller_rva, r.site_rva));
+    Ok(resolutions)
 }

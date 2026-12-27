@@ -7,8 +7,8 @@
 //!   directly from `kernel32.dll` (zero `VCRUNTIME140.dll` or third-party DLL dependencies).
 
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -611,24 +611,25 @@ impl MemoryGuard {
         let len = data.len() as u64;
         self.check_storage_write(path, len)
             .map_err(ResourceWriteError::Limit)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|source| ResourceWriteError::Io {
-                    path: parent.to_path_buf(),
+        let mut writer = self.create_limited_writer(path)?;
+        if let Err(source) = writer.write_all(data) {
+            return Err(match writer.take_limit_error() {
+                Some(limit) => ResourceWriteError::Limit(limit),
+                None => ResourceWriteError::Io {
+                    path: path.to_path_buf(),
                     source,
-                })?;
-            }
+                },
+            });
         }
-        fs::write(path, data).map_err(|source| ResourceWriteError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        self.bytes_written.fetch_add(len, Ordering::Relaxed);
-        Ok(())
+        writer.commit()
     }
 
     /// Create a streaming buffered file writer that enforces `--max-disk` on every write chunk
     /// and automatically deletes the partial file if aborted before [`LimitedFileWriter::commit`].
+    ///
+    /// An existing file at `path` is only replaced once `commit` succeeds: new content goes to a
+    /// temporary sibling first, so hitting a limit or running out of disk space leaves the old
+    /// file untouched. Existing Windows executables and DLLs are never overwritten.
     pub fn create_limited_writer(
         &self,
         path: &Path,
@@ -645,13 +646,15 @@ impl MemoryGuard {
             }
         }
         let (limit_bytes, storage_info) = self.effective_storage_limit_bytes(path);
-        let file = File::create(path).map_err(|source| ResourceWriteError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        let (file, destination) =
+            open_output(path).map_err(|source| ResourceWriteError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
         Ok(LimitedFileWriter {
             guard: self,
             path: path.to_path_buf(),
+            destination,
             writer: Some(BufWriter::with_capacity(64 * 1024, file)),
             limit_bytes,
             storage_info,
@@ -661,11 +664,87 @@ impl MemoryGuard {
     }
 }
 
+/// Where an in-progress output file lives until it is committed.
+enum OutputDestination {
+    /// Newly created file at the requested path; removed again if the write is aborted.
+    New,
+    /// Temporary sibling that replaces the existing regular file `target` on commit.
+    Replace { temp: PathBuf, target: PathBuf },
+    /// Existing device or pipe (`NUL`, `/dev/stdout`): written directly and never removed.
+    Special,
+}
+
+/// Open `path` for output without truncating anything that already exists there.
+fn open_output(path: &Path) -> io::Result<(File, OutputDestination)> {
+    let existing = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok((File::create(path)?, OutputDestination::New));
+        }
+        // Some devices reject metadata queries but can still be opened for writing.
+        Err(_) => return Ok((File::create(path)?, OutputDestination::Special)),
+    };
+    if !existing.is_file() {
+        return Ok((File::create(path)?, OutputDestination::Special));
+    }
+
+    // Follow symlinks so the real file is replaced instead of the link.
+    let target = fs::canonicalize(path)?;
+    if !has_report_extension(&target) && starts_with_mz(&target)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to overwrite an existing Windows executable or DLL; choose another output path",
+        ));
+    }
+    // Fail now, as a plain overwrite would, if the existing file is read-only.
+    if existing.permissions().readonly() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+
+    let (file, temp) = create_temp_sibling(&target)?;
+    if let Err(e) = fs::set_permissions(&temp, existing.permissions()) {
+        drop(file);
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+    Ok((file, OutputDestination::Replace { temp, target }))
+}
+
+/// Known text outputs are replaced without looking inside: on Windows, opening a large existing
+/// report makes antivirus software scan all of it first, which can take many seconds.
+fn has_report_extension(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ["json", "jsonl", "html", "htm", "md", "txt", "dot", "mmd", "csv", "log"]
+            .iter()
+            .any(|known| ext.eq_ignore_ascii_case(known))
+    })
+}
+
+fn starts_with_mz(path: &Path) -> io::Result<bool> {
+    let mut magic = Vec::with_capacity(2);
+    File::open(path)?.take(2).read_to_end(&mut magic)?;
+    Ok(magic == b"MZ")
+}
+
+fn create_temp_sibling(target: &Path) -> io::Result<(File, PathBuf)> {
+    let pid = std::process::id();
+    let mut attempt = 0u32;
+    loop {
+        let temp = target.with_file_name(format!(".callscope-{pid}-{attempt}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => return Ok((file, temp)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 1000 => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Streaming [`Write`] handle enforcing `--max-disk` / `--max-storage` with automatic cleanup
 /// of partial files if the storage limit is exceeded or an error occurs before [`Self::commit`].
 pub struct LimitedFileWriter<'a> {
     guard: &'a MemoryGuard,
     path: PathBuf,
+    destination: OutputDestination,
     writer: Option<BufWriter<File>>,
     limit_bytes: Option<u64>,
     storage_info: Option<StorageSpaceInfo>,
@@ -685,23 +764,40 @@ impl<'a> LimitedFileWriter<'a> {
             self.cleanup_partial();
             return Err(ResourceWriteError::Limit(err));
         }
-        if let Some(mut w) = self.writer.take() {
-            if let Err(source) = w.flush() {
-                drop(w);
-                self.cleanup_partial();
-                return Err(ResourceWriteError::Io {
-                    path: self.path.clone(),
-                    source,
-                });
-            }
+        // `take` closes the file before the rename.
+        let result = self
+            .writer
+            .take()
+            .map_or(Ok(()), |mut w| w.flush())
+            .and_then(|()| match &self.destination {
+                OutputDestination::Replace { temp, target } => fs::rename(temp, target),
+                OutputDestination::New | OutputDestination::Special => Ok(()),
+            });
+        if let Err(source) = result {
+            self.cleanup_partial();
+            return Err(ResourceWriteError::Io {
+                path: self.path.clone(),
+                source,
+            });
         }
         self.committed = true;
         Ok(())
     }
 
     fn cleanup_partial(&mut self) {
-        self.writer = None;
-        let _ = fs::remove_file(&self.path);
+        // Discard buffered bytes instead of flushing them into a file about to be removed.
+        if let Some(w) = self.writer.take() {
+            drop(w.into_parts());
+        }
+        match &self.destination {
+            OutputDestination::New => {
+                let _ = fs::remove_file(&self.path);
+            }
+            OutputDestination::Replace { temp, .. } => {
+                let _ = fs::remove_file(temp);
+            }
+            OutputDestination::Special => {}
+        }
     }
 }
 
@@ -1298,6 +1394,56 @@ mod tests {
             !stream_file.exists(),
             "aborted streaming writer must remove partial file"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_output_survives_aborted_write_and_executables_are_never_overwritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "callscope_safe_output_{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let entries = || fs::read_dir(&dir).unwrap().count();
+        let guard = |cap| {
+            MemoryGuard::from_options(MemoryLimitSpec::Auto, cap, None, false)
+        };
+
+        // Exceeding the cap keeps the previous file and leaves no temporary file behind.
+        let report = dir.join("report.json");
+        fs::write(&report, b"previous report").unwrap();
+        let capped = guard(StorageLimitSpec::Bytes(64));
+        {
+            let mut w = capped.create_limited_writer(&report).unwrap();
+            w.write_all(&[b'x'; 40]).unwrap();
+            assert!(w.write_all(&[b'x'; 40]).is_err());
+        }
+        assert_eq!(fs::read(&report).unwrap(), b"previous report");
+        assert_eq!(entries(), 1);
+
+        // Dropping a writer without committing keeps it too.
+        let unlimited = guard(StorageLimitSpec::Unlimited);
+        {
+            let mut w = unlimited.create_limited_writer(&report).unwrap();
+            w.write_all(b"unfinished").unwrap();
+        }
+        assert_eq!(fs::read(&report).unwrap(), b"previous report");
+        assert_eq!(entries(), 1);
+
+        // A committed write replaces it.
+        unlimited.write_file_checked(&report, b"new").unwrap();
+        assert_eq!(fs::read(&report).unwrap(), b"new");
+        assert_eq!(entries(), 1);
+
+        // Executable inputs must not be replaced by a report.
+        let exe = dir.join("game.exe");
+        fs::write(&exe, b"MZ fake image").unwrap();
+        let err = unlimited.write_file_checked(&exe, b"report").unwrap_err();
+        assert!(err.to_string().contains("refusing to overwrite"));
+        assert!(unlimited.create_limited_writer(&exe).is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"MZ fake image");
+        assert_eq!(entries(), 2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

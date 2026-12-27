@@ -653,7 +653,7 @@ impl CallGraph {
         data_xrefs.sort_unstable_by_key(|x| (x.func_rva, x.site_rva, x.target_rva, x.kind));
         data_ptr_xrefs.sort_unstable();
         data_ptr_xrefs.dedup();
-        intra_branches.sort_unstable();
+        intra_branches.par_sort_unstable();
         intra_branches.dedup();
 
         if let Some(g) = guard {
@@ -716,80 +716,98 @@ impl CallGraph {
             self.intra_branches.sort_unstable();
         }
 
-        self.func_by_primary = new_u32_map(self.functions.len());
-        self.chunk_index.clear();
-
-        for (idx, func) in self.functions.iter().enumerate() {
-            self.func_by_primary.insert(func.primary_rva, idx);
-            for &chunk in &func.chunks {
-                self.chunk_index.push((chunk, idx));
-            }
-        }
-        self.chunk_index
-            .sort_unstable_by_key(|(r, idx)| (r.start, r.end, *idx));
-        self.chunk_prefix_max_end = Vec::with_capacity(self.chunk_index.len());
-        let mut max_end = 0u32;
-        for &(range, _) in &self.chunk_index {
-            if range.end > max_end {
-                max_end = range.end;
-            }
-            self.chunk_prefix_max_end.push(max_end);
-        }
-
-        self.outgoing_calls =
-            build_sorted_range_map(&self.call_edges, self.functions.len(), |e| e.caller_rva);
-
+        // The indices are independent of each other, so build them concurrently.
+        let functions = &self.functions;
         let call_edges = &self.call_edges;
-        self.incoming_calls = CsrIndex::build(
-            self.functions.len(),
-            call_edges.len(),
-            |emit| {
-                for (idx, edge) in call_edges.iter().enumerate() {
-                    let i = idx as u32;
-                    emit(edge.callee_rva, i);
-                    // Also index by raw thunk RVA so callers of a thunk itself are directly queryable.
-                    if edge.via_thunk && edge.raw_target_rva != edge.callee_rva {
-                        emit(edge.raw_target_rva, i);
+        let indirect_calls = &self.indirect_calls;
+        let data_xrefs = &self.data_xrefs;
+        let data_ptr_xrefs = &self.data_ptr_xrefs;
+        let intra_branches = &self.intra_branches;
+
+        let func_by_primary = &mut self.func_by_primary;
+        let chunk_index = &mut self.chunk_index;
+        let chunk_prefix_max_end = &mut self.chunk_prefix_max_end;
+        let outgoing_calls = &mut self.outgoing_calls;
+        let incoming_calls = &mut self.incoming_calls;
+        let indirect_by_func = &mut self.indirect_by_func;
+        let indirect_by_site = &mut self.indirect_by_site;
+        let xrefs_by_target = &mut self.xrefs_by_target;
+        let xrefs_by_func = &mut self.xrefs_by_func;
+        let data_ptrs_by_target = &mut self.data_ptrs_by_target;
+        let intra_branches_by_func = &mut self.intra_branches_by_func;
+
+        rayon::scope(|s| {
+            s.spawn(move |_| {
+                *func_by_primary = new_u32_map(functions.len());
+                chunk_index.clear();
+                for (idx, func) in functions.iter().enumerate() {
+                    func_by_primary.insert(func.primary_rva, idx);
+                    for &chunk in &func.chunks {
+                        chunk_index.push((chunk, idx));
                     }
                 }
-            },
-        );
-
-        self.indirect_by_func =
-            build_sorted_range_map(&self.indirect_calls, self.indirect_calls.len(), |c| {
-                c.caller_rva
+                chunk_index.sort_unstable_by_key(|(r, idx)| (r.start, r.end, *idx));
+                *chunk_prefix_max_end = Vec::with_capacity(chunk_index.len());
+                let mut max_end = 0u32;
+                for &(range, _) in chunk_index.iter() {
+                    max_end = max_end.max(range.end);
+                    chunk_prefix_max_end.push(max_end);
+                }
             });
-        self.indirect_by_site = new_u32_map(self.indirect_calls.len());
-        for (idx, site) in self.indirect_calls.iter().enumerate() {
-            self.indirect_by_site.insert(site.site_rva, idx);
-        }
-
-        let data_xrefs = &self.data_xrefs;
-        self.xrefs_by_target = CsrIndex::build(
-            (data_xrefs.len() / 2).max(16),
-            data_xrefs.len(),
-            |emit| {
-                for (idx, xref) in data_xrefs.iter().enumerate() {
-                    emit(xref.target_rva, idx as u32);
+            s.spawn(move |_| {
+                *outgoing_calls =
+                    build_sorted_range_map(call_edges, functions.len(), |e| e.caller_rva);
+            });
+            s.spawn(move |_| {
+                *incoming_calls = CsrIndex::build(functions.len(), call_edges.len(), |emit| {
+                    for (idx, edge) in call_edges.iter().enumerate() {
+                        let i = idx as u32;
+                        emit(edge.callee_rva, i);
+                        // Also index by raw thunk RVA so callers of a thunk itself are directly queryable.
+                        if edge.via_thunk && edge.raw_target_rva != edge.callee_rva {
+                            emit(edge.raw_target_rva, i);
+                        }
+                    }
+                });
+            });
+            s.spawn(move |_| {
+                *indirect_by_func =
+                    build_sorted_range_map(indirect_calls, indirect_calls.len(), |c| c.caller_rva);
+            });
+            s.spawn(move |_| {
+                *indirect_by_site = new_u32_map(indirect_calls.len());
+                for (idx, site) in indirect_calls.iter().enumerate() {
+                    indirect_by_site.insert(site.site_rva, idx);
                 }
-            },
-        );
-        self.xrefs_by_func =
-            build_sorted_range_map(&self.data_xrefs, self.functions.len(), |x| x.func_rva);
-
-        let data_ptr_xrefs = &self.data_ptr_xrefs;
-        self.data_ptrs_by_target = CsrIndex::build(
-            (data_ptr_xrefs.len() / 2).max(16),
-            data_ptr_xrefs.len(),
-            |emit| {
-                for (idx, dp) in data_ptr_xrefs.iter().enumerate() {
-                    emit(dp.target_rva, idx as u32);
-                }
-            },
-        );
-
-        self.intra_branches_by_func =
-            build_sorted_range_map(&self.intra_branches, self.functions.len(), |b| b.func_rva);
+            });
+            s.spawn(move |_| {
+                *xrefs_by_target =
+                    CsrIndex::build((data_xrefs.len() / 2).max(16), data_xrefs.len(), |emit| {
+                        for (idx, xref) in data_xrefs.iter().enumerate() {
+                            emit(xref.target_rva, idx as u32);
+                        }
+                    });
+            });
+            s.spawn(move |_| {
+                *xrefs_by_func =
+                    build_sorted_range_map(data_xrefs, functions.len(), |x| x.func_rva);
+            });
+            s.spawn(move |_| {
+                *data_ptrs_by_target = CsrIndex::build(
+                    (data_ptr_xrefs.len() / 2).max(16),
+                    data_ptr_xrefs.len(),
+                    |emit| {
+                        for (idx, dp) in data_ptr_xrefs.iter().enumerate() {
+                            emit(dp.target_rva, idx as u32);
+                        }
+                    },
+                );
+            });
+            s.spawn(move |_| {
+                *intra_branches_by_func =
+                    build_sorted_range_map(intra_branches, functions.len(), |b| b.func_rva);
+            });
+        });
     }
 
     /// Serialize this call graph to compact JSON.
