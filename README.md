@@ -476,7 +476,10 @@ python3 scripts/c2scope_odl_bridge.py suggest-tools out/fixture_v1.callmap.json 
 
 ## Contributors & Credits
 
-- **[`mauselol`](https://github.com/mauselol)** — Performance, memory-safety, and output-safety fixes ([PR #2](https://github.com/fo4sf/callscope/pull/2)), plus object-based vcall dataflow, virtual-base matching (Rust & `scripts/callmap_sqlite.py`), `vtordisp` thunks, shape-based deleting destructors, single-pass `CaveMap`, `ManuallyDrop` single-image CLI loading, and the `--max-ram auto` system-RAM safety brake (`improve/vcall-accuracy-and-speed`, integrated in `v0.1.10`).
+- **[`mauselol`](https://github.com/mauselol)** — Real-binary Windows game benchmarks, memory root-cause analyses, and safeguard reviews on [Issue #1](https://github.com/fo4sf/callscope/issues/1#issuecomment-8110264686) ([follow-up](https://github.com/fo4sf/callscope/issues/1#issuecomment-8110357608), [`v0.1.8` report](https://github.com/fo4sf/callscope/issues/1#issuecomment-8119225982)); performance, memory-safety, and output-safety fixes ([PR #2](https://github.com/fo4sf/callscope/pull/2)); object-based vcall dataflow, virtual-base matching (Rust & `scripts/callmap_sqlite.py`), `vtordisp` thunks, shape-based deleting destructors, single-pass `CaveMap`, `ManuallyDrop` single-image CLI loading, and the `--max-ram auto` system-RAM safety brake (`improve/vcall-accuracy-and-speed`, commits `8415387` & `429d977` in `v0.1.10`); and `scan-contracts` `.slots[N]` false-positive fix ([PR #3](https://github.com/fo4sf/callscope/pull/3)).
+- **[`kylechoidev`](https://github.com/kylechoidev)** — Real-binary Linux benchmarks and regression verification on [Issue #1](https://github.com/fo4sf/callscope/issues/1#issuecomment-8127308616) (`v0.1.9` on unpacked/SteamStub `Fallout4.exe` 1.10.163 and `CreationKit.exe` 1.10.162), discovering the `scan-contracts` `.slots[N] =` false positive, profiling `scripts/callmap_sqlite.py` memory usage, and reporting `--safe-summary-md` redaction behavior.
+
+*Contributors who file bug reports, real-binary test reports, or PRs on Issues/Discussions are credited here and in commit trailers (`Reported-by:`) when their reports drive fixes.*
 
 ---
 

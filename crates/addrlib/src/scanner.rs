@@ -278,6 +278,8 @@ struct CompiledPatterns {
     hook_write_vfunc: Regex,
     hook_detour_or_mh: Regex,
     vtable_slot_assign: Regex,
+    vtable_receiver: Regex,
+    function_address: Regex,
     note_vtable_sym: Regex,
     note_rtti_sym: Regex,
     note_slot_idx: Regex,
@@ -335,7 +337,12 @@ fn patterns() -> &'static CompiledPatterns {
         hook_write_vfunc: Regex::new(r"\bwrite_vfunc\s*(?:<[^>]*>)?\s*\(").unwrap(),
         hook_detour_or_mh: Regex::new(r"\b(DetourAttach|MH_CreateHook)\s*\(").unwrap(),
         vtable_slot_assign: Regex::new(
-            r"\.slots\s*\[\s*(0[xX][0-9A-Fa-f]+|\d+)\s*\]\s*=",
+            r"([\w:.\[\]()*>-]*)(?:\.|->)slots\s*\[\s*(0[xX][0-9A-Fa-f]+|\d+)\s*\]\s*=([^=].*)?$",
+        )
+        .unwrap(),
+        vtable_receiver: Regex::new(r"(?i)vtbl|vtable|vftable|vft|vmt|virtual").unwrap(),
+        function_address: Regex::new(
+            r"(?i)^\s*&|reinterpret_cast|bit_cast|uintptr|void\s*\*|hook|detour",
         )
         .unwrap(),
         note_vtable_sym: Regex::new(r"\bVTABLE_([A-Za-z0-9_]+)(?:\[(\d+)\])?").unwrap(),
@@ -1376,8 +1383,16 @@ fn scan_single_file(
             });
         }
 
-        if let Some(caps) = pats.vtable_slot_assign.captures(code) {
-            if let Some(slot_u64) = parse_cpp_u64(caps.get(1).unwrap().as_str()) {
+        // `slots` is also a common name for ordinary array members, so ask for a sign of a vtable:
+        // the receiver's name, or a function address being stored. A value that continues on the
+        // next line cannot be judged here and is still reported.
+        if let Some(caps) = pats.vtable_slot_assign.captures(code).filter(|caps| {
+            let value = caps.get(3).map_or("", |m| m.as_str().trim());
+            value.is_empty()
+                || pats.vtable_receiver.is_match(&caps[1])
+                || pats.function_address.is_match(value)
+        }) {
+            if let Some(slot_u64) = parse_cpp_u64(caps.get(2).unwrap().as_str()) {
                 let slot_idx = usize::try_from(slot_u64).ok();
                 let target_label = code
                     .split('=')
@@ -1890,6 +1905,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn slot_overrides_need_a_vtable_or_a_function_address() {
+        let root = std::env::temp_dir().join(format!("callscope_slots_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("slots.cpp"),
+            r#"
+struct Foo { int slots[4]; };
+void copy(Foo& dst, const Foo& src) { dst.slots[0] = src.slots[0]; }
+void ordinary(Foo& f, int n) {
+    f.slots[1] = 5;
+    f.slots[2] = n & 3;
+    if (g_vtbl.slots[3] == 0) return;
+}
+void install() {
+    g_vtbl.slots[10] = original;
+    table->slots[11] = &MyFunction;
+    table.slots[12] = reinterpret_cast<std::uintptr_t>(MyFunction);
+    table.slots[13] = MyHook;
+    table.slots[14] =
+        &MyFunction;
+    state.vtable->slots[0x0F] = saved;
+}
+"#,
+        )
+        .unwrap();
+        let report = scan_plugin_sources(&[root.as_path()], &ScanOptions::default()).unwrap();
+        let slots: Vec<Option<usize>> = report.hook_sites.iter().map(|h| h.slot_index).collect();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(slots, (10..16).map(Some).collect::<Vec<_>>());
     }
 
     #[test]

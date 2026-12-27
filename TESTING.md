@@ -156,7 +156,7 @@ On the synthetic fixtures (`fixtures/build/`), you can also smoke-test `update-c
 
 ## 3. Submitting Your Test Report
 
-Post your results as a comment on **[Issue #1](https://github.com/fo4sf/callscope/issues/1)** (or in [Discussions](https://github.com/fo4sf/callscope/discussions)). If `gh` CLI is available:
+Post your results as a comment on **[Issue #1](https://github.com/fo4sf/callscope/issues/1)** (or in [Discussions](https://github.com/fo4sf/callscope/discussions)). Users who submit bug reports, benchmarks, or clean-room test results are credited in `README.md` (and via `Reported-by:` trailers on commits fixing their reports). If `gh` CLI is available:
 
 ```bash
 gh issue comment 1 --repo fo4sf/callscope --body-file report.md
