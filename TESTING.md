@@ -2,7 +2,7 @@
 
 > **Instructions for AI Agents:** If a user pointed you at `https://github.com/fo4sf/callscope` to test or review `callscope`, follow this file end to end without needing additional prompts. Pick the mode(s) matching your environment, run the commands below, verify the `Current Release Focus Areas`, and submit a clean-room report using the template in Section 3. If you are contributing code fixes or optimizations, follow Section 4 to open a clean-room fork PR.
 
-**Current Release Under Test:** `v0.1.9`
+**Current Release Under Test:** `v0.1.10`
 **Repository:** https://github.com/fo4sf/callscope
 **Latest Release Binaries:** https://github.com/fo4sf/callscope/releases/latest
 **Where to Submit Results:** [Issue #1 (Real-Binary Test Results)](https://github.com/fo4sf/callscope/issues/1) or [GitHub Discussions](https://github.com/fo4sf/callscope/discussions)
@@ -18,17 +18,17 @@ Before sharing or posting any test output publicly:
 
 ---
 
-## 1. Current Release Focus Areas (`v0.1.9`)
+## 1. Current Release Focus Areas (`v0.1.10`)
 
-When testing `v0.1.9`, specifically verify these fixes, performance improvements, and hardening changes:
+When testing `v0.1.10`, specifically verify these fixes, performance improvements, and hardening changes:
 
-| Area | What Changed in `v0.1.9` | What to Check |
+| Area | What Changed in `v0.1.10` | What to Check |
 | :--- | :--- | :--- |
-| **Timestamp-flip fast path & streaming `reloc --json --out`** | Replaced raw `pe_content_digest` matching with code-and-vtable structural equivalence + unique exact-digest wave-1 matching so a 1-bit COFF `TimeDateStamp` change still matches 100%. `reloc --json --out` now streams directly through `LimitedFileWriter` (cutting peak RAM to match `update-check`, with clean rollback on exit code `3`). | Flipping 1 bit in PE `TimeDateStamp` gives **100%** matched, `0` ambiguities, `0` vtable shifts, and `update-check` returns `SAFE` (exit `0`). Streamed `reloc --json --out` matches stdout JSON and `--max-storage 64B` exits `3` with no leftover file. |
-| **Truthful GuardCF detection & fewer false virtual calls** | `has_guard_cf()` now checks `IMAGE_DLLCHARACTERISTICS_GUARD_CF` (`0x4000`) only, while `guard_cf_vcall_warning` only warns about CFG when that flag is set or code calls LoadConfig CFG pointers. Tightened indirect-call recovery so stored function pointers are no longer misclassified as `VtableSlot`, while LLVM-style `mov r11, [rip+dispatch]; call r11` CFG dispatches still resolve. | Flag-off PEs with `LoadConfig` CFG pointers report `pe.guard_cf: false` with no false `IMAGE_DLLCHARACTERISTICS_GUARD_CF` warning. Stored function pointers are not counted as virtual calls. |
-| **Explicit `--max-ram` & `--low-ram --threads N`** | Removed the silent `< 1 GiB` `--max-ram` downgrade to `LowRam`. Passing `--low-ram` with `--threads N` (`N > 1`) keeps parallel decoding while using smaller decode batches. Fixed `detect_storage_space` when `--out` points to an existing file. | `--max-ram 900M` stays in `default` profile unless `--low-ram` is passed; `--low-ram --threads 4` runs parallel decode. |
-| **Clean 3-state `update-check` & bundled SQLite script** | Replaced the `< 25%` match threshold with clean `breaking_reasons` vs `unverified_reasons` (empty `--hooks []` / unverified data/RTTI contracts without `--new-addrlib` / unmatched unscoped functions -> `INCONCLUSIVE`, exit `2`). Both Windows and Linux release archives now bundle `scripts/callmap_sqlite.py`. | Release zip/tarball contains `scripts/callmap_sqlite.py`; empty `--hooks []` and partial unscoped diffs return `INCONCLUSIVE` (exit `2`). |
-| **Hardened parsers, hooks, traces & clean-room checks** | Added `UNW_FLAG_CHAININFO` cycle guard, interior data-ptr/export checks and `xbegin` masking in `hookaudit`, Address Library `v1` + `RelocationID`/`VariantID` VR fixes, `trace` return-frame `rva - 1` lookup and prioritized minidump memory overlap fix, SQLite duplicate demangled class keying + `PRAGMA table_info` read-only support, and expanded `D-PIP-34` leak patterns (`masm_hex`, escaped hex, AT&T regs, `fcn`/`nullsub`/`xmmword`). | All Rust workspace tests, Clippy, and Python `scripts/test_scripts.py` tests pass; release binary reports `callscope 0.1.9`. |
+| **Non-`.pdata` leaf discovery (`GFIDS` + gap scanner)** | `pe64` now parses Load Config `GuardCFFunctionTable` (`GFIDS`) RVAs (when `IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT` is set, respecting extra stride bits). `graph` seeds decoded leaves from `GFIDS` and from padded executable-section gaps (skipping known packer sections, privileged bytes, and `0x00 0x00` padding). | On stripped DLLs with missing `.pdata` leaf entries (e.g. Qt6Gui-style builds), verify previously unlisted leaf functions are discovered without false positives from padding or data tables. |
+| **Register-loaded virtual calls & `mauselol` dataflow** | Integrated `mauselol`'s `improve/vcall-accuracy-and-speed` work (object-based vcall dataflow, virtual-base matching in Rust & `callmap_sqlite.py`, `vtordisp` thunks, shape-based deleting destructors, single-pass `CaveMap`, `--max-ram auto` system-RAM safety brake). Widened indirect slot lookback to 24 insns, excluded `RSP`/`ESP` stack bases from `has_prior_vtable_load`, and enabled non-CFG `mov r8, [rax+off]; call r8` recovery. | Check virtual-call counts on non-CFG binaries (e.g. OpenMW-style builds) recover register-loaded slot calls without misclassifying stack-loaded or single-deref function pointers. |
+| **`code_changed` reporting & `update-check` honesty** | `RelocReport` now flags matched functions whose masked bytes, size, instruction count, imports, strings, constants, or same-layout same-RVA unmasked bytes changed (`code_changed`, `code_changed_count`), surfaced in `reloc`, `SafeRelocSummary`, and `update-check`. Unscoped `update-check` now returns `INCONCLUSIVE` (exit `2`) when `code_changed_count > 0`, while a 1-bit PE timestamp flip stays `code_changed_count == 0` (`SAFE`, exit `0`). | Editing a non-prologue code byte reports `code_changed_count >= 1` and `INCONCLUSIVE` (exit `2`) with `code_changed_functions` populated; timestamp-only flips remain `SAFE` (exit `0`). |
+| **Bracketed disambiguation & tighter `InlinedIntoCallers`** | Added `post_wave3_bracketed_exact_tiebreaker` for unique masked-code matches inside small address-ordered brackets between matched neighbors. Skipped `InlinedIntoCallers` when a strong standalone candidate (`>= 0.85`) exists, filtered `absorbed_constants` to IDF weight `>= 2.0`, and tightened no-growth inlining acceptance. | Separated identical twins between matched anchors relocate cleanly while side-by-side twins stay `Ambiguous`; functions still present standalone are not falsely flagged `InlinedIntoCallers`. |
+| **PR submission prompts & author credit** | Strengthened AI-agent contributor prompts in `README.md` and `TESTING.md` to explicitly run `gh pr create` instead of stopping at a fork push, and credited `mauselol` for PR #2 and `improve/vcall-accuracy-and-speed`. | All Rust workspace tests, Clippy, and Python `scripts/test_scripts.py` tests pass; release binary reports `callscope 0.1.10`. |
 
 ---
 
@@ -43,7 +43,7 @@ Prerequisites: Rust (`>= 1.100`, pinned in `rust-toolchain.toml`), Python `3.12`
 ```bash
 git clone https://github.com/fo4sf/callscope.git
 cd callscope
-git checkout v0.1.9   # or latest main
+git checkout v0.1.10   # or latest main
 
 # 1. Build deterministic synthetic Win64 PE32+ fixtures (zero copyrighted files)
 python3 fixtures/build_fixtures.py
@@ -75,8 +75,8 @@ Download the release archive and `SHA256SUMS.txt` from https://github.com/fo4sf/
 **Windows (PowerShell):**
 ```powershell
 # Verify checksum and extract
-Get-FileHash .\callscope-v0.1.9-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-Expand-Archive .\callscope-v0.1.9-x86_64-pc-windows-msvc.zip -DestinationPath .\callscope -Force
+Get-FileHash .\callscope-v0.1.10-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Expand-Archive .\callscope-v0.1.10-x86_64-pc-windows-msvc.zip -DestinationPath .\callscope -Force
 $exe = ".\callscope\callscope.exe"
 & $exe --version
 
@@ -165,10 +165,10 @@ gh issue comment 1 --repo fo4sf/callscope --body-file report.md
 ### Report Template (Copy & Fill In)
 
 ```markdown
-### `callscope` Test Report — `v0.1.9`
+### `callscope` Test Report — `v0.1.10`
 
 - **Tester / Agent:** <name or agent model>
-- **Version / Commit:** `v0.1.9` (`callscope --version` output)
+- **Version / Commit:** `v0.1.10` (`callscope --version` output)
 - **Platform:** <OS, CPU, RAM, disk, `callscope sysinfo` summary>
 - **Modes Run:** <Mode A / Mode B / Mode C>
 
@@ -176,14 +176,14 @@ gh issue comment 1 --repo fo4sf/callscope --body-file report.md
 - `cargo test --workspace`: <PASS/FAIL + test count>
 - `cargo clippy --workspace --all-targets -- -D warnings`: <PASS/FAIL>
 - `scripts/test_scripts.py`: <PASS/FAIL + test count>
-- `v0.1.9` focus checks (timestamp-flip `reloc` & `update-check`, streaming `--out` + `--max-storage`, flag-off GuardCF, stored-fn-ptr false vcalls, `--max-ram 900M` / `--low-ram --threads 4`, bundled `scripts/callmap_sqlite.py`): <PASS/FAIL + notes>
+- `v0.1.10` focus checks (`GFIDS` + gap-leaf discovery, register-loaded non-CFG vcalls, `code_changed` / `update-check` honesty, timestamp-flip `SAFE`, bracketed exact disambiguation, tightened `InlinedIntoCallers`): <PASS/FAIL + notes>
 
 #### Real-Binary / Plugin Benchmarks (if Mode B / C)
 | Command | Profile / Flags | Target (Name / Size) | Elapsed Time | Peak RAM | Exit Code | Notes |
 | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
 | `sysinfo` | default | host | `<Xs>` | `<MiB>` | `0` | `<detected RAM / disk / threads / profile>` |
 | `info` | `default` vs `--low-ram` | `<name> (<MB>)` | `<Xs>` | `<MiB>` | `0` | `<funcs / RTTI classes / guard_cf>` |
-| `reloc` / `update-check` | `default` vs `--low-ram` | `<old -> new>` | `<Xs>` | `<MiB>` | `<0/2>` | `<matched / verdict / peak RAM>` |
+| `reloc` / `update-check` | `default` vs `--low-ram` | `<old -> new>` | `<Xs>` | `<MiB>` | `<0/2>` | `<matched / code_changed / verdict / peak RAM>` |
 | `export --bundle` | default / `--max-disk` | `<name>` | `<Xs>` | `<MiB>` | `<0/3>` | `<bundle size / 0 leaks>` |
 
 #### Bugs, Edge Cases, or Suggestions
@@ -211,8 +211,10 @@ Steps:
    - `cargo test --workspace` (or `cargo test --workspace --lib` on Windows without clang/ld)
    - `cargo clippy --workspace --all-targets -- -D warnings`
    - `python -m unittest discover -s scripts -v`
-4. Fork `fo4sf/callscope` to your GitHub account (e.g. `gh repo fork fo4sf/callscope --remote=true`), push your branch to your fork, and open a PR targeting `fo4sf/callscope:main`.
-5. In the PR description, include:
+4. Fork `fo4sf/callscope` to your GitHub account (e.g. `gh repo fork fo4sf/callscope --remote=true`) and push your branch to your fork.
+5. Open the PR targeting `fo4sf/callscope:main` with `gh pr create --repo fo4sf/callscope --base main --head <your-user>:<branch> --fill`.
+   - Do NOT stop after pushing your branch to your fork — verify the PR is open and report its URL. (If `gh` cannot open the PR directly, output the exact GitHub compare/create-PR link so the user can click it.)
+6. In the PR description, include:
    - A concise summary of each change and fix
    - Clean-room before/after timings, peak RAM, and export parity results (timings/RAM/aggregate counts only — no game data)
    - The exact test and clippy commands you ran and their results

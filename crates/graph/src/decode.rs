@@ -427,6 +427,11 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
         }
     }
 
+    // Seed 6: GuardCFFunctionTable (`GFIDS`) entries from `IMAGE_LOAD_CONFIG_DIRECTORY64`.
+    for &rva in &pe.guard_cf_function_rvas {
+        consider_candidate(rva, &mut candidate_set);
+    }
+
     // Add initial candidates to `known_starts` BEFORE bounding so adjacent leaves clamp each other accurately.
     for &rva in &candidate_set {
         known_starts.insert(rva);
@@ -476,6 +481,10 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
         }
     }
 
+    // Seed 7: Scan uncovered executable-section gaps for unreferenced non-`.pdata` leaf functions
+    // (pure getters/setters/tail-thunks omitted from `.pdata` and stripped of exports).
+    scan_exec_gaps_for_leaves(pe, &pdata_starts, &mut known_starts, &mut inferred_ranges);
+
     for (primary_rva, range) in inferred_ranges {
         specs.push(RawFuncSpec {
             primary_rva,
@@ -486,6 +495,478 @@ pub(crate) fn discover_all_functions_with_options(pe: &Pe64, sequential: bool) -
 
     specs.sort_unstable_by_key(|f| f.primary_rva);
     specs
+}
+
+fn is_known_packer_exec_section(name: &str) -> bool {
+    let lower = name.trim_matches('\0').to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        ".bind"
+            | "upx0"
+            | "upx1"
+            | "upx2"
+            | ".upx0"
+            | ".upx1"
+            | ".vmp0"
+            | ".vmp1"
+            | ".vmp2"
+            | ".themida"
+            | ".winlice"
+            | ".enigma1"
+            | ".enigma2"
+            | ".aspack"
+            | ".adata"
+            | ".petite"
+            | ".mpress1"
+            | ".mpress2"
+    )
+}
+
+fn is_suspect_gap_mnemonic(m: Mnemonic) -> bool {
+    matches!(
+        m,
+        Mnemonic::Hlt
+            | Mnemonic::Cli
+            | Mnemonic::Sti
+            | Mnemonic::In
+            | Mnemonic::Insb
+            | Mnemonic::Insw
+            | Mnemonic::Insd
+            | Mnemonic::Out
+            | Mnemonic::Outsb
+            | Mnemonic::Outsw
+            | Mnemonic::Outsd
+            | Mnemonic::Iret
+            | Mnemonic::Iretd
+            | Mnemonic::Iretq
+            | Mnemonic::Sysret
+            | Mnemonic::Sysretq
+            | Mnemonic::Syscall
+            | Mnemonic::Sysenter
+            | Mnemonic::Sysexit
+            | Mnemonic::Lgdt
+            | Mnemonic::Lidt
+            | Mnemonic::Lldt
+            | Mnemonic::Ltr
+            | Mnemonic::Sgdt
+            | Mnemonic::Sidt
+            | Mnemonic::Sldt
+            | Mnemonic::Str
+            | Mnemonic::Invd
+            | Mnemonic::Wbinvd
+            | Mnemonic::Invlpg
+            | Mnemonic::Lmsw
+            | Mnemonic::Smsw
+            | Mnemonic::Clts
+            | Mnemonic::Arpl
+            | Mnemonic::Int
+            | Mnemonic::Int1
+            | Mnemonic::Into
+            | Mnemonic::Bound
+            | Mnemonic::Aam
+            | Mnemonic::Aad
+            | Mnemonic::Salc
+            | Mnemonic::Xlatb
+            | Mnemonic::Ud0
+            | Mnemonic::Ud1
+            | Mnemonic::Swapgs
+            | Mnemonic::Rdmsr
+            | Mnemonic::Wrmsr
+            | Mnemonic::Rdpmc
+            | Mnemonic::Vmcall
+            | Mnemonic::Vmlaunch
+            | Mnemonic::Vmresume
+            | Mnemonic::Vmxoff
+            | Mnemonic::Vmxon
+            | Mnemonic::Vmrun
+            | Mnemonic::Vmmcall
+            | Mnemonic::Vmload
+            | Mnemonic::Vmsave
+            | Mnemonic::Stgi
+            | Mnemonic::Clgi
+            | Mnemonic::Skinit
+            | Mnemonic::Invlpga
+            | Mnemonic::Monitor
+            | Mnemonic::Mwait
+            | Mnemonic::Rsm
+    )
+}
+
+fn has_valid_gap_trailing_framing(pe: &Pe64, final_end: u32, gap_end: u32) -> bool {
+    if final_end >= gap_end || final_end.is_multiple_of(16) {
+        return true;
+    }
+    let Some(b) = pe.read_u8(final_end) else {
+        return true;
+    };
+    if b == 0xCC || b == 0x00 {
+        return true;
+    }
+    let avail = (gap_end.saturating_sub(final_end) as usize).min(15);
+    let Some(bytes) = pe.slice_rva(final_end, avail) else {
+        return true;
+    };
+    let mut decoder = Decoder::with_ip(64, bytes, pe.rva_to_va(final_end), DecoderOptions::NONE);
+    let insn = decoder.decode();
+    !insn.is_invalid() && insn.mnemonic() == Mnemonic::Nop
+}
+
+fn advance_to_next_pad_boundary(pe: &Pe64, from: u32, gap_end: u32) -> Option<u32> {
+    let len = gap_end.saturating_sub(from) as usize;
+    let bytes = pe.slice_rva(from, len)?;
+    let mut idx = 0usize;
+    while idx < bytes.len() && bytes[idx] != 0xCC && bytes[idx] != 0x90 {
+        idx += 1;
+    }
+    if idx >= bytes.len() {
+        return None;
+    }
+    while idx < bytes.len() && (bytes[idx] == 0xCC || bytes[idx] == 0x90) {
+        idx += 1;
+    }
+    let next = from.saturating_add(idx as u32);
+    (next < gap_end).then_some(next)
+}
+
+/// Strictly validate and bound an unreferenced gap-discovered non-`.pdata` leaf function.
+/// Returns `(range, optional_tail_jmp_target)` when the bytes form a clean Win64 leaf function.
+fn validate_and_bound_gap_leaf(
+    pe: &Pe64,
+    start_rva: u32,
+    gap_end: u32,
+    known_starts: &BTreeSet<u32>,
+) -> Option<(AddrRange, Option<u32>)> {
+    if !is_plausible_code_start(pe, start_rva) {
+        return None;
+    }
+    let hard_limit = gap_end.min(start_rva.saturating_add(MAX_INFERRED_LEAF_BYTES as u32));
+    let max_len = hard_limit.saturating_sub(start_rva) as usize;
+    if max_len == 0 {
+        return None;
+    }
+    let bytes = pe.slice_rva(start_rva, max_len)?;
+    let mut decoder = Decoder::with_ip(64, bytes, pe.rva_to_va(start_rva), DecoderOptions::NONE);
+    let mut insn = Instruction::default();
+
+    let mut insn_starts: Vec<u32> = Vec::new();
+    let mut internal_targets: Vec<u32> = Vec::new();
+    let mut max_internal_target = start_rva;
+    let mut end_rva = start_rva;
+    let mut terminated = false;
+    let mut tail_target: Option<u32> = None;
+
+    while decoder.can_decode() {
+        decoder.decode_out(&mut insn);
+        let insn_rva = pe.va_to_rva(insn.ip())?;
+        let next_rva = insn_rva.saturating_add(insn.len() as u32);
+
+        if insn.is_invalid() || insn.code() == Code::Int3 {
+            return None;
+        }
+        if insn.len() == 2 && pe.slice_rva(insn_rva, 2) == Some(&[0x00, 0x00]) {
+            return None;
+        }
+        if is_suspect_gap_mnemonic(insn.mnemonic()) {
+            return None;
+        }
+        if insn.is_ip_rel_memory_operand()
+            && pe
+                .va_to_rva(insn.ip_rel_memory_address())
+                .and_then(|r| pe.section_of_rva(r))
+                .is_none()
+        {
+            return None;
+        }
+
+        insn_starts.push(insn_rva);
+        end_rva = next_rva;
+
+        match insn.flow_control() {
+            FlowControl::Call | FlowControl::IndirectCall => {
+                // Win64 ABI requires `.pdata` for non-leaf functions making calls; rejecting
+                // unreferenced gap candidates with calls suppresses jump-table/data false hits.
+                return None;
+            }
+            FlowControl::Return => {
+                if next_rva > max_internal_target {
+                    terminated = true;
+                    break;
+                }
+            }
+            FlowControl::IndirectBranch => {
+                if insn.op_count() >= 1 && insn.op_kind(0) == OpKind::Memory {
+                    if insn.is_ip_rel_memory_operand() {
+                        if insn_starts.len() == 1
+                            && pe
+                                .va_to_rva(insn.ip_rel_memory_address())
+                                .is_some_and(|r| pe.import_at_iat(r).is_some())
+                        {
+                            // Skip unreferenced linker `jmp [rip+iat]` boilerplate; referenced
+                            // IAT thunks are already covered by Seeds 2-6.
+                            return None;
+                        }
+                    } else {
+                        let base = insn.memory_base();
+                        let index = insn.memory_index();
+                        if base == Register::RSP
+                            || base == Register::ESP
+                            || (base == Register::None && index == Register::None)
+                        {
+                            return None;
+                        }
+                    }
+                } else if insn.op_count() >= 1 && insn.op_kind(0) == OpKind::Register {
+                    let r = insn.op_register(0);
+                    if !r.is_gpr() || r.size() != 8 || matches!(r, Register::RSP) {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+                if next_rva > max_internal_target {
+                    terminated = true;
+                    break;
+                }
+            }
+            FlowControl::Exception => {
+                if insn.mnemonic() != Mnemonic::Ud2 {
+                    return None;
+                }
+                if next_rva > max_internal_target {
+                    terminated = true;
+                    break;
+                }
+            }
+            FlowControl::ConditionalBranch => {
+                let target_rva = pe.va_to_rva(insn.near_branch_target())?;
+                if target_rva >= start_rva && target_rva < hard_limit {
+                    if target_rva > start_rva && known_starts.contains(&target_rva) {
+                        return None;
+                    }
+                    internal_targets.push(target_rva);
+                    max_internal_target = max_internal_target.max(target_rva);
+                } else if !pe.is_exec_rva(target_rva) {
+                    return None;
+                }
+            }
+            FlowControl::UnconditionalBranch => {
+                let target_rva = pe.va_to_rva(insn.near_branch_target())?;
+                let is_internal = target_rva >= start_rva
+                    && target_rva < hard_limit
+                    && (insn.code() == Code::Jmp_rel8_64 || target_rva <= max_internal_target)
+                    && !(target_rva > start_rva && known_starts.contains(&target_rva));
+                if is_internal {
+                    internal_targets.push(target_rva);
+                    max_internal_target = max_internal_target.max(target_rva);
+                } else {
+                    if !pe.is_exec_rva(target_rva) {
+                        return None;
+                    }
+                    if next_rva > max_internal_target {
+                        tail_target = Some(target_rva);
+                        terminated = true;
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !terminated || end_rva <= start_rva {
+        return None;
+    }
+    if internal_targets
+        .iter()
+        .any(|t| insn_starts.binary_search(t).is_err())
+    {
+        return None;
+    }
+    if !has_valid_gap_trailing_framing(pe, end_rva, gap_end) {
+        return None;
+    }
+
+    Some((AddrRange::new(start_rva, end_rva), tail_target))
+}
+
+fn scan_exec_gaps_for_leaves(
+    pe: &Pe64,
+    pdata_starts: &[u32],
+    known_starts: &mut BTreeSet<u32>,
+    inferred_ranges: &mut BTreeMap<u32, AddrRange>,
+) {
+    let mut covered: Vec<AddrRange> = pe
+        .functions
+        .iter()
+        .flat_map(|f| f.chunks.iter().copied())
+        .chain(inferred_ranges.values().copied())
+        .collect();
+    covered.sort_unstable_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<AddrRange> = Vec::with_capacity(covered.len());
+    for r in covered {
+        if r.end <= r.start {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(prev) if r.start <= prev.end => prev.end = prev.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+
+    let mut follow_up: Vec<u32> = Vec::new();
+    for sec in pe.exec_sections() {
+        if is_known_packer_exec_section(&sec.name) {
+            continue;
+        }
+        let sec_bytes = pe.section_bytes(sec);
+        if sec_bytes.len() >= pe64::MIN_ENTROPY_WARN_BYTES
+            && pe64::shannon_entropy(sec_bytes) > pe64::HIGH_ENTROPY_THRESHOLD
+        {
+            continue;
+        }
+        let sec_start = sec.virtual_address;
+        let sec_end = sec.virtual_address.saturating_add(sec.file_backed_size());
+        if sec_start >= sec_end {
+            continue;
+        }
+
+        // Compute uncovered `[gap_start, gap_end)` sub-ranges inside this executable section.
+        let mut gaps: Vec<(u32, u32)> = Vec::new();
+        let mut pos = sec_start;
+        let start_idx = merged.partition_point(|r| r.end <= sec_start);
+        for r in &merged[start_idx..] {
+            if r.start >= sec_end {
+                break;
+            }
+            if r.start > pos {
+                gaps.push((pos, r.start.min(sec_end)));
+            }
+            pos = pos.max(r.end);
+            if pos >= sec_end {
+                break;
+            }
+        }
+        if pos < sec_end {
+            gaps.push((pos, sec_end));
+        }
+
+        for (gap_start, gap_end) in gaps {
+            let mut cur = gap_start;
+            let mut clean_boundary = true;
+            let mut blocked_by_zeros = false;
+            while cur < gap_end {
+                // Skip raw padding bytes (`0xCC`, `0x90`, `0x00`).
+                let mut skipped_cc_or_nop = false;
+                let mut zero_run = 0u32;
+                while cur < gap_end {
+                    match pe.read_u8(cur) {
+                        Some(0xCC | 0x90) => {
+                            skipped_cc_or_nop = true;
+                            zero_run = 0;
+                            blocked_by_zeros = false;
+                            cur = cur.saturating_add(1);
+                        }
+                        Some(0x00) => {
+                            zero_run = zero_run.saturating_add(1);
+                            if zero_run >= 2 {
+                                blocked_by_zeros = true;
+                                clean_boundary = false;
+                                skipped_cc_or_nop = false;
+                            }
+                            cur = cur.saturating_add(1);
+                        }
+                        _ => break,
+                    }
+                }
+                if skipped_cc_or_nop {
+                    clean_boundary = true;
+                }
+                if cur >= gap_end {
+                    break;
+                }
+                // Skip multi-byte NOP sleds (`0F 1F ...`, `66 90`, etc.).
+                let avail = (gap_end.saturating_sub(cur) as usize).min(15);
+                if let Some(bytes) = pe.slice_rva(cur, avail) {
+                    let mut dec = Decoder::with_ip(64, bytes, pe.rva_to_va(cur), DecoderOptions::NONE);
+                    let insn = dec.decode();
+                    if !insn.is_invalid() && insn.mnemonic() == Mnemonic::Nop && insn.len() > 0 {
+                        cur = cur.saturating_add(insn.len() as u32);
+                        clean_boundary = true;
+                        blocked_by_zeros = false;
+                        continue;
+                    }
+                }
+
+                if blocked_by_zeros || (!clean_boundary && !cur.is_multiple_of(16)) {
+                    match advance_to_next_pad_boundary(pe, cur, gap_end) {
+                        Some(next) => {
+                            cur = next;
+                            clean_boundary = true;
+                            blocked_by_zeros = false;
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
+
+                if let Some((range, tail_target)) =
+                    validate_and_bound_gap_leaf(pe, cur, gap_end, known_starts)
+                {
+                    known_starts.insert(cur);
+                    inferred_ranges.insert(cur, range);
+                    if let Some(tgt) = tail_target {
+                        if !known_starts.contains(&tgt)
+                            && pe.func_containing(tgt).is_none()
+                            && is_plausible_code_start(pe, tgt)
+                        {
+                            follow_up.push(tgt);
+                        }
+                    }
+                    cur = range.end;
+                    clean_boundary = true;
+                    blocked_by_zeros = false;
+                } else {
+                    match advance_to_next_pad_boundary(pe, cur, gap_end) {
+                        Some(next) => {
+                            cur = next;
+                            clean_boundary = true;
+                            blocked_by_zeros = false;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+    }
+
+    // Bound any newly discovered tail-jump targets from accepted gap leaves.
+    for &tgt in &follow_up {
+        if !known_starts.contains(&tgt) && pe.func_containing(tgt).is_none() {
+            known_starts.insert(tgt);
+        }
+    }
+    let mut worklist = follow_up;
+    while let Some(rva) = worklist.pop() {
+        if inferred_ranges.contains_key(&rva) || pe.func_containing(rva).is_some() {
+            continue;
+        }
+        let Some(range) = bound_inferred_leaf(pe, rva, known_starts, pdata_starts) else {
+            known_starts.remove(&rva);
+            continue;
+        };
+        inferred_ranges.insert(rva, range);
+        let chunk_slice = [range];
+        for target_rva in scan_chunk_for_leaf_targets(pe, &chunk_slice, range) {
+            if known_starts.contains(&target_rva)
+                || pe.func_containing(target_rva).is_some()
+                || !is_plausible_code_start(pe, target_rva)
+            {
+                continue;
+            }
+            known_starts.insert(target_rva);
+            worklist.push(target_rva);
+        }
+    }
 }
 
 /// Detect whether the decoded instructions of a function's primary chunk form a
@@ -717,6 +1198,8 @@ fn has_prior_vtable_load(insns: &[Instruction], load_idx: usize, vtable_reg: Reg
                     let index = prev.memory_index();
                     let disp = prev.memory_displacement64() as i64;
                     return base != Register::None
+                        && base != Register::RSP
+                        && base != Register::ESP
                         && index == Register::None
                         && (disp == 0 || (disp > 0 && disp % 8 == 0));
                 }
@@ -749,6 +1232,8 @@ fn has_prior_vtable_load(insns: &[Instruction], load_idx: usize, vtable_reg: Reg
                     OpKind::Memory => {
                         if !prev.is_ip_rel_memory_operand()
                             && prev.memory_base() != Register::None
+                            && prev.memory_base() != Register::RSP
+                            && prev.memory_base() != Register::ESP
                             && prev.memory_index() == Register::None
                         {
                             let disp = prev.memory_displacement64() as i64;
@@ -774,14 +1259,15 @@ fn has_prior_vtable_load(insns: &[Instruction], load_idx: usize, vtable_reg: Reg
     false
 }
 
-/// Trace `target_reg` backwards within the current basic block (up to 16 instructions) to
+/// Trace `target_reg` backwards within the current basic block (up to 24 instructions) to
 /// recover a preceding 64-bit `mov target_reg, [vtable_reg + slot_offset]` load backed by a
 /// verified prior vtable load into `vtable_reg`.
 ///
-/// Handles MSVC & LLVM `/guard:cf` dispatch forms:
-/// 1. `mov rax, [vtable + off]; call/jmp [rip + __guard_dispatch_icall_fptr]`
-/// 2. `mov r11, [rip + __guard_dispatch_icall_fptr]; call/jmp r11` (target in `RAX`)
-/// 3. `mov rbx, [vtable + off]; mov rcx, rbx; call [rip + __guard_check_icall_fptr]; call rbx`
+/// Handles both standard register-loaded virtual calls and MSVC/LLVM `/guard:cf` dispatch forms:
+/// 1. `mov vtbl, [obj]; mov fn, [vtbl + off]; call/jmp fn`
+/// 2. `mov rax, [vtable + off]; call/jmp [rip + __guard_dispatch_icall_fptr]`
+/// 3. `mov r11, [rip + __guard_dispatch_icall_fptr]; call/jmp r11` (target in `RAX`)
+/// 4. `mov rbx, [vtable + off]; mov rcx, rbx; call [rip + __guard_check_icall_fptr]; call rbx`
 fn recover_cfg_vtable_slot(
     pe: &Pe64,
     insns: &[Instruction],
@@ -791,7 +1277,7 @@ fn recover_cfg_vtable_slot(
 ) -> Option<(Register, i64)> {
     let mut tracked = cfg_gpr64(initial_reg)?;
     let mut saw_guard_check = false;
-    let start = call_idx.saturating_sub(16);
+    let start = call_idx.saturating_sub(24);
     for rev_offset in 0..(call_idx - start) {
         let prev_idx = call_idx - 1 - rev_offset;
         let prev = &insns[prev_idx];
@@ -943,20 +1429,18 @@ fn classify_indirect_site(
                     }
                 }
             }
-            if pe.guard_cf_check_fptr_rva.is_some() {
-                if let Some((vtable_reg, slot_off)) =
-                    recover_cfg_vtable_slot(pe, insns, insn_idx, reg, true)
-                {
-                    return IndirectCallSite {
-                        caller_rva,
-                        site_rva,
-                        kind: IndirectKind::VtableSlot,
-                        base_reg: Some(register_name(vtable_reg)),
-                        slot_offset: Some(slot_off),
-                        rip_target: None,
-                        is_tail,
-                    };
-                }
+            if let Some((vtable_reg, slot_off)) =
+                recover_cfg_vtable_slot(pe, insns, insn_idx, reg, false)
+            {
+                return IndirectCallSite {
+                    caller_rva,
+                    site_rva,
+                    kind: IndirectKind::VtableSlot,
+                    base_reg: Some(register_name(vtable_reg)),
+                    slot_offset: Some(slot_off),
+                    rip_target: None,
+                    is_tail,
+                };
             }
             IndirectCallSite {
                 caller_rva,

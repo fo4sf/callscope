@@ -165,6 +165,11 @@ pub struct FunctionMatch {
     pub old_size_bytes: u32,
     /// Function byte size in the new binary (if matched).
     pub new_size_bytes: Option<u32>,
+    /// True if matched old and new functions differ in code bytes, size, instruction count,
+    /// imports, strings, constants, or (under identical function layout at the same RVA)
+    /// unmasked bytes.
+    #[serde(default)]
+    pub code_changed: bool,
     /// Human-readable rationale / evidence strings.
     pub evidence: Vec<String>,
 }
@@ -178,6 +183,8 @@ pub struct RelocSummary {
     pub wave1_exact_count: usize,
     pub wave2_structural_count: usize,
     pub wave3_propagation_count: usize,
+    #[serde(default)]
+    pub code_changed_count: usize,
     pub inlined_count: usize,
     pub ambiguous_count: usize,
     pub unmatched_old_count: usize,
@@ -261,6 +268,11 @@ impl RelocReport {
             .iter()
             .filter(|m| matches!(m.status, RelocStatus::Ambiguous { .. }))
             .collect()
+    }
+
+    /// Return all matched functions whose code or referenced features changed.
+    pub fn code_changed_matches(&self) -> Vec<&FunctionMatch> {
+        self.matches.iter().filter(|m| m.code_changed).collect()
     }
 
     /// Serialize to compact JSON.
@@ -629,6 +641,7 @@ fn relocate_identical_views(
             confidence: 1.0,
             old_size_bytes: sz,
             new_size_bytes: Some(sz),
+            code_changed: false,
             evidence: vec![reason.to_string()],
         });
     }
@@ -693,6 +706,7 @@ fn relocate_identical_views(
         wave1_exact_count: count,
         wave2_structural_count: 0,
         wave3_propagation_count: 0,
+        code_changed_count: 0,
         inlined_count: 0,
         ambiguous_count: 0,
         unmatched_old_count: 0,
@@ -867,6 +881,7 @@ fn relocate_views(
     let t_w3 = std::time::Instant::now();
     wave3_callgraph_propagation(old, new, &idf, opts, &mut state);
     post_wave3_same_rva_exact_tiebreaker(old_rtti, new_rtti, old_feats, new_feats, &mut state);
+    post_wave3_bracketed_exact_tiebreaker(old_rtti, new_rtti, old_feats, new_feats, &mut state);
     let w3_matched = state.old_to_new.len();
     if opts.progress {
         eprintln!(
@@ -1010,11 +1025,30 @@ fn relocate_views(
         }
     }
 
+    let same_function_layout = old_feats.ordered_rvas == new_feats.ordered_rvas;
     for &old_rva in &old_feats.ordered_rvas {
         let old_size = old_feats.get(old_rva).map_or(0, |f| f.size_bytes);
 
         if let Some(cm) = state.old_to_new.get(&old_rva) {
-            let new_size = new_feats.get(cm.new_rva).map(|f| f.size_bytes);
+            let (new_size, code_changed) = match (old_feats.get(old_rva), new_feats.get(cm.new_rva))
+            {
+                (Some(of), Some(nf)) => {
+                    let changed = !exact_masked_equal(of, nf)
+                        || of.size_bytes != nf.size_bytes
+                        || of.insn_count != nf.insn_count
+                        || of.imports != nf.imports
+                        || of.strings != nf.strings
+                        || of.constants != nf.constants
+                        || (same_function_layout
+                            && old_rva == cm.new_rva
+                            && !exact_unmasked_equal(of, nf));
+                    (Some(nf.size_bytes), changed)
+                }
+                (_, nf_opt) => (nf_opt.map(|f| f.size_bytes), false),
+            };
+            if code_changed {
+                summary.code_changed_count += 1;
+            }
             summary.matched_count += 1;
             match cm.wave {
                 MatchWave::ExactAnchor => summary.wave1_exact_count += 1,
@@ -1033,33 +1067,41 @@ fn relocate_views(
                 confidence: cm.confidence,
                 old_size_bytes: old_size,
                 new_size_bytes: new_size,
+                code_changed,
                 evidence: cm.evidence.clone(),
             });
             continue;
         }
 
-        // Check `InlinedIntoCallers` first for unmatched old functions.
-        if let Some((callers_in_new, conf, evidence)) = detect_inlined_into_callers(
-            old_rva,
-            old.relational,
-            new.relational,
-            old_feats,
-            new_feats,
-            &idf,
-            &state,
-        ) {
-            summary.inlined_count += 1;
-            matches.push(FunctionMatch {
+        // Skip `InlinedIntoCallers` when a strong standalone candidate still exists on the new build.
+        let has_strong_candidate = ambig_candidates_by_old
+            .get(&old_rva)
+            .and_then(|cands| cands.first())
+            .is_some_and(|c| c.score >= 0.85);
+        if !has_strong_candidate {
+            if let Some((callers_in_new, conf, evidence)) = detect_inlined_into_callers(
                 old_rva,
-                new_rva: None,
-                status: RelocStatus::InlinedIntoCallers { callers_in_new },
-                wave: None,
-                confidence: conf,
-                old_size_bytes: old_size,
-                new_size_bytes: None,
-                evidence,
-            });
-            continue;
+                old.relational,
+                new.relational,
+                old_feats,
+                new_feats,
+                &idf,
+                &state,
+            ) {
+                summary.inlined_count += 1;
+                matches.push(FunctionMatch {
+                    old_rva,
+                    new_rva: None,
+                    status: RelocStatus::InlinedIntoCallers { callers_in_new },
+                    wave: None,
+                    confidence: conf,
+                    old_size_bytes: old_size,
+                    new_size_bytes: None,
+                    code_changed: false,
+                    evidence,
+                });
+                continue;
+            }
         }
 
         // Check `Ambiguous` near-ties (e.g. callerless ICF twins).
@@ -1087,6 +1129,7 @@ fn relocate_views(
                     confidence: top_score,
                     old_size_bytes: old_size,
                     new_size_bytes: None,
+                    code_changed: false,
                     evidence: vec![format!("ambiguous near-tie candidates: {cand_list}")],
                 });
                 continue;
@@ -1102,6 +1145,7 @@ fn relocate_views(
             confidence: 0.0,
             old_size_bytes: old_size,
             new_size_bytes: None,
+            code_changed: false,
             evidence: Vec::new(),
         });
     }
@@ -1583,6 +1627,122 @@ fn post_wave3_same_rva_exact_tiebreaker(
             0.97,
             format!("same-RVA exact unmasked code tie-breaker ({}B)", of.masked_len),
         );
+    }
+}
+
+/// Break ambiguous/unmatched ties inside small address-ordered brackets bounded by
+/// matched neighbors when a RIP-masked exact code signature is unique on both sides
+/// within that bracket and features agree completely.
+fn post_wave3_bracketed_exact_tiebreaker(
+    old_rtti: &RttiIndex,
+    new_rtti: &RttiIndex,
+    old_feats: &BinaryFeatures,
+    new_feats: &BinaryFeatures,
+    state: &mut MatchState,
+) {
+    type DigestKey = (usize, u32, [u64; 4]);
+
+    let mut new_index_by_rva: FastU32Map<usize> = new_u32_map(new_feats.ordered_rvas.len());
+    for (idx, &rva) in new_feats.ordered_rvas.iter().enumerate() {
+        new_index_by_rva.insert(rva, idx);
+    }
+
+    for _pass in 0..2 {
+        let mut anchors: Vec<(usize, usize)> = Vec::new();
+        for (old_idx, &old_rva) in old_feats.ordered_rvas.iter().enumerate() {
+            if let Some(cm) = state.old_to_new.get(&old_rva) {
+                if let Some(&new_idx) = new_index_by_rva.get(&cm.new_rva) {
+                    anchors.push((old_idx, new_idx));
+                }
+            }
+        }
+        if anchors.len() < 2 {
+            break;
+        }
+
+        let mut committed_any = false;
+        for w in anchors.windows(2) {
+            let (i0, n0) = w[0];
+            let (i1, n1) = w[1];
+            if i1 <= i0 + 1 || i1 - i0 > 32 || n1 <= n0 + 1 || n1 - n0 > 32 {
+                continue;
+            }
+
+            let mut old_buckets: IndexMap<DigestKey, Vec<u32>> = IndexMap::new();
+            for &old_rva in &old_feats.ordered_rvas[(i0 + 1)..i1] {
+                if state.is_old_matched(old_rva) {
+                    continue;
+                }
+                if let Some(f) = old_feats.get(old_rva) {
+                    if f.masked_len >= 1 {
+                        old_buckets
+                            .entry((f.masked_len, f.masked_chunk_count, f.masked_digest))
+                            .or_default()
+                            .push(old_rva);
+                    }
+                }
+            }
+            if old_buckets.is_empty() {
+                continue;
+            }
+
+            let mut new_buckets: IndexMap<DigestKey, Vec<u32>> = IndexMap::new();
+            for &new_rva in &new_feats.ordered_rvas[(n0 + 1)..n1] {
+                if state.is_new_matched(new_rva) {
+                    continue;
+                }
+                if let Some(f) = new_feats.get(new_rva) {
+                    if f.masked_len >= 1 {
+                        new_buckets
+                            .entry((f.masked_len, f.masked_chunk_count, f.masked_digest))
+                            .or_default()
+                            .push(new_rva);
+                    }
+                }
+            }
+
+            for (key, old_list) in old_buckets {
+                if old_list.len() != 1 {
+                    continue;
+                }
+                let Some(new_list) = new_buckets.get(&key) else {
+                    continue;
+                };
+                if new_list.len() != 1 {
+                    continue;
+                }
+                let old_rva = old_list[0];
+                let new_rva = new_list[0];
+                if state.is_old_matched(old_rva) || state.is_new_matched(new_rva) {
+                    continue;
+                }
+                let (Some(of), Some(nf)) = (old_feats.get(old_rva), new_feats.get(new_rva)) else {
+                    continue;
+                };
+                if has_hard_semantic_conflict(of, nf)
+                    || has_rtti_class_conflict(old_rva, new_rva, old_rtti, new_rtti)
+                    || of.imports != nf.imports
+                    || of.strings != nf.strings
+                    || of.constants != nf.constants
+                {
+                    continue;
+                }
+                if state.try_commit(
+                    old_rva,
+                    new_rva,
+                    MatchWave::CallgraphPropagation,
+                    None,
+                    0.95,
+                    "bracketed exact masked code between matched neighbors".to_string(),
+                ) {
+                    committed_any = true;
+                }
+            }
+        }
+
+        if !committed_any {
+            break;
+        }
     }
 }
 
@@ -3062,6 +3222,7 @@ fn detect_inlined_into_callers(
                     && slice_map_contains_key(&cf_new.constants, c)
             })
             .map(|c| (c, idf.weight(c)))
+            .filter(|&(_, w)| w >= 2.0)
             .collect();
 
         // 5. Absorbed `CodeAddrTaken` targets.
@@ -3161,7 +3322,13 @@ fn detect_inlined_into_callers(
             }
         }
 
-        if score >= 0.45 && (has_semantic_absorption || (size_grew && score >= 0.45)) {
+        if score >= 0.45
+            && (size_grew
+                || (score >= 0.55
+                    && (!absorbed_callees.is_empty()
+                        || !absorbed_strings.is_empty()
+                        || !absorbed_takes.is_empty())))
+        {
             let clamped = score.clamp(0.0, 1.0);
             callers_in_new.push(c_new);
             if clamped > best_conf {

@@ -2008,4 +2008,78 @@ mod tests {
         assert_eq!(refs[0].target_rva, 0x1020);
         assert_eq!(refs[0].kind, CodeRefKind::IntraConditionalBranch);
     }
+
+    #[test]
+    fn discovers_padded_gap_leaves_and_rejects_zero_or_privileged_bytes() {
+        let mut text = vec![0xCCu8; 0x100];
+        // 0x1010 (preceded by 0xCC padding): valid leaf `mov eax, ecx; add eax, 5; ret`.
+        text[0x10..0x16].copy_from_slice(&[0x89, 0xC8, 0x83, 0xC0, 0x05, 0xC3]);
+        // 0x1020 (preceded by 0xCC): privileged `cli; ret` — must reject.
+        text[0x20..0x22].copy_from_slice(&[0xFA, 0xC3]);
+        // 0x1030 (preceded by 0xCC): privileged `hlt; ret` — must reject.
+        text[0x30..0x32].copy_from_slice(&[0xF4, 0xC3]);
+        // 0x1040..0x1060: 0x00 zero padding followed by `mov eax, ecx; ret` at 0x1060 — must reject.
+        text[0x40..0x60].fill(0x00);
+        text[0x60..0x63].copy_from_slice(&[0x89, 0xC8, 0xC3]);
+        // 0x1070 (preceded by 0x90 padding): valid leaf `sub rsp, 0x28; add rsp, 0x28; ret`.
+        text[0x63..0x70].fill(0x90);
+        text[0x70..0x79].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+
+        let pe = build_synthetic_pe(&text, &[], &[], &[], 0);
+        let cg = CallGraph::build(&pe);
+
+        assert!(cg.func(0x1010).is_some_and(|f| f.is_leaf_inferred));
+        assert!(cg.func(0x1070).is_some_and(|f| f.is_leaf_inferred));
+        assert!(cg.func(0x1020).is_none());
+        assert!(cg.func(0x1030).is_none());
+        assert!(cg.func(0x1040).is_none());
+        assert!(cg.func(0x1060).is_none());
+    }
+
+    #[test]
+    fn classifies_non_cfg_register_loaded_vtable_call_and_rejects_stack_or_single_deref() {
+        let mut text = vec![0xCCu8; 0x60];
+        // 0x1000: mov rax, [rcx]; mov r8, [rax+0x48]; call r8; ret
+        text[0x00..0x0B].copy_from_slice(&[
+            0x48, 0x8B, 0x01, // mov rax, [rcx]
+            0x4C, 0x8B, 0x40, 0x48, // mov r8, [rax+0x48]
+            0x41, 0xFF, 0xD0, // call r8
+            0xC3, // ret
+        ]);
+        // 0x1020: mov rax, [rdx+0x10]; jmp rax (single deref stored fn ptr -> RegDirect)
+        text[0x20..0x26].copy_from_slice(&[
+            0x48, 0x8B, 0x42, 0x10, // mov rax, [rdx+0x10]
+            0xFF, 0xE0, // jmp rax
+        ]);
+        // 0x1040: mov rax, [rsp+0x20]; mov r8, [rax+0x10]; call r8; ret (stack base -> RegDirect)
+        text[0x40..0x4D].copy_from_slice(&[
+            0x48, 0x8B, 0x44, 0x24, 0x20, // mov rax, [rsp+0x20]
+            0x4C, 0x8B, 0x40, 0x10, // mov r8, [rax+0x10]
+            0x41, 0xFF, 0xD0, // call r8
+            0xC3, // ret
+        ]);
+
+        let xdata = [0x01u8, 0x00, 0x00, 0x00];
+        let pdata = [
+            (0x1000, 0x100B, 0x4000),
+            (0x1020, 0x1026, 0x4000),
+            (0x1040, 0x104D, 0x4000),
+        ];
+        let pe = build_synthetic_pe(&text, &[], &pdata, &xdata, 0x1000);
+        let cg = CallGraph::build(&pe);
+
+        let v1 = cg.indirect_calls_in(0x1000);
+        assert_eq!(v1.len(), 1);
+        assert_eq!(v1[0].kind, IndirectKind::VtableSlot);
+        assert_eq!(v1[0].base_reg.as_deref(), Some("rax"));
+        assert_eq!(v1[0].slot_offset, Some(0x48));
+
+        let v2 = cg.indirect_calls_in(0x1020);
+        assert_eq!(v2.len(), 1);
+        assert_eq!(v2[0].kind, IndirectKind::RegDirect);
+
+        let v3 = cg.indirect_calls_in(0x1040);
+        assert_eq!(v3.len(), 1);
+        assert_eq!(v3[0].kind, IndirectKind::RegDirect);
+    }
 }

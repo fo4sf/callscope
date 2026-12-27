@@ -2351,6 +2351,7 @@ fn v019_regressions_timestamp_flip_streaming_reloc_and_guard_cf() {
     );
     assert_eq!(uc_json["verdict"].as_str(), Some("SAFE"));
     assert_eq!(uc_json["passed"].as_bool(), Some(true));
+    assert_eq!(uc_json["reloc_summary"]["code_changed_count"].as_u64(), Some(0));
 
     // 2. Empty `--hooks []` -> INCONCLUSIVE (exit 2), NEVER SAFE!
     let empty_hooks = dir.join("empty_hooks.json");
@@ -2428,6 +2429,77 @@ fn v019_regressions_timestamp_flip_streaming_reloc_and_guard_cf() {
             }),
         "flag-off LoadConfig-only PE must not emit GuardCF warning in vcall: {:?}",
         lc_vcall["warnings"]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v0110_code_changed_triggers_inconclusive_while_timestamp_flip_stays_safe() {
+    let dir = temp_dir("v0110_code_changed");
+    let v1 = fixture("fixture_v1.dll");
+    let v1_s = v1.to_str().unwrap();
+    let manifest = load_manifest();
+    let target_rva = manifest["v1"]["exports"]["leaf_gamma"]
+        .as_u64()
+        .expect("leaf_gamma export RVA") as u32;
+
+    // Flip 1 bit in a non-prologue immediate byte inside `leaf_gamma` (`add edi, 0x27182818`).
+    let mut edited_bytes = fs::read(&v1).unwrap();
+    let e_lfanew = u32::from_le_bytes(edited_bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    let opt = e_lfanew + 24;
+    let num_sections =
+        u16::from_le_bytes(edited_bytes[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
+    let opt_size =
+        u16::from_le_bytes(edited_bytes[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+    let sec_base = opt + opt_size;
+    let mut text_raw = 0usize;
+    let mut text_rva = 0u32;
+    for i in 0..num_sections {
+        let off = sec_base + i * 40;
+        let name = std::str::from_utf8(&edited_bytes[off..off + 8])
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        if name == ".text" {
+            text_rva = u32::from_le_bytes(edited_bytes[off + 12..off + 16].try_into().unwrap());
+            text_raw = u32::from_le_bytes(edited_bytes[off + 20..off + 24].try_into().unwrap()) as usize;
+        }
+    }
+    let patch_off = text_raw + (target_rva - text_rva) as usize + 14;
+    assert_eq!(edited_bytes[patch_off - 2..patch_off], [0x81, 0xC7]);
+    edited_bytes[patch_off] ^= 0x01;
+    let edited = dir.join("fixture_v1_edited.dll");
+    fs::write(&edited, &edited_bytes).unwrap();
+    let edited_s = edited.to_str().unwrap();
+
+    let reloc_json = assert_json_ok(
+        &run_cli(["reloc", v1_s, edited_s, "--json"]),
+        "code_changed reloc json",
+    );
+    assert!(
+        reloc_json["reloc"]["summary"]["code_changed_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected code_changed_count >= 1: {}",
+        reloc_json["reloc"]["summary"]
+    );
+
+    let uc_out = run_cli(["update-check", v1_s, edited_s, "--json"]);
+    assert_eq!(uc_out.status.code(), Some(2));
+    let uc_json: Value = serde_json::from_slice(&uc_out.stdout).unwrap();
+    assert_eq!(uc_json["verdict"].as_str(), Some("INCONCLUSIVE"));
+    assert_eq!(uc_json["passed"].as_bool(), Some(false));
+    assert!(
+        uc_json["code_changed_functions"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "code_changed_functions must be populated: {uc_json}"
+    );
+    let summary_text = uc_json["plain_english_summary"].as_str().unwrap_or("");
+    assert!(
+        summary_text.contains("modified"),
+        "plain_english_summary must mention modified code: {summary_text}"
     );
 
     let _ = fs::remove_dir_all(&dir);

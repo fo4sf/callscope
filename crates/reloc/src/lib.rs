@@ -1031,5 +1031,195 @@ mod tests {
             HookRelocVerdict::UnsafeOnNewBuild { ref reason } if reason.contains("removed")
         ));
     }
+
+    #[test]
+    fn code_changed_flag_marks_modified_matched_function() {
+        let mut rdata = vec![0u8; 0x100];
+        rdata[0..4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        rdata[0x20..0x20 + 11].copy_from_slice(b"ANCHOR_ONE\0");
+        rdata[0x40..0x40 + 11].copy_from_slice(b"ANCHOR_TWO\0");
+
+        let make_pe = |fn1_imm: u32| {
+            let mut text = vec![0xCCu8; 0x80];
+            let mut f0 = Vec::new();
+            emit_lea_rax_rip(&mut f0, TEXT_RVA, RDATA_RVA + 0x20);
+            f0.extend_from_slice(&[0xB8]);
+            f0.extend_from_slice(&0x1111_1111u32.to_le_bytes());
+            f0.push(0xC3);
+            text[0x00..f0.len()].copy_from_slice(&f0);
+
+            let mut f1 = Vec::new();
+            emit_lea_rax_rip(&mut f1, TEXT_RVA + 0x40, RDATA_RVA + 0x40);
+            f1.extend_from_slice(&[0xB8]);
+            f1.extend_from_slice(&fn1_imm.to_le_bytes());
+            f1.push(0xC3);
+            text[0x40..0x40 + f1.len()].copy_from_slice(&f1);
+
+            let pdata = [
+                (TEXT_RVA, TEXT_RVA + f0.len() as u32, RDATA_RVA),
+                (TEXT_RVA + 0x40, TEXT_RVA + 0x40 + f1.len() as u32, RDATA_RVA),
+            ];
+            build_synthetic_pe(&text, &rdata, &pdata, &[])
+        };
+
+        let old_pe = make_pe(0x2222_2222);
+        let new_pe = make_pe(0x2222_2223);
+        let old_g = CallGraph::build(&old_pe);
+        let new_g = CallGraph::build(&new_pe);
+        let old_r = RttiIndex::scan(&old_pe, &old_g);
+        let new_r = RttiIndex::scan(&new_pe, &new_g);
+        let rep = relocate_binaries(&old_pe, &old_g, &old_r, &new_pe, &new_g, &new_r, &RelocOptions::default());
+
+        assert_eq!(rep.summary.matched_count, 2);
+        assert_eq!(rep.summary.code_changed_count, 1);
+        assert!(!rep.match_for_old(TEXT_RVA).unwrap().code_changed);
+        assert!(rep.match_for_old(TEXT_RVA + 0x40).unwrap().code_changed);
+        assert_eq!(rep.code_changed_matches().len(), 1);
+    }
+
+    #[test]
+    fn bracketed_exact_tiebreaker_resolves_separated_twins_keeps_adjacent_ambiguous() {
+        let mut rdata = vec![0u8; 0x120];
+        rdata[0..4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        for (i, s) in [b"BRK_ZERO\0", b"BRK_ONE_\0", b"BRK_TWO_\0", b"BRK_THRE\0"]
+            .iter()
+            .enumerate()
+        {
+            let off = 0x20 + i * 0x20;
+            rdata[off..off + s.len()].copy_from_slice(*s);
+        }
+
+        let sep_twin: [u8; 13] = [
+            0x89, 0xC8, 0x6B, 0xC0, 0x29, 0x01, 0xD0, 0x35, 0x44, 0x33, 0x22, 0x11, 0xC3,
+        ];
+        let adj_twin: [u8; 13] = [
+            0x89, 0xC8, 0x6B, 0xC0, 0x31, 0x01, 0xD0, 0x35, 0x88, 0x77, 0x66, 0x55, 0xC3,
+        ];
+
+        let make_pe = |shift: u32| {
+            let mut text = vec![0xCCu8; 0x160];
+            let mut pdata = Vec::new();
+            let place_anchor = |text: &mut [u8], pdata: &mut Vec<(u32, u32, u32)>, off: u32, str_off: u32| {
+                let mut code = Vec::new();
+                emit_lea_rax_rip(&mut code, TEXT_RVA + shift + off, RDATA_RVA + str_off);
+                code.push(0xC3);
+                let start = (shift + off) as usize;
+                text[start..start + code.len()].copy_from_slice(&code);
+                pdata.push((
+                    TEXT_RVA + shift + off,
+                    TEXT_RVA + shift + off + code.len() as u32,
+                    RDATA_RVA,
+                ));
+            };
+            let place_raw = |text: &mut [u8], pdata: &mut Vec<(u32, u32, u32)>, off: u32, body: &[u8]| {
+                let start = (shift + off) as usize;
+                text[start..start + body.len()].copy_from_slice(body);
+                pdata.push((
+                    TEXT_RVA + shift + off,
+                    TEXT_RVA + shift + off + body.len() as u32,
+                    RDATA_RVA,
+                ));
+            };
+
+            place_anchor(&mut text, &mut pdata, 0x00, 0x20);
+            place_raw(&mut text, &mut pdata, 0x20, &sep_twin);
+            place_anchor(&mut text, &mut pdata, 0x40, 0x40);
+            place_raw(&mut text, &mut pdata, 0x60, &sep_twin);
+            place_anchor(&mut text, &mut pdata, 0x80, 0x60);
+            place_raw(&mut text, &mut pdata, 0xA0, &adj_twin);
+            place_raw(&mut text, &mut pdata, 0xC0, &adj_twin);
+            place_anchor(&mut text, &mut pdata, 0xE0, 0x80);
+
+            build_synthetic_pe(&text, &rdata, &pdata, &[])
+        };
+
+        let old_pe = make_pe(0x00);
+        let new_pe = make_pe(0x20);
+        let old_g = CallGraph::build(&old_pe);
+        let new_g = CallGraph::build(&new_pe);
+        let old_r = RttiIndex::scan(&old_pe, &old_g);
+        let new_r = RttiIndex::scan(&new_pe, &new_g);
+        let rep = relocate_binaries(&old_pe, &old_g, &old_r, &new_pe, &new_g, &new_r, &RelocOptions::default());
+
+        assert_eq!(rep.new_rva_for(TEXT_RVA + 0x20), Some(TEXT_RVA + 0x40));
+        assert_eq!(rep.new_rva_for(TEXT_RVA + 0x60), Some(TEXT_RVA + 0x80));
+        assert!(matches!(
+            rep.match_for_old(TEXT_RVA + 0xA0).unwrap().status,
+            RelocStatus::Ambiguous { .. }
+        ));
+        assert!(matches!(
+            rep.match_for_old(TEXT_RVA + 0xC0).unwrap().status,
+            RelocStatus::Ambiguous { .. }
+        ));
+    }
+
+    #[test]
+    fn strong_standalone_candidate_prevents_false_inlined_flag() {
+        let mut rdata = vec![0u8; 0x100];
+        rdata[0..4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
+        rdata[0x20..0x20 + 14].copy_from_slice(b"INLINE_CALLER\0");
+        rdata[0x40..0x40 + 11].copy_from_slice(b"CALLEE_STR\0");
+
+        // OLD: caller at 0x1000 calls callee at 0x1040 (which refs CALLEE_STR).
+        let mut old_text = vec![0xCCu8; 0x100];
+        let mut old_callee = Vec::new();
+        emit_lea_rax_rip(&mut old_callee, TEXT_RVA + 0x40, RDATA_RVA + 0x40);
+        old_callee.extend_from_slice(&[0xB8, 0x44, 0x44, 0x33, 0x33, 0xC3]);
+        old_text[0x40..0x40 + old_callee.len()].copy_from_slice(&old_callee);
+
+        let mut old_caller = Vec::new();
+        old_caller.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        emit_lea_rax_rip(&mut old_caller, TEXT_RVA, RDATA_RVA + 0x20);
+        emit_call_rel32(&mut old_caller, TEXT_RVA, TEXT_RVA + 0x40);
+        old_caller.extend_from_slice(&[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        old_text[0x00..old_caller.len()].copy_from_slice(&old_caller);
+
+        let old_pdata = [
+            (TEXT_RVA, TEXT_RVA + old_caller.len() as u32, RDATA_RVA),
+            (TEXT_RVA + 0x40, TEXT_RVA + 0x40 + old_callee.len() as u32, RDATA_RVA),
+        ];
+
+        // NEW: caller absorbs CALLEE_STR and grows, while TWO identical standalone copies of
+        // callee still exist (so old callee is an unmatched strong tie >= 0.85, NOT inlined).
+        let mut new_text = vec![0xCCu8; 0x120];
+        let mut new_caller = Vec::new();
+        new_caller.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        emit_lea_rax_rip(&mut new_caller, TEXT_RVA, RDATA_RVA + 0x20);
+        emit_lea_rax_rip(&mut new_caller, TEXT_RVA, RDATA_RVA + 0x40);
+        new_caller.extend_from_slice(&[0xB8, 0x44, 0x44, 0x33, 0x33, 0x48, 0x83, 0xC4, 0x28, 0xC3]);
+        new_text[0x00..new_caller.len()].copy_from_slice(&new_caller);
+
+        let mut nc1 = Vec::new();
+        emit_lea_rax_rip(&mut nc1, TEXT_RVA + 0x60, RDATA_RVA + 0x40);
+        nc1.extend_from_slice(&[0xB8, 0x44, 0x44, 0x33, 0x33, 0xC3]);
+        new_text[0x60..0x60 + nc1.len()].copy_from_slice(&nc1);
+
+        let mut nc2 = Vec::new();
+        emit_lea_rax_rip(&mut nc2, TEXT_RVA + 0xA0, RDATA_RVA + 0x40);
+        nc2.extend_from_slice(&[0xB8, 0x44, 0x44, 0x33, 0x33, 0xC3]);
+        new_text[0xA0..0xA0 + nc2.len()].copy_from_slice(&nc2);
+
+        let new_pdata = [
+            (TEXT_RVA, TEXT_RVA + new_caller.len() as u32, RDATA_RVA),
+            (TEXT_RVA + 0x60, TEXT_RVA + 0x60 + nc1.len() as u32, RDATA_RVA),
+            (TEXT_RVA + 0xA0, TEXT_RVA + 0xA0 + nc2.len() as u32, RDATA_RVA),
+        ];
+
+        let old_pe = build_synthetic_pe(&old_text, &rdata, &old_pdata, &[]);
+        let new_pe = build_synthetic_pe(&new_text, &rdata, &new_pdata, &[]);
+        let old_g = CallGraph::build(&old_pe);
+        let new_g = CallGraph::build(&new_pe);
+        let old_r = RttiIndex::scan(&old_pe, &old_g);
+        let new_r = RttiIndex::scan(&new_pe, &new_g);
+        let rep = relocate_binaries(&old_pe, &old_g, &old_r, &new_pe, &new_g, &new_r, &RelocOptions::default());
+
+        assert_eq!(rep.new_rva_for(TEXT_RVA), Some(TEXT_RVA));
+        let callee_m = rep.match_for_old(TEXT_RVA + 0x40).unwrap();
+        assert!(
+            !matches!(callee_m.status, RelocStatus::InlinedIntoCallers { .. }),
+            "callee with strong standalone copies must not be flagged InlinedIntoCallers: {callee_m:?}"
+        );
+        assert!(matches!(callee_m.status, RelocStatus::Ambiguous { .. }));
+    }
 }
 

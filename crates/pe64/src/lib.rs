@@ -67,6 +67,15 @@ pub const IMAGE_REL_BASED_DIR64: u16 = 10;
 /// Load Config `GuardFlags` bit indicating the image was built with CFG instrumentation.
 pub const IMAGE_GUARD_CF_INSTRUMENTED: u32 = 0x0000_0100;
 
+/// Load Config `GuardFlags` bit indicating `GuardCFFunctionTable` (`GFIDS`) is present.
+pub const IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT: u32 = 0x0000_0400;
+
+/// Bit shift for extra per-entry stride bytes in `GuardCFFunctionTable`.
+pub const IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT: u32 = 28;
+
+/// Bit mask for extra per-entry stride bytes in `GuardCFFunctionTable`.
+pub const IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK: u32 = 0xF000_0000;
+
 const IMAGE_ORDINAL_FLAG64: u64 = 1u64 << 63;
 const MAX_IMPORT_DESCRIPTORS: usize = 4096;
 const MAX_THUNKS_PER_DLL: usize = 65_536;
@@ -289,6 +298,8 @@ pub struct Pe64 {
     pub guard_cf_dispatch_fptr_rva: Option<u32>,
     /// Value of `IMAGE_LOAD_CONFIG_DIRECTORY64.GuardFlags` (when present).
     pub guard_flags: Option<u32>,
+    /// Sorted, deduplicated executable RVAs listed in `GuardCFFunctionTable` (`GFIDS`).
+    pub guard_cf_function_rvas: Vec<u32>,
     rf_prefix_max_end: Vec<u32>,
     chunk_index: Vec<(AddrRange, usize)>,
     chunk_prefix_max_end: Vec<u32>,
@@ -449,6 +460,7 @@ impl Pe64 {
             guard_cf_check_fptr_rva: None,
             guard_cf_dispatch_fptr_rva: None,
             guard_flags: None,
+            guard_cf_function_rvas: Vec::new(),
             rf_prefix_max_end: Vec::new(),
             chunk_index: Vec::new(),
             chunk_prefix_max_end: Vec::new(),
@@ -556,6 +568,50 @@ impl Pe64 {
         }
         if eff_size >= 0x94 {
             self.guard_flags = dir.rva.checked_add(0x90).and_then(|r| self.read_u32(r));
+            if let Some(flags) = self.guard_flags {
+                if (flags & IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT) != 0 {
+                    let table_va = dir.rva.checked_add(0x80).and_then(|r| self.read_u64(r));
+                    let table_count = dir.rva.checked_add(0x88).and_then(|r| self.read_u64(r));
+                    if let (Some(va), Some(raw_count)) = (table_va, table_count) {
+                        if va != 0 && raw_count > 0 {
+                            let stride = 4usize
+                                + (((flags & IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_MASK)
+                                    >> IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT)
+                                    as usize);
+                            if let Some(table_rva) = self.va_to_rva(va) {
+                                if let Some(sec) = self.section_of_rva(table_rva) {
+                                    let sec_bytes = self.section_bytes(sec);
+                                    if let Some(off) = table_rva.checked_sub(sec.virtual_address) {
+                                        let off = off as usize;
+                                        if let Some(avail) = sec_bytes.len().checked_sub(off) {
+                                            let max_by_section = avail / stride;
+                                            let count = (raw_count as usize)
+                                                .min(1_000_000)
+                                                .min(max_by_section);
+                                            let mut rvas = Vec::with_capacity(count.min(4096));
+                                            for i in 0..count {
+                                                let pos = off + i * stride;
+                                                let rva = u32::from_le_bytes([
+                                                    sec_bytes[pos],
+                                                    sec_bytes[pos + 1],
+                                                    sec_bytes[pos + 2],
+                                                    sec_bytes[pos + 3],
+                                                ]);
+                                                if self.is_exec_rva(rva) {
+                                                    rvas.push(rva);
+                                                }
+                                            }
+                                            rvas.sort_unstable();
+                                            rvas.dedup();
+                                            self.guard_cf_function_rvas = rvas;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2329,5 +2385,48 @@ mod tests {
         let pe_uninstr = Pe64::from_bytes(uninstr).expect("uninstrumented LoadConfig PE");
         assert!(!pe_uninstr.has_guard_cf());
         assert!(!pe_uninstr.has_guard_cf_instrumented());
+    }
+
+    #[test]
+    fn guard_cf_function_table_parsed_with_stride_and_filtered() {
+        let mut b = SyntheticPeBuilder::new();
+        b.add_section(
+            ".text",
+            0x1000,
+            IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+            vec![0xC3u8; 0x100],
+        );
+        let mut rdata = vec![0u8; 0x200];
+        let image_base = 0x1_4000_0000u64;
+        let table_rva = 0x2100u32;
+        let flags = IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT
+            | (1u32 << IMAGE_GUARD_CF_FUNCTION_TABLE_SIZE_SHIFT); // stride = 4 + 1 = 5 bytes
+        rdata[0..4].copy_from_slice(&0x94u32.to_le_bytes());
+        rdata[0x80..0x88].copy_from_slice(&(image_base + u64::from(table_rva)).to_le_bytes());
+        rdata[0x88..0x90].copy_from_slice(&5u64.to_le_bytes());
+        rdata[0x90..0x94].copy_from_slice(&flags.to_le_bytes());
+
+        // 5 entries of 5 bytes each (RVA + 1 metadata byte): unsorted, dup, and non-exec (.rdata).
+        let entries: [(u32, u8); 5] = [
+            (0x1040, 0x00),
+            (0x1010, 0x01),
+            (0x2050, 0x00), // non-exec (.rdata) — must be filtered out
+            (0x1040, 0x02), // duplicate — must be deduplicated
+            (0x1020, 0x00),
+        ];
+        for (idx, (rva, meta)) in entries.into_iter().enumerate() {
+            let off = 0x100 + idx * 5;
+            rdata[off..off + 4].copy_from_slice(&rva.to_le_bytes());
+            rdata[off + 4] = meta;
+        }
+        b.add_section(
+            ".rdata",
+            0x2000,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            rdata,
+        );
+        b.set_dir(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, 0x2000, 0x94);
+        let pe = Pe64::from_bytes(b.build()).expect("GFIDS PE");
+        assert_eq!(pe.guard_cf_function_rvas, vec![0x1010, 0x1020, 0x1040]);
     }
 }

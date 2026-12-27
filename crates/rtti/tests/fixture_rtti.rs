@@ -50,7 +50,13 @@ fn internal_rva(entry: &Value, name: &str) -> u32 {
         .unwrap_or_else(|| panic!("missing internal symbol {name} in manifest")) as u32
 }
 
-fn verify_fixture_version(manifest: &Value, key: &str, compute_slot: usize, primary_slot_count: usize) {
+fn verify_fixture_version(
+    manifest: &Value,
+    key: &str,
+    compute_slot: usize,
+    primary_slot_count: usize,
+    expected_slot_wide_vcalls: usize,
+) {
     let entry = &manifest[key];
     let (pe, _cg, rtti) = scan_fixture(manifest, key);
 
@@ -420,7 +426,24 @@ fn verify_fixture_version(manifest: &Value, key: &str, compute_slot: usize, prim
     assert_eq!(summary.mi_class_count, 2);
     assert_eq!(summary.ctor_count, 4);
     assert_eq!(summary.exact_local_vcall_count, 2);
-    assert_eq!(summary.slot_wide_vcall_count, 5);
+    assert_eq!(summary.slot_wide_vcall_count, expected_slot_wide_vcalls);
+
+    if key == "v2" {
+        let tel_rva = export_rva(entry, "v2_call_telemetry");
+        let tel_vcalls = rtti.vcalls_in_func(tel_rva);
+        assert_eq!(tel_vcalls.len(), 1, "v2_call_telemetry must have 1 recovered vcall");
+        let tvc = &tel_vcalls[0];
+        assert_eq!(tvc.confidence, VcallConfidence::SlotWide);
+        assert!(tvc.is_tail);
+        assert_eq!(tvc.slot_offset, 0x10);
+        let targets = tvc.distinct_target_rvas();
+        for name in ["BaseA::telemetry", "Derived::telemetry"] {
+            assert!(
+                targets.contains(&internal_rva(entry, name)),
+                "v2_call_telemetry targets missing {name}: {targets:?}"
+            );
+        }
+    }
 
     let pretty = rtti.to_json_pretty().expect("serialize RttiIndex");
     let restored = RttiIndex::from_json(&pretty).expect("deserialize RttiIndex");
@@ -438,10 +461,11 @@ fn verifies_rtti_vtables_thunks_ctors_and_vcalls_on_v1_and_v2_fixtures() {
     let manifest = load_manifest();
 
     // v1: BaseA has 6 slots (`compute` at slot 2, `_purecall` at slots 4 & 5).
-    verify_fixture_version(&manifest, "v1", 2, 6);
+    verify_fixture_version(&manifest, "v1", 2, 6, 5);
 
     // v2: BaseA inserts `telemetry` at slot 2 -> 7 slots (`compute` shifts 2 -> 3, `_purecall` 5 & 6).
-    verify_fixture_version(&manifest, "v2", 3, 7);
+    // Also recovers `v2_call_telemetry`'s non-CFG virtual tail-call (`mov rax, [rcx]; mov rax, [rax+0x10]; jmp rax`).
+    verify_fixture_version(&manifest, "v2", 3, 7, 6);
 
     // Cross-version verification: confirm `compute` slot shift `2 -> 3` across BaseA/Derived/LeafDerived.
     let (_, _, rtti_v1) = scan_fixture(&manifest, "v1");
@@ -729,6 +753,68 @@ fn stored_function_pointer_dispatch_is_not_misclassified_as_vtable_slot() {
         .iter()
         .find(|vc| vc.site_rva == call_r11_rva)
         .expect("LLVM mov r11 / call r11 CFG vcall");
+    assert_eq!(vc.slot_offset, 0x10);
+    assert_eq!(vc.confidence, VcallConfidence::ExactLocal);
+    assert_eq!(vc.narrowed_class.as_deref(), Some("LeafDerived"));
+    assert_eq!(
+        vc.candidates[0].resolved_target_rva,
+        internal_rva(entry, "LeafDerived::compute")
+    );
+}
+
+#[test]
+fn non_cfg_register_loaded_vtable_call_resolves_leaf_derived() {
+    let manifest = load_manifest();
+    let entry = &manifest["v1"];
+    let dll_path = workspace_root().join(entry["dll_path"].as_str().unwrap());
+    let mut bytes = std::fs::read(&dll_path).expect("read fixture_v1.dll");
+    let fn_rva = export_rva(entry, "dispatch_local_leaf");
+    let make_leaf_rva = export_rva(entry, "make_leaf");
+
+    let e_lfanew = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    let opt = e_lfanew + 24;
+    let num_sections = u16::from_le_bytes(bytes[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
+    let opt_size = u16::from_le_bytes(bytes[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+    let sec_base = opt + opt_size;
+    let mut text_raw = 0usize;
+    let mut text_rva = 0u32;
+    for i in 0..num_sections {
+        let off = sec_base + i * 40;
+        let name = std::str::from_utf8(&bytes[off..off + 8])
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        if name == ".text" {
+            text_rva = u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap());
+            text_raw = u32::from_le_bytes(bytes[off + 20..off + 24].try_into().unwrap()) as usize;
+        }
+    }
+    let fn_raw = text_raw + (fn_rva - text_rva) as usize;
+
+    let mut code = Vec::with_capacity(66);
+    code.push(0x56); // push rsi
+    code.extend_from_slice(&[0x48, 0x83, 0xec, 0x20]); // sub rsp, 0x20
+    let call_make_rel = (make_leaf_rva as i64 - (fn_rva + code.len() as u32 + 5) as i64) as i32;
+    code.push(0xe8);
+    code.extend_from_slice(&call_make_rel.to_le_bytes()); // call make_leaf
+    code.extend_from_slice(&[0x48, 0x89, 0xc6, 0x48, 0x89, 0xf1]); // mov rsi, rax; mov rcx, rsi
+    code.extend_from_slice(&[0x48, 0x8b, 0x01]); // mov rax, [rcx]
+    code.extend_from_slice(&[0x4c, 0x8b, 0x40, 0x10]); // mov r8, [rax + 0x10]
+    let call_r8_rva = fn_rva + code.len() as u32;
+    code.extend_from_slice(&[0x41, 0xff, 0xd0]); // call r8
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x20, 0x5e, 0xc3]); // add rsp, 0x20; pop rsi; ret
+    assert!(code.len() <= 66);
+    code.resize(66, 0x90);
+    bytes[fn_raw..fn_raw + 66].copy_from_slice(&code);
+
+    let pe = Pe64::from_bytes(bytes).expect("parse non-CFG vcall PE64");
+    assert!(!pe.has_guard_cf());
+    let cg = CallGraph::build(&pe);
+    let rtti = RttiIndex::scan(&pe, &cg);
+    let vcalls = rtti.vcalls_in_func(fn_rva);
+    let vc = vcalls
+        .iter()
+        .find(|vc| vc.site_rva == call_r8_rva)
+        .expect("non-CFG mov r8, [rax+0x10]; call r8 vcall");
     assert_eq!(vc.slot_offset, 0x10);
     assert_eq!(vc.confidence, VcallConfidence::ExactLocal);
     assert_eq!(vc.narrowed_class.as_deref(), Some("LeafDerived"));

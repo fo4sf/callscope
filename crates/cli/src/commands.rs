@@ -3842,6 +3842,7 @@ fn cmd_reloc(
             s.wave3_propagation_count
         ),
     );
+    write_kv(&mut out, "Code Changed", s.code_changed_count.to_string());
     write_kv(
         &mut out,
         "Inlined / Ambig / Unm",
@@ -3935,6 +3936,51 @@ fn cmd_reloc(
         ]);
     }
     out.push_str(&ftbl.render());
+
+    if s.code_changed_count > 0 {
+        let changed = payload.reloc.code_changed_matches();
+        write_section(
+            &mut out,
+            &format!("Modified Matched Functions ({})", changed.len()),
+        );
+        let mut ctbl = Table::new(&[
+            ("Old RVA", Align::Right),
+            ("Old Name", Align::Left),
+            ("New RVA", Align::Right),
+            ("Size", Align::Right),
+            ("Conf", Align::Right),
+        ]);
+        for m in changed.iter().take(50) {
+            let old_label = old_labels
+                .get(&m.old_rva)
+                .map(String::as_str)
+                .unwrap_or("");
+            let old_name_cell = if old_label.is_empty() {
+                format!("sub_{:x}", m.old_rva)
+            } else {
+                truncate_cell(old_label, 64)
+            };
+            let sz = match m.new_size_bytes {
+                Some(ns) => format!("{}->{}", m.old_size_bytes, ns),
+                None => format!("{}->-", m.old_size_bytes),
+            };
+            ctbl.push_row([
+                fmt_rva(m.old_rva),
+                old_name_cell,
+                fmt_opt_rva(m.new_rva),
+                sz,
+                format!("{:.2}", m.confidence),
+            ]);
+        }
+        out.push_str(&ctbl.render());
+        if changed.len() > 50 {
+            let _ = writeln!(
+                out,
+                "  ... and {} more modified matched function(s)",
+                changed.len() - 50
+            );
+        }
+    }
 
     if !payload.reloc.vtable_diffs.is_empty() {
         write_section(
@@ -5144,9 +5190,21 @@ struct FunctionUpdateImpact {
     new_addrlib_rva: Option<u32>,
     status: String,
     safe: bool,
+    #[serde(default)]
+    code_changed: bool,
     detail: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     plugins: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct CodeChangedFunction {
+    old_rva: u32,
+    new_rva: u32,
+    name: String,
+    old_size_bytes: u32,
+    new_size_bytes: u32,
+    confidence: f64,
 }
 
 #[derive(Serialize)]
@@ -5200,6 +5258,8 @@ struct UpdateCheckOutput {
     version_pin_mismatches: Vec<VersionPinMismatch>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     function_impacts: Vec<FunctionUpdateImpact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    code_changed_functions: Vec<CodeChangedFunction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     class_impacts: Vec<ClassUpdateImpact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -5519,6 +5579,7 @@ fn cmd_update_check(
                 new_addrlib_rva,
                 status,
                 safe,
+                code_changed: reloc_m.is_some_and(|m| m.code_changed),
                 detail,
                 plugins,
             });
@@ -5900,12 +5961,40 @@ fn cmd_update_check(
                 reloc_report.summary.ambiguous_count
             ));
         }
+        if reloc_report.summary.code_changed_count > 0 {
+            unverified_reasons.push(format!(
+                "{} matched function(s) have modified code or referenced features; cannot certify whole-binary update safe",
+                reloc_report.summary.code_changed_count
+            ));
+        }
     } else if checked_contracts == 0 {
         unverified_reasons.push(
             "0 plugin contracts or hooks were found to check; cannot certify update safe"
                 .to_string(),
         );
     }
+
+    let code_changed_functions: Vec<CodeChangedFunction> = reloc_report
+        .code_changed_matches()
+        .into_iter()
+        .take(100)
+        .filter_map(|m| {
+            let new_rva = m.new_rva?;
+            let name = reloc_opts
+                .old_symbol_hints
+                .get(&m.old_rva)
+                .cloned()
+                .unwrap_or_else(|| format!("sub_{:x}", m.old_rva));
+            Some(CodeChangedFunction {
+                old_rva: m.old_rva,
+                new_rva,
+                name,
+                old_size_bytes: m.old_size_bytes,
+                new_size_bytes: m.new_size_bytes.unwrap_or(0),
+                confidence: m.confidence,
+            })
+        })
+        .collect();
 
     let changed_vtable_diffs: Vec<VtableDiff> = reloc_report
         .vtable_diffs
@@ -5949,6 +6038,7 @@ fn cmd_update_check(
         new_contracts,
         version_pin_mismatches,
         function_impacts,
+        code_changed_functions,
         class_impacts,
         plugin_impacts,
         hook_portfolio,
@@ -6040,6 +6130,34 @@ fn cmd_update_check(
             ]);
         }
         out.push_str(&ftbl.render());
+    }
+
+    if !payload.code_changed_functions.is_empty() {
+        write_section(
+            &mut out,
+            &format!(
+                "Modified Matched Functions ({} of {})",
+                payload.code_changed_functions.len(),
+                payload.reloc_summary.code_changed_count
+            ),
+        );
+        let mut mtbl = Table::new(&[
+            ("Old RVA", Align::Right),
+            ("Name", Align::Left),
+            ("New RVA", Align::Right),
+            ("Size", Align::Right),
+            ("Conf", Align::Right),
+        ]);
+        for cf in &payload.code_changed_functions {
+            mtbl.push_row([
+                fmt_rva(cf.old_rva),
+                cf.name.clone(),
+                fmt_rva(cf.new_rva),
+                format!("{}->{}", cf.old_size_bytes, cf.new_size_bytes),
+                format!("{:.2}", cf.confidence),
+            ]);
+        }
+        out.push_str(&mtbl.render());
     }
 
     if !payload.class_impacts.is_empty() {
@@ -6348,12 +6466,14 @@ fn build_update_plain_english(
     } else {
         100.0
     };
-    let bg_changes = if reloc_sum.inlined_count > 0
+    let bg_changes = if reloc_sum.code_changed_count > 0
+        || reloc_sum.inlined_count > 0
         || reloc_sum.vtable_shifted_slot_count > 0
         || reloc_sum.vtable_removed_slot_count > 0
     {
         format!(
-            " Whole-binary relocation also saw {} inlined function(s), {} shifted and {} removed vtable slot(s) outside checked contracts.",
+            " Whole-binary relocation also saw {} modified, {} inlined function(s), {} shifted and {} removed vtable slot(s) outside checked contracts.",
+            reloc_sum.code_changed_count,
             reloc_sum.inlined_count,
             reloc_sum.vtable_shifted_slot_count,
             reloc_sum.vtable_removed_slot_count
@@ -6382,9 +6502,10 @@ fn build_update_plain_english(
             )
         } else {
             format!(
-                "SAFE TO SHIP: Relocated {}/{} functions ({pct:.1}%) from {old_name} to {new_name} with {} inlined, {} shifted, and {} removed RTTI vtable slot(s).",
+                "SAFE TO SHIP: Relocated {}/{} functions ({pct:.1}%) from {old_name} to {new_name} with {} modified, {} inlined, {} shifted, and {} removed RTTI vtable slot(s).",
                 reloc_sum.matched_count,
                 reloc_sum.old_function_count,
+                reloc_sum.code_changed_count,
                 reloc_sum.inlined_count,
                 reloc_sum.vtable_shifted_slot_count,
                 reloc_sum.vtable_removed_slot_count,
@@ -6393,9 +6514,10 @@ fn build_update_plain_english(
     } else if verdict == "INCONCLUSIVE" {
         let preview: Vec<&str> = breaking_reasons.iter().take(3).map(String::as_str).collect();
         format!(
-            "INCONCLUSIVE: Cannot certify {old_name} -> {new_name} safe (relocated {}/{} functions, {pct:.1}%; {} inlined, {} shifted vtable slots). Reason(s): {}.",
+            "INCONCLUSIVE: Cannot certify {old_name} -> {new_name} safe (relocated {}/{} functions, {pct:.1}%; {} modified, {} inlined, {} shifted vtable slots). Reason(s): {}.",
             reloc_sum.matched_count,
             reloc_sum.old_function_count,
+            reloc_sum.code_changed_count,
             reloc_sum.inlined_count,
             reloc_sum.vtable_shifted_slot_count,
             preview.join("; "),

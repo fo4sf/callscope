@@ -151,6 +151,8 @@ pub struct SafeRelocSummary {
     pub wave1_exact_count: usize,
     pub wave2_structural_count: usize,
     pub wave3_propagation_count: usize,
+    #[serde(default)]
+    pub code_changed_count: usize,
     pub inlined_count: usize,
     pub ambiguous_count: usize,
     pub unmatched_old_count: usize,
@@ -661,6 +663,7 @@ impl SafeSummaryReport {
                 wave1_exact_count: r.summary.wave1_exact_count,
                 wave2_structural_count: r.summary.wave2_structural_count,
                 wave3_propagation_count: r.summary.wave3_propagation_count,
+                code_changed_count: r.summary.code_changed_count,
                 inlined_count: r.summary.inlined_count,
                 ambiguous_count: r.summary.ambiguous_count,
                 unmatched_old_count: r.summary.unmatched_old_count,
@@ -983,7 +986,8 @@ impl SafeSummaryReport {
             );
             let _ = writeln!(
                 out,
-                "- **Status Tallies:** Inlined={}, Ambiguous={}, Unmatched Old={}, Unmatched New={}",
+                "- **Status Tallies:** Code Changed={}, Inlined={}, Ambiguous={}, Unmatched Old={}, Unmatched New={}",
+                rel.code_changed_count,
                 rel.inlined_count,
                 rel.ambiguous_count,
                 rel.unmatched_old_count,
