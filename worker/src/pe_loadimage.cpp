@@ -12,6 +12,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#ifdef LoadImage
+#undef LoadImage
+#endif
 #else
 #include <fcntl.h>
 #include <sys/mman.h>

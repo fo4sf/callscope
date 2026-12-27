@@ -8,8 +8,10 @@ set(CALLSCOPE_GHIDRA_SRC "" CACHE PATH "Optional path to pre-fetched Ghidra ${GH
 
 if(CALLSCOPE_GHIDRA_SRC STREQUAL "")
     set(GHIDRA_SRC_DIR "${CMAKE_BINARY_DIR}/_ghidra_src")
-    if(NOT EXISTS "${GHIDRA_SRC_DIR}/.git")
+    if(NOT EXISTS "${GHIDRA_SRC_DIR}/Ghidra/Features/Decompiler/src/decompile/cpp/architecture.cc"
+       OR NOT EXISTS "${GHIDRA_SRC_DIR}/.git/HEAD")
         message(STATUS "Fetching pinned Ghidra ${GHIDRA_TAG} (${GHIDRA_COMMIT}) sparse subset...")
+        file(REMOVE_RECURSE "${GHIDRA_SRC_DIR}")
         file(MAKE_DIRECTORY "${GHIDRA_SRC_DIR}")
         execute_process(COMMAND git init -q WORKING_DIRECTORY "${GHIDRA_SRC_DIR}" RESULT_VARIABLE _rc)
         if(NOT _rc EQUAL 0)
@@ -23,8 +25,6 @@ if(CALLSCOPE_GHIDRA_SRC STREQUAL "")
         if(NOT _rc EQUAL 0)
             message(FATAL_ERROR "git remote add failed in ${GHIDRA_SRC_DIR}")
         endif()
-    endif()
-    if(NOT EXISTS "${GHIDRA_SRC_DIR}/Ghidra/Features/Decompiler/src/decompile/cpp/architecture.cc")
         execute_process(
             COMMAND git sparse-checkout set --no-cone
                 /Ghidra/Features/Decompiler/src/decompile/cpp
@@ -60,7 +60,7 @@ else()
 endif()
 
 # Verify exact pinned Ghidra commit when a git checkout is present.
-if(EXISTS "${GHIDRA_SRC_DIR}/.git")
+if(EXISTS "${GHIDRA_SRC_DIR}/.git/HEAD")
     execute_process(
         COMMAND git rev-parse HEAD
         WORKING_DIRECTORY "${GHIDRA_SRC_DIR}"
