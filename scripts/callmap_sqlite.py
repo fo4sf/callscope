@@ -1221,35 +1221,38 @@ def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
             hierarchy_cache[root_cls] = members
         return members
 
-    def _corresponding_vtable_rva(cls_name: str, root_cls: str, root_subobj_off: int) -> int | None:
+    def _has_fixed_position(meta: dict[str, Any], offset: int) -> bool:
+        """True unless the vtable at `offset` belongs to a virtual base, which moves in derived classes."""
+        return offset == 0 or any(
+            int((b.get("pmd") or {}).get("pdisp", -1)) < 0
+            and int((b.get("pmd") or {}).get("mdisp", 0)) == offset
+            for b in meta["bases"][1:]
+        )
+
+    def _corresponding_vtable_rvas(cls_name: str, root_cls: str, root_subobj_off: int) -> set[int]:
+        """Vtables of `cls_name` that a `root_cls` pointer can refer to (mirrors `corresponding_vtables`)."""
         vts = _class_vtables(cls_name)
         if cls_name == root_cls:
-            for vt in vts:
-                if vt["subobject_offset"] == root_subobj_off:
-                    return vt["vtable_rva"]
-            return None
+            return {vt["vtable_rva"] for vt in vts if vt["subobject_offset"] == root_subobj_off}
         cls_meta = _class_meta(cls_name)
         root_meta = _class_meta(root_cls)
-        if cls_meta is not None and root_meta is not None:
-            root_mangled = root_meta["mangled_name"]
-            for base in cls_meta["bases"][1:]:
-                pmd = base.get("pmd") or {}
-                if base.get("mangled_name") == root_mangled and int(pmd.get("pdisp", -1)) < 0:
-                    mdisp = int(pmd.get("mdisp", 0))
-                    if mdisp >= 0:
-                        target_off = mdisp + root_subobj_off
-                        for vt in vts:
-                            if vt["subobject_offset"] == target_off:
-                                return vt["vtable_rva"]
-                    break
-        if root_subobj_off == 0:
-            for vt in vts:
-                if vt["base_subobject"] == root_cls:
-                    return vt["vtable_rva"]
-        for vt in vts:
-            if vt["subobject_offset"] == root_subobj_off:
-                return vt["vtable_rva"]
-        return None
+        if cls_meta is None or root_meta is None:
+            return set()
+        out: set[int] = set()
+        for base in cls_meta["bases"][1:]:
+            if base.get("mangled_name") != root_meta["mangled_name"]:
+                continue
+            pmd = base.get("pmd") or {}
+            if int(pmd.get("pdisp", -1)) < 0 and _has_fixed_position(root_meta, root_subobj_off):
+                target_off = int(pmd.get("mdisp", 0)) + root_subobj_off
+                out.update(vt["vtable_rva"] for vt in vts if vt["subobject_offset"] == target_off)
+            else:
+                out.update(
+                    vt["vtable_rva"]
+                    for vt in vts
+                    if not _has_fixed_position(cls_meta, vt["subobject_offset"])
+                )
+        return out
 
     def _vslot_matches_scopes(vs: dict[str, Any], scopes: list[dict[str, Any]]) -> bool:
         cls_name = vs["class_name"]
@@ -1261,7 +1264,7 @@ def query_callers(conn: sqlite3.Connection, target_spec: str) -> dict[str, Any]:
             off = scope.get("subobject_offset")
             if off is None:
                 return True
-            if _corresponding_vtable_rva(cls_name, root_cls, int(off)) == vt_rva:
+            if vt_rva in _corresponding_vtable_rvas(cls_name, root_cls, int(off)):
                 return True
         return False
 

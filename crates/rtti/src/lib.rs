@@ -2,6 +2,7 @@
 //! per-slot override matrix, constructor/destructor vtable-store mapper, and virtual call resolver.
 
 pub mod demangle;
+mod dataflow;
 mod scanner;
 pub mod thunk;
 pub mod vcall;
@@ -1056,8 +1057,8 @@ impl RttiIndex {
             }
             match off_opt {
                 Some(off) => {
-                    if vcall::find_corresponding_vtable(cls, root, is_root, off)
-                        .is_some_and(|cv| cv.vtable_rva == vt.vtable_rva)
+                    if vcall::corresponding_vtables(cls, root, off)
+                        .any(|(_, cv)| cv.vtable_rva == vt.vtable_rva)
                     {
                         return true;
                     }
@@ -1492,16 +1493,16 @@ mod tests {
         assert_eq!(restored.vcall_at(0x10C8).unwrap().confidence, VcallConfidence::ExactLocal);
     }
 
-    #[test]
-    fn synthetic_branch_join_and_method_this_narrowing() {
-        // Hierarchy: `Child : Parent`, plus an unrelated class `Other`.
-        // - 0x1000: Parent::Parent (ctor -> 0x2008)
-        // - 0x1020: Child::Child   (ctor -> 0x2028)
-        // - 0x1040: Parent::foo    (slot 0 of Parent)
-        // - 0x1050: Child::foo     (slot 0 of Child)
-        // - 0x1060: Other::foo     (slot 0 of Other)
-        // - 0x1070: Parent::bar    (slot 1 of Parent & Child) — calls `this->foo()` (slot 0)!
-        // - 0x1090: branch_join    — `if (edx == 0) rax = Parent::Parent(rcx); else rax = Child::Child(rcx); call [vptr]`
+    /// Code, `.rdata` and function table of a hierarchy `Child : Parent` plus an unrelated class
+    /// `Other`; tests add their callers from 0x1090 on.
+    /// - 0x1000: Parent::Parent (ctor -> 0x2008)
+    /// - 0x1020: Child::Child   (ctor -> 0x2028)
+    /// - 0x1040: Parent::foo    (slot 0 of Parent)
+    /// - 0x1050: Child::foo     (slot 0 of Child)
+    /// - 0x1060: Other::foo     (slot 0 of Other)
+    /// - 0x1070: Parent::bar    (slot 1 of Parent & Child) — calls `this->foo()` (slot 0)!
+    #[allow(clippy::type_complexity)]
+    fn parent_child_other_image() -> (Vec<u8>, Vec<u8>, Vec<(u32, u32, u32)>) {
         let mut text = vec![0xCCu8; 0x200];
 
         // 0x1000: Parent::Parent
@@ -1530,32 +1531,6 @@ mod tests {
         //   0x1079: 48 83 c4 28 c3 (5B -> 0x107E)
         text[0x70..0x7E].copy_from_slice(&[
             0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x01, 0xFF, 0x10, 0x48, 0x83, 0xC4, 0x28, 0xC3,
-        ]);
-
-        // 0x1090: branch_join(rcx=buf, edx=flag):
-        //   0x1090: sub rsp, 0x28         (4B -> 0x1094)
-        //   0x1094: test edx, edx         (2B -> 0x1096)
-        //   0x1096: jz +7 (-> 0x109F)     (2B -> 0x1098)
-        //   0x1098: call 0x1000 (Parent)  (5B -> 0x109D)
-        //   0x109D: jmp +5 (-> 0x10A4)    (2B -> 0x109F)
-        //   0x109F: call 0x1020 (Child)   (5B -> 0x10A4)
-        //   0x10A4: mov rcx, rax          (3B -> 0x10A7)
-        //   0x10A7: mov rax, [rax]        (3B -> 0x10AA)
-        //   0x10AA: call qword ptr [rax]  (2B -> 0x10AC)
-        //   0x10AC: add rsp, 0x28; ret    (5B -> 0x10B1)
-        let call_p = (0x1000i32 - 0x109Di32).to_le_bytes();
-        let call_c = (0x1020i32 - 0x10A4i32).to_le_bytes();
-        text[0x90..0xB1].copy_from_slice(&[
-            0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
-            0x85, 0xD2, // test edx, edx
-            0x74, 0x07, // jz 0x109F
-            0xE8, call_p[0], call_p[1], call_p[2], call_p[3], // call Parent::Parent
-            0xEB, 0x05, // jmp 0x10A4
-            0xE8, call_c[0], call_c[1], call_c[2], call_c[3], // call Child::Child
-            0x48, 0x89, 0xC1, // mov rcx, rax
-            0x48, 0x8B, 0x00, // mov rax, [rax]
-            0xFF, 0x10, // call [rax]
-            0x48, 0x83, 0xC4, 0x28, 0xC3, // add rsp, 0x28; ret
         ]);
 
         let mut rdata = vec![0u8; 0x300];
@@ -1634,17 +1609,50 @@ mod tests {
             write_u32(&mut rdata, bcd + 24, chd);
         }
 
-        let xdata = [0x01u8, 0x00, 0x00, 0x00];
-        let pdata = [
+        let pdata = vec![
             (0x1000, 0x100E, 0x4000),
             (0x1020, 0x102E, 0x4000),
             (0x1040, 0x1046, 0x4000),
             (0x1050, 0x1056, 0x4000),
             (0x1060, 0x1066, 0x4000),
             (0x1070, 0x107E, 0x4000),
-            (0x1090, 0x10B1, 0x4000),
         ];
+        (text, rdata, pdata)
+    }
 
+    #[test]
+    fn synthetic_branch_join_and_method_this_narrowing() {
+        // 0x1090: `if (edx == 0) rax = Parent::Parent(rcx); else rax = Child::Child(rcx); call [vptr]`
+        let (mut text, rdata, mut pdata) = parent_child_other_image();
+        pdata.push((0x1090, 0x10B1, 0x4000));
+
+        // 0x1090: branch_join(rcx=buf, edx=flag):
+        //   0x1090: sub rsp, 0x28         (4B -> 0x1094)
+        //   0x1094: test edx, edx         (2B -> 0x1096)
+        //   0x1096: jz +7 (-> 0x109F)     (2B -> 0x1098)
+        //   0x1098: call 0x1000 (Parent)  (5B -> 0x109D)
+        //   0x109D: jmp +5 (-> 0x10A4)    (2B -> 0x109F)
+        //   0x109F: call 0x1020 (Child)   (5B -> 0x10A4)
+        //   0x10A4: mov rcx, rax          (3B -> 0x10A7)
+        //   0x10A7: mov rax, [rax]        (3B -> 0x10AA)
+        //   0x10AA: call qword ptr [rax]  (2B -> 0x10AC)
+        //   0x10AC: add rsp, 0x28; ret    (5B -> 0x10B1)
+        let call_p = (0x1000i32 - 0x109Di32).to_le_bytes();
+        let call_c = (0x1020i32 - 0x10A4i32).to_le_bytes();
+        text[0x90..0xB1].copy_from_slice(&[
+            0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
+            0x85, 0xD2, // test edx, edx
+            0x74, 0x07, // jz 0x109F
+            0xE8, call_p[0], call_p[1], call_p[2], call_p[3], // call Parent::Parent
+            0xEB, 0x05, // jmp 0x10A4
+            0xE8, call_c[0], call_c[1], call_c[2], call_c[3], // call Child::Child
+            0x48, 0x89, 0xC1, // mov rcx, rax
+            0x48, 0x8B, 0x00, // mov rax, [rax]
+            0xFF, 0x10, // call [rax]
+            0x48, 0x83, 0xC4, 0x28, 0xC3, // add rsp, 0x28; ret
+        ]);
+
+        let xdata = [0x01u8, 0x00, 0x00, 0x00];
         let pe = build_synthetic_pe(&text, &rdata, &pdata, &xdata);
         let cg = CallGraph::build(&pe);
         let rtti = RttiIndex::scan(&pe, &cg);
@@ -1660,6 +1668,178 @@ mod tests {
         let join_vc = rtti.vcall_at(0x10AA).expect("branch_join vcall");
         assert_eq!(join_vc.confidence, VcallConfidence::HierarchyNarrowed);
         assert_eq!(join_vc.distinct_target_rvas(), vec![0x1040, 0x1050]);
+    }
+
+    /// `call`/`jmp` with a rel32 operand placed at `at`.
+    fn rel32(opcode: u8, at: u32, target: u32) -> [u8; 5] {
+        let d = (target as i32 - (at as i32 + 5)).to_le_bytes();
+        [opcode, d[0], d[1], d[2], d[3]]
+    }
+
+    #[test]
+    fn vcalls_follow_the_called_object_not_other_objects_in_the_function() {
+        let (mut text, rdata, mut pdata) = parent_child_other_image();
+        let mut add = |at: u32, code: &[&[u8]]| {
+            let code = code.concat();
+            let start = (at - 0x1000) as usize;
+            text[start..start + code.len()].copy_from_slice(&code);
+            pdata.push((at, at + code.len() as u32, 0x4000));
+        };
+
+        // `Child local; param->foo();` says nothing about `param`.
+        add(0x1090, &[
+            &[0x53, 0x48, 0x83, 0xEC, 0x30], // push rbx; sub rsp, 0x30
+            &[0x48, 0x89, 0xCB],             // mov rbx, rcx
+            &[0x48, 0x8D, 0x4C, 0x24, 0x20], // lea rcx, [rsp+0x20]
+            &rel32(0xE8, 0x109D, 0x1020),    // call Child::Child
+            &[0x48, 0x89, 0xD9],             // mov rcx, rbx
+            &[0x48, 0x8B, 0x01, 0xFF, 0x10], // mov rax, [rcx]; call [rax]
+            &[0x48, 0x83, 0xC4, 0x30, 0x5B, 0xC3], // add rsp, 0x30; pop rbx; ret
+        ]);
+
+        // `Child* p = alloc(); if (p) new (p) Child; p->foo();` with `p` kept on the stack. The
+        // null path must not hide the type.
+        add(0x10C0, &[
+            &[0x48, 0x83, 0xEC, 0x38],                   // sub rsp, 0x38
+            &rel32(0xE8, 0x10C4, 0x1060),                // call (unknown allocator)
+            &[0x48, 0x89, 0x44, 0x24, 0x20],             // mov [rsp+0x20], rax
+            &[0x48, 0x83, 0x7C, 0x24, 0x20, 0x00],       // cmp qword ptr [rsp+0x20], 0
+            &[0x74, 0x0A],                               // je +10
+            &[0x48, 0x8B, 0x4C, 0x24, 0x20],             // mov rcx, [rsp+0x20]
+            &rel32(0xE8, 0x10DB, 0x1020),                // call Child::Child
+            &[0x48, 0x8B, 0x4C, 0x24, 0x20],             // mov rcx, [rsp+0x20]
+            &[0x48, 0x8B, 0x01, 0xFF, 0x10],             // mov rax, [rcx]; call [rax]
+            &[0x48, 0x83, 0xC4, 0x38, 0xC3],             // add rsp, 0x38; ret
+        ]);
+
+        // `instance()`: `if (!g) g = new Child; return g;` with `g` at 0x4100.
+        let g = |next: u32| (0x4100 - next as i32).to_le_bytes();
+        add(0x1100, &[
+            &[0x48, 0x83, 0xEC, 0x28],       // sub rsp, 0x28
+            &[0x48, 0x8B, 0x05], &g(0x110B), // mov rax, [rip+g]
+            &[0x48, 0x85, 0xC0, 0x75, 0x14], // test rax, rax; jne +20
+            &rel32(0xE8, 0x1110, 0x1060),    // call (unknown allocator)
+            &[0x48, 0x89, 0xC1],             // mov rcx, rax
+            &rel32(0xE8, 0x1118, 0x1020),    // call Child::Child
+            &[0x48, 0x89, 0x05], &g(0x1124), // mov [rip+g], rax
+            &[0x48, 0x83, 0xC4, 0x28, 0xC3], // add rsp, 0x28; ret
+        ]);
+        // `instance()->foo()`
+        add(0x1140, &[
+            &[0x48, 0x83, 0xEC, 0x28],       // sub rsp, 0x28
+            &rel32(0xE8, 0x1144, 0x1100),    // call instance
+            &[0x48, 0x89, 0xC1],             // mov rcx, rax
+            &[0x48, 0x8B, 0x00, 0xFF, 0x10], // mov rax, [rax]; call [rax]
+            &[0x48, 0x83, 0xC4, 0x28, 0xC3], // add rsp, 0x28; ret
+        ]);
+
+        // `Holder h; h.p = new Child; other(...); h.p->foo();`. When `other` receives `&h`, it may
+        // replace `h.p`, although `p` is not the first field.
+        let mut holder = |at: u32, argument: &[u8]| {
+            let call = at + 22 + argument.len() as u32;
+            add(at, &[
+                &[0x48, 0x83, 0xEC, 0x38],       // sub rsp, 0x38
+                &rel32(0xE8, at + 4, 0x1060),    // call (unknown allocator)
+                &[0x48, 0x89, 0xC1],             // mov rcx, rax
+                &rel32(0xE8, at + 12, 0x1020),   // call Child::Child
+                &[0x48, 0x89, 0x44, 0x24, 0x28], // mov [rsp+0x28], rax
+                argument,
+                &rel32(0xE8, call, 0x1060),      // call (unknown function)
+                &[0x48, 0x8B, 0x4C, 0x24, 0x28], // mov rcx, [rsp+0x28]
+                &[0x48, 0x8B, 0x01, 0xFF, 0x10], // mov rax, [rcx]; call [rax]
+                &[0x48, 0x83, 0xC4, 0x38, 0xC3], // add rsp, 0x38; ret
+            ]);
+        };
+        holder(0x1180, &[0x48, 0x8D, 0x4C, 0x24, 0x20]); // lea rcx, [rsp+0x20]
+        holder(0x11C0, &[0x33, 0xC9]); // xor ecx, ecx
+
+        let pe = build_synthetic_pe(&text, &rdata, &pdata, &[0x01, 0x00, 0x00, 0x00]);
+        let cg = CallGraph::build(&pe);
+        let rtti = RttiIndex::scan(&pe, &cg);
+        let resolved = |func: u32| {
+            let sites = rtti.vcalls_in_func(func);
+            assert_eq!(sites.len(), 1, "virtual calls in 0x{func:x}");
+            (sites[0].confidence, sites[0].distinct_target_rvas())
+        };
+
+        let all = vec![0x1040, 0x1050, 0x1060];
+        assert_eq!(resolved(0x1090), (VcallConfidence::SlotWide, all.clone()));
+        assert_eq!(resolved(0x1180), (VcallConfidence::SlotWide, all));
+        assert_eq!(resolved(0x11C0), (VcallConfidence::ExactLocal, vec![0x1050]));
+        assert_eq!(resolved(0x10C0), (VcallConfidence::ExactLocal, vec![0x1050]));
+        assert_eq!(resolved(0x1140), (VcallConfidence::HierarchyNarrowed, vec![0x1050]));
+    }
+
+    #[test]
+    fn only_functions_that_never_return_can_be_pure_stubs() {
+        let (mut text, rdata, mut pdata) = parent_child_other_image();
+        // Like the CRT's `_purecall`: call a handler, then abort.
+        text[0x90..0x94].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+        text[0x94..0x99].copy_from_slice(&rel32(0xE8, 0x1094, 0x1060));
+        text[0x99..0x9E].copy_from_slice(&rel32(0xE8, 0x1099, 0x1060));
+        pdata.push((0x1090, 0x109F, 0x4000));
+        // A method that only forwards to another one.
+        text[0xA0..0xA5].copy_from_slice(&rel32(0xE9, 0x10A0, 0x1060));
+        pdata.push((0x10A0, 0x10A5, 0x4000));
+
+        let pe = build_synthetic_pe(&text, &rdata, &pdata, &[0x01, 0x00, 0x00, 0x00]);
+        let cg = CallGraph::build(&pe);
+        assert!(!thunk::can_return(&pe, &cg, 0x1090));
+        assert!(thunk::can_return(&pe, &cg, 0x1040));
+        assert!(thunk::can_return(&pe, &cg, 0x10A0));
+    }
+
+    #[test]
+    fn virtual_bases_match_every_vtable_they_may_own() {
+        let base = |name: &str, mdisp: i32, pdisp: i32| BaseClassInfo {
+            mangled_name: name.to_string(),
+            demangled_name: name.to_string(),
+            type_descriptor_rva: 0,
+            num_contained_bases: 0,
+            pmd: Pmd { mdisp, pdisp, vdisp: 0 },
+            attributes: 0,
+            hierarchy_rva: None,
+        };
+        let class = |name: &str, bases: Vec<BaseClassInfo>, offsets: &[u32]| ClassInfo {
+            mangled_name: name.to_string(),
+            demangled_name: name.to_string(),
+            type_descriptor_rva: 0,
+            hierarchy_rva: 0,
+            attributes: 0,
+            bases,
+            direct_bases: Vec::new(),
+            derived_classes: Vec::new(),
+            vtables: offsets
+                .iter()
+                .map(|&offset| VtableInfo {
+                    class_name: name.to_string(),
+                    mangled_class_name: name.to_string(),
+                    vtable_rva: offset,
+                    col_rva: 0,
+                    subobject_offset: offset,
+                    cd_offset: 0,
+                    is_primary: offset == 0,
+                    base_subobject: None,
+                    slots: Vec::new(),
+                })
+                .collect(),
+            ctors: Vec::new(),
+            dtors: Vec::new(),
+        };
+        let fixed = class("Fixed", vec![base("Fixed", 0, -1)], &[0]);
+        let shared = class("Virtual", vec![base("Virtual", 0, -1)], &[0]);
+        // `Fixed` always sits at 16; `Virtual` owns the vtable at 40 or 56.
+        let bases = vec![base("D", 0, -1), base("Fixed", 16, -1), base("Virtual", 0, 8)];
+        let derived = class("D", bases, &[0, 16, 40, 56]);
+
+        let offsets = |root: &ClassInfo, offset: u32| -> Vec<u32> {
+            vcall::corresponding_vtables(&derived, root, offset)
+                .map(|(_, vt)| vt.subobject_offset)
+                .collect()
+        };
+        assert_eq!(offsets(&fixed, 0), vec![16]);
+        assert_eq!(offsets(&shared, 0), vec![40, 56]);
+        assert_eq!(offsets(&derived, 56), vec![56]);
     }
 
     #[test]

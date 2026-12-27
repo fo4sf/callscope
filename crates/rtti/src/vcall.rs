@@ -1,13 +1,13 @@
 //! Per-slot override matrix construction and intra-function virtual call resolution.
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-use graph::{CallEdge, CallGraph, GraphFunction, IndirectCallSite, IndirectKind};
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
-use pe64::{AddrRange, MemoryGuard, MemoryLimitExceeded, Pe64};
+use graph::{CallGraph, IndirectCallSite, IndirectKind};
+use pe64::{MemoryGuard, MemoryLimitExceeded, Pe64};
+
+use crate::dataflow::{Dataflow, GlobalEffects, GlobalFacts, VtableScope};
 use rayon::prelude::*;
 
 use crate::{
@@ -15,17 +15,13 @@ use crate::{
     VtableInfo, DEFAULT_MAX_INLINE_VCALL_CANDIDATES,
 };
 
-/// Maximum basic-block visits per function during CFG dataflow to bound worst-case latency.
-const MAX_CFG_VISITS: usize = 128;
-
-/// Longest possible x86-64 instruction in bytes.
-const MAX_INSN_LEN: usize = 15;
+/// Largest function (in instructions) considered a factory when summarizing callers of constructors.
+const MAX_FACTORY_INSNS: u32 = 200;
+/// Rounds of summarizing constructors, factories and global variables.
+const SUMMARY_ROUNDS: usize = 6;
 
 /// Number of virtual call sites resolved between live memory-cap checks.
 const GUARD_CHECK_INTERVAL: usize = 512;
-
-/// Class (and optionally one of its subobject vtables) a call site's object may belong to.
-type ClassHint = (usize, Option<u32>);
 
 // ---------------------------------------------------------------------------
 // Per-Slot Override Matrix
@@ -109,7 +105,9 @@ pub(crate) fn compute_overrides_for_slot(
 
     for c_idx in ordered {
         let cls = &classes[c_idx];
-        let Some(vt) = find_corresponding_vtable(cls, root, c_idx == root_idx, subobject_offset)
+        // Prefer the vtable labeled with the root's name when a virtual base leaves a choice.
+        let Some((_, vt)) = corresponding_vtables(cls, root, subobject_offset)
+            .min_by_key(|(_, v)| v.base_subobject.as_deref() != Some(root.demangled_name.as_str()))
         else {
             continue;
         };
@@ -191,383 +189,51 @@ pub(crate) fn compute_overrides_for_slot(
     out
 }
 
-/// Find the vtable inside `cls` corresponding to `(root, subobject_offset)`.
-/// For a derived class `cls`, adds `root`'s `mdisp` inside `cls` to `subobject_offset`.
-pub(crate) fn find_corresponding_vtable<'a>(
+/// True if `cls` keeps the vtable at `offset` at the same place in every derived class, i.e. it
+/// does not belong to a virtual base.
+fn has_fixed_position(cls: &ClassInfo, offset: u32) -> bool {
+    offset == 0
+        || cls
+            .bases
+            .iter()
+            .skip(1)
+            .any(|b| b.pmd.pdisp < 0 && u32::try_from(b.pmd.mdisp) == Ok(offset))
+}
+
+/// Vtables (with their index) inside `cls` that a `root` pointer to the subobject at
+/// `root_offset` can refer to.
+///
+/// Non-virtual bases have a known position. RTTI does not record where virtual bases end up in a
+/// derived class, so every vtable that belongs to one is returned then.
+pub(crate) fn corresponding_vtables<'a>(
     cls: &'a ClassInfo,
-    root: &ClassInfo,
-    is_root: bool,
-    root_subobject_offset: u32,
-) -> Option<&'a VtableInfo> {
-    if is_root {
-        return cls
-            .vtables
-            .iter()
-            .find(|v| v.subobject_offset == root_subobject_offset);
-    }
-
-    // Non-virtual base (`pdisp < 0`): shift `root_subobject_offset` by `mdisp`.
-    if let Some(base_entry) = cls
-        .bases
-        .iter()
-        .skip(1)
-        .find(|b| b.mangled_name == root.mangled_name && b.pmd.pdisp < 0)
-    {
-        if let Some(target_off) = u32::try_from(base_entry.pmd.mdisp)
-            .ok()
-            .and_then(|m| m.checked_add(root_subobject_offset))
-        {
-            if let Some(vt) = cls.vtables.iter().find(|v| v.subobject_offset == target_off) {
-                return Some(vt);
-            }
+    root: &'a ClassInfo,
+    root_offset: u32,
+) -> impl Iterator<Item = (usize, &'a VtableInfo)> {
+    let is_root = cls.mangled_name == root.mangled_name;
+    let root_is_fixed = has_fixed_position(root, root_offset);
+    cls.vtables.iter().enumerate().filter(move |(_, vt)| {
+        if is_root {
+            return vt.subobject_offset == root_offset;
         }
-    }
-
-    // Virtual base (`pdisp >= 0`): match secondary vtable labeled with `root.demangled_name`.
-    if root_subobject_offset == 0 {
-        if let Some(vt) = cls
-            .vtables
-            .iter()
-            .find(|v| v.base_subobject.as_deref() == Some(root.demangled_name.as_str()))
-        {
-            return Some(vt);
-        }
-    }
-
-    if let Some(base_entry) = cls
-        .bases
-        .iter()
-        .skip(1)
-        .find(|b| b.mangled_name == root.mangled_name)
-    {
-        if base_entry.pmd.pdisp >= 0 || base_entry.pmd.mdisp != 0 {
-            return None;
-        }
-    }
-
-    cls.vtables
-        .iter()
-        .find(|v| v.subobject_offset == root_subobject_offset)
+        let mut entries = cls.bases.iter().skip(1);
+        entries.any(|b| {
+            b.mangled_name == root.mangled_name
+                && if root_is_fixed && b.pmd.pdisp < 0 {
+                    u32::try_from(b.pmd.mdisp)
+                        .ok()
+                        .and_then(|m| m.checked_add(root_offset))
+                        == Some(vt.subobject_offset)
+                } else {
+                    !has_fixed_position(cls, vt.subobject_offset)
+                }
+        })
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Intra-Function Abstract Interpretation & Virtual Call Resolution
 // ---------------------------------------------------------------------------
-
-/// Abstract value tracked per 64-bit GPR and stack slot during intra-function analysis.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum AbsVal {
-    /// Unknown pointer carrying an alias token (e.g. entry `rcx` buffer copied into `rdi`).
-    Alias(u32),
-    /// Address of a local stack object (`lea reg, [rsp + rsp_offset]`).
-    StackAddr { rsp_offset: i64, alias: u32 },
-    /// Pointer to an object of `class_idx` at `offset` (`exact` for local ctor/vtable store,
-    /// non-exact for a method's opaque `this` parameter).
-    Instance {
-        class_idx: usize,
-        offset: u32,
-        exact: bool,
-    },
-    /// Vtable pointer of `(class_idx, subobject_offset)`.
-    Vptr {
-        class_idx: usize,
-        subobject_offset: u32,
-        exact: bool,
-    },
-    /// Union of multiple possible object instances across converging control-flow paths.
-    MultiInstance(Vec<(usize, u32)>),
-    /// Union of multiple possible vtable pointers across converging control-flow paths.
-    MultiVptr(Vec<(usize, u32)>),
-    /// Loaded virtual method function pointer from `[vptr + slot_offset]`.
-    SlotFnPtr {
-        class_idx: usize,
-        subobject_offset: u32,
-        slot_offset: u32,
-        exact: bool,
-    },
-    /// Union of multiple loaded virtual method function pointers from the same `slot_offset`.
-    MultiSlotFnPtr {
-        entries: Vec<(usize, u32)>,
-        slot_offset: u32,
-    },
-}
-
-impl AbsVal {
-    fn join(a: &Self, b: &Self) -> Option<Self> {
-        if a == b {
-            return Some(a.clone());
-        }
-        match (a, b) {
-            (
-                AbsVal::Vptr {
-                    class_idx: c1,
-                    subobject_offset: o1,
-                    ..
-                },
-                AbsVal::Vptr {
-                    class_idx: c2,
-                    subobject_offset: o2,
-                    ..
-                },
-            ) => {
-                if c1 == c2 && o1 == o2 {
-                    Some(AbsVal::Vptr {
-                        class_idx: *c1,
-                        subobject_offset: *o1,
-                        exact: false,
-                    })
-                } else {
-                    let mut v = vec![(*c1, *o1), (*c2, *o2)];
-                    v.sort_unstable();
-                    v.dedup();
-                    Some(AbsVal::MultiVptr(v))
-                }
-            }
-            (AbsVal::MultiVptr(list), AbsVal::Vptr { class_idx, subobject_offset, .. })
-            | (AbsVal::Vptr { class_idx, subobject_offset, .. }, AbsVal::MultiVptr(list)) => {
-                let mut v = list.clone();
-                v.push((*class_idx, *subobject_offset));
-                v.sort_unstable();
-                v.dedup();
-                Some(AbsVal::MultiVptr(v))
-            }
-            (AbsVal::MultiVptr(l1), AbsVal::MultiVptr(l2)) => {
-                let mut v = l1.clone();
-                v.extend_from_slice(l2);
-                v.sort_unstable();
-                v.dedup();
-                Some(AbsVal::MultiVptr(v))
-            }
-            (
-                AbsVal::SlotFnPtr {
-                    class_idx: c1,
-                    subobject_offset: o1,
-                    slot_offset: s1,
-                    ..
-                },
-                AbsVal::SlotFnPtr {
-                    class_idx: c2,
-                    subobject_offset: o2,
-                    slot_offset: s2,
-                    ..
-                },
-            ) if s1 == s2 => {
-                if c1 == c2 && o1 == o2 {
-                    Some(AbsVal::SlotFnPtr {
-                        class_idx: *c1,
-                        subobject_offset: *o1,
-                        slot_offset: *s1,
-                        exact: false,
-                    })
-                } else {
-                    let mut v = vec![(*c1, *o1), (*c2, *o2)];
-                    v.sort_unstable();
-                    v.dedup();
-                    Some(AbsVal::MultiSlotFnPtr {
-                        entries: v,
-                        slot_offset: *s1,
-                    })
-                }
-            }
-            (
-                AbsVal::MultiSlotFnPtr {
-                    entries,
-                    slot_offset: s1,
-                },
-                AbsVal::SlotFnPtr {
-                    class_idx,
-                    subobject_offset,
-                    slot_offset: s2,
-                    ..
-                },
-            )
-            | (
-                AbsVal::SlotFnPtr {
-                    class_idx,
-                    subobject_offset,
-                    slot_offset: s2,
-                    ..
-                },
-                AbsVal::MultiSlotFnPtr {
-                    entries,
-                    slot_offset: s1,
-                },
-            ) if s1 == s2 => {
-                let mut v = entries.clone();
-                v.push((*class_idx, *subobject_offset));
-                v.sort_unstable();
-                v.dedup();
-                Some(AbsVal::MultiSlotFnPtr {
-                    entries: v,
-                    slot_offset: *s1,
-                })
-            }
-            (
-                AbsVal::MultiSlotFnPtr {
-                    entries: e1,
-                    slot_offset: s1,
-                },
-                AbsVal::MultiSlotFnPtr {
-                    entries: e2,
-                    slot_offset: s2,
-                },
-            ) if s1 == s2 => {
-                let mut v = e1.clone();
-                v.extend_from_slice(e2);
-                v.sort_unstable();
-                v.dedup();
-                Some(AbsVal::MultiSlotFnPtr {
-                    entries: v,
-                    slot_offset: *s1,
-                })
-            }
-            (
-                AbsVal::Instance {
-                    class_idx: c1,
-                    offset: o1,
-                    ..
-                },
-                AbsVal::Instance {
-                    class_idx: c2,
-                    offset: o2,
-                    ..
-                },
-            ) => {
-                if c1 == c2 && o1 == o2 {
-                    Some(AbsVal::Instance {
-                        class_idx: *c1,
-                        offset: *o1,
-                        exact: false,
-                    })
-                } else {
-                    let mut v = vec![(*c1, *o1), (*c2, *o2)];
-                    v.sort_unstable();
-                    v.dedup();
-                    Some(AbsVal::MultiInstance(v))
-                }
-            }
-            (AbsVal::MultiInstance(list), AbsVal::Instance { class_idx, offset, .. })
-            | (AbsVal::Instance { class_idx, offset, .. }, AbsVal::MultiInstance(list)) => {
-                let mut v = list.clone();
-                v.push((*class_idx, *offset));
-                v.sort_unstable();
-                v.dedup();
-                Some(AbsVal::MultiInstance(v))
-            }
-            (AbsVal::MultiInstance(l1), AbsVal::MultiInstance(l2)) => {
-                let mut v = l1.clone();
-                v.extend_from_slice(l2);
-                v.sort_unstable();
-                v.dedup();
-                Some(AbsVal::MultiInstance(v))
-            }
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct AbstractState {
-    regs: HashMap<Register, AbsVal>,
-    stack: HashMap<i64, AbsVal>,
-}
-
-impl AbstractState {
-    fn join_with(&mut self, incoming: &Self) -> bool {
-        let mut changed = false;
-
-        let prev_regs = std::mem::take(&mut self.regs);
-        for (reg, old_val) in prev_regs {
-            if let Some(inc_val) = incoming.regs.get(&reg) {
-                if let Some(joined) = AbsVal::join(&old_val, inc_val) {
-                    if joined != old_val {
-                        changed = true;
-                    }
-                    self.regs.insert(reg, joined);
-                } else {
-                    changed = true;
-                }
-            } else {
-                changed = true;
-            }
-        }
-
-        let prev_stack = std::mem::take(&mut self.stack);
-        for (off, old_val) in prev_stack {
-            if let Some(inc_val) = incoming.stack.get(&off) {
-                if let Some(joined) = AbsVal::join(&old_val, inc_val) {
-                    if joined != old_val {
-                        changed = true;
-                    }
-                    self.stack.insert(off, joined);
-                } else {
-                    changed = true;
-                }
-            } else {
-                changed = true;
-            }
-        }
-
-        changed
-    }
-
-    fn clobber_win64_volatile(&mut self) {
-        for reg in [
-            Register::RAX,
-            Register::RCX,
-            Register::RDX,
-            Register::R8,
-            Register::R9,
-            Register::R10,
-            Register::R11,
-        ] {
-            self.regs.remove(&reg);
-        }
-    }
-
-    fn shift_stack(&mut self, delta: i64) {
-        if delta == 0 {
-            return;
-        }
-        if !self.stack.is_empty() {
-            let old = std::mem::take(&mut self.stack);
-            for (off, val) in old {
-                if let Some(new_off) = off.checked_add(delta) {
-                    self.stack.insert(new_off, val);
-                }
-            }
-        }
-        self.regs.retain(|_, val| {
-            if let AbsVal::StackAddr { rsp_offset, .. } = val {
-                if let Some(new_off) = rsp_offset.checked_add(delta) {
-                    *rsp_offset = new_off;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                true
-            }
-        });
-    }
-
-    fn upgrade_alias(&mut self, token: u32, replacement: &AbsVal) {
-        for val in self.regs.values_mut() {
-            match val {
-                AbsVal::Alias(t) if *t == token => *val = replacement.clone(),
-                AbsVal::StackAddr { alias, .. } if *alias == token => *val = replacement.clone(),
-                _ => {}
-            }
-        }
-        for val in self.stack.values_mut() {
-            match val {
-                AbsVal::Alias(t) if *t == token => *val = replacement.clone(),
-                AbsVal::StackAddr { alias, .. } if *alias == token => *val = replacement.clone(),
-                _ => {}
-            }
-        }
-    }
-}
 
 /// Precomputed slot-wide resolution entry for a single vtable `slot_index`.
 enum SlotWideEntry {
@@ -580,11 +246,8 @@ enum SlotWideEntry {
 
 /// Precomputed RTTI metadata used while resolving virtual call sites.
 struct ResolveCtx<'a> {
-    pe: &'a Pe64,
-    graph: &'a CallGraph,
     classes: &'a [ClassInfo],
     vtable_by_rva: HashMap<u32, (usize, u32)>,
-    ctor_to_classes: HashMap<u32, Vec<usize>>,
     method_owner: HashMap<u32, (usize, u32)>,
     descendants_by_class: Vec<Vec<usize>>,
     slot_wide_cache: HashMap<usize, SlotWideEntry>,
@@ -593,14 +256,11 @@ struct ResolveCtx<'a> {
 
 impl<'a> ResolveCtx<'a> {
     fn new(
-        pe: &'a Pe64,
-        graph: &'a CallGraph,
         classes: &'a [ClassInfo],
         queried_slots: &HashSet<usize>,
         max_inline_candidates: usize,
     ) -> Self {
         let mut vtable_by_rva = HashMap::new();
-        let mut ctor_to_classes: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut method_holders: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
         let mut class_by_mangled: HashMap<&str, usize> = HashMap::with_capacity(classes.len());
 
@@ -617,13 +277,6 @@ impl<'a> ResolveCtx<'a> {
                     }
                 }
             }
-            for &ctor_rva in &cls.ctors {
-                ctor_to_classes.entry(ctor_rva).or_default().push(c_idx);
-            }
-        }
-        for list in ctor_to_classes.values_mut() {
-            list.sort_unstable();
-            list.dedup();
         }
 
         // Precompute `descendants_by_class[root_idx]` once (O(C * avg_bases)) instead of scanning
@@ -684,11 +337,8 @@ impl<'a> ResolveCtx<'a> {
         let slot_wide_cache = build_slot_wide_cache(classes, queried_slots, max_inline_candidates);
 
         Self {
-            pe,
-            graph,
             classes,
             vtable_by_rva,
-            ctor_to_classes,
             method_owner,
             descendants_by_class,
             slot_wide_cache,
@@ -696,770 +346,53 @@ impl<'a> ResolveCtx<'a> {
         }
     }
 
-    fn signed_imm(insn: &Instruction, op_idx: u32) -> Option<i64> {
-        match insn.op_kind(op_idx) {
-            OpKind::Immediate8 => Some(insn.immediate8() as i64),
-            OpKind::Immediate8_2nd => Some(insn.immediate8_2nd() as i64),
-            OpKind::Immediate16 => Some(insn.immediate16() as i64),
-            OpKind::Immediate32 => Some(insn.immediate32() as i64),
-            OpKind::Immediate64 => Some(insn.immediate64() as i64),
-            OpKind::Immediate8to16 => Some(insn.immediate8to16() as i64),
-            OpKind::Immediate8to32 => Some(insn.immediate8to32() as i64),
-            OpKind::Immediate8to64 => Some(insn.immediate8to64()),
-            OpKind::Immediate32to64 => Some(insn.immediate32to64()),
-            _ => None,
-        }
-    }
-
-    /// Run CFG-aware forward abstract interpretation on `func_rva` and return the observed
-    /// abstract value of the vptr base register at each `VtableSlot` call site in `func_rva`.
-    fn analyze_function_vcalls(
+    /// Candidates for a set of proven vtables: exact scopes contribute only their own class,
+    /// others also every derived class. Returns the scopes that contributed as well.
+    fn candidates_for_scopes(
         &self,
-        func_rva: u32,
-        target_sites: &HashMap<u32, (bool, Option<u32>)>,
-    ) -> HashMap<u32, AbsVal> {
-        let Some(func) = self.graph.func(func_rva) else {
-            return HashMap::new();
-        };
-
-        // Direct call edges ordered by site for resolved callee lookup.
-        let mut calls = self.graph.calls_from(func_rva);
-        if !calls.is_sorted_by_key(|e| e.site_rva) {
-            calls.sort_by_key(|e| e.site_rva);
-        }
-
-        // Only `MAX_CFG_VISITS` blocks are ever interpreted, so keep just the block boundaries and
-        // decode a block's instructions when it is visited. Obfuscated images can declare
-        // functions with tens of millions of instructions.
-        let blocks = self.basic_blocks(func);
-        if blocks.is_empty() {
-            return HashMap::new();
-        }
-        let block_at = |rva: u32| blocks.binary_search_by_key(&rva, |b| b.start).ok();
-        let entry_idx = block_at(func_rva).unwrap_or(0);
-
-        // Initial entry state:
-        // - If `func_rva` is a known virtual method of class `C`, `rcx` starts as non-exact `Instance`.
-        // - Otherwise `rcx` starts as `Alias(1)` (so `mov rdi, rcx; call make_leaf` propagates to `rdi`!).
-        let mut entry_state = AbstractState::default();
-        if let Some(&(owner_cls, owner_off)) = self.method_owner.get(&func_rva) {
-            entry_state.regs.insert(
-                Register::RCX,
-                AbsVal::Instance {
-                    class_idx: owner_cls,
-                    offset: owner_off,
-                    exact: false,
-                },
-            );
-        } else {
-            entry_state.regs.insert(Register::RCX, AbsVal::Alias(1));
-        }
-
-        let mut in_states: HashMap<usize, AbstractState> = HashMap::new();
-        in_states.insert(entry_idx, entry_state);
-        let mut insns: Vec<(u32, Instruction)> = Vec::new();
-
-        let mut worklist: VecDeque<usize> = VecDeque::new();
-        worklist.push_back(entry_idx);
-        let mut visits = 0usize;
-        let mut next_alias_id: u32 = 16;
-
-        let mut observed_at_site: HashMap<u32, Option<AbsVal>> = HashMap::new();
-
-        while let Some(b_idx) = worklist.pop_front() {
-            visits += 1;
-            if visits > MAX_CFG_VISITS {
-                break;
-            }
-            let Some(mut state) = in_states.get(&b_idx).cloned() else {
-                continue;
-            };
-            self.decode_block(blocks[b_idx], &mut insns);
-
-            for &(rva, ref insn) in &insns {
-                // Record abstract value at any queried `VtableSlot` site BEFORE stepping the call.
-                if let Some(&(is_cfg, expected_slot)) = target_sites.get(&rva) {
-                    let is_reg_or_cfg = is_cfg || insn.op_kind(0) == OpKind::Register;
-                    let base = if is_cfg {
-                        Register::RAX
-                    } else if insn.op_kind(0) == OpKind::Register {
-                        insn.op_register(0).full_register()
-                    } else if insn.is_ip_rel_memory_operand() {
-                        Register::RAX
-                    } else {
-                        insn.memory_base().full_register()
-                    };
-                    let val = state.regs.get(&base).and_then(|raw| {
-                        if is_reg_or_cfg {
-                            match raw {
-                                AbsVal::SlotFnPtr {
-                                    class_idx,
-                                    subobject_offset,
-                                    slot_offset,
-                                    exact,
-                                } if expected_slot.is_none_or(|s| s == *slot_offset) => {
-                                    Some(AbsVal::Vptr {
-                                        class_idx: *class_idx,
-                                        subobject_offset: *subobject_offset,
-                                        exact: *exact,
-                                    })
-                                }
-                                AbsVal::MultiSlotFnPtr {
-                                    entries,
-                                    slot_offset,
-                                } if expected_slot.is_none_or(|s| s == *slot_offset) => {
-                                    Some(AbsVal::MultiVptr(entries.clone()))
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            match raw {
-                                AbsVal::Vptr { .. } | AbsVal::MultiVptr(_) => Some(raw.clone()),
-                                _ => None,
-                            }
-                        }
-                    });
-                    observed_at_site
-                        .entry(rva)
-                        .and_modify(|prev| {
-                            *prev = match (prev.as_ref(), val.as_ref()) {
-                                (Some(a), Some(b)) => AbsVal::join(a, b),
-                                _ => None,
-                            };
-                        })
-                        .or_insert(val);
-                }
-
-                self.step_instruction(rva, insn, &calls, &mut state, &mut next_alias_id);
-            }
-
-            // Propagate out-state to successor basic blocks.
-            let Some((_, last_insn)) = insns.last() else {
-                continue;
-            };
-            let mut succs: Vec<usize> = Vec::new();
-            let fallthrough_next = || {
-                (b_idx + 1 < blocks.len() && blocks[b_idx + 1].start == blocks[b_idx].end)
-                    .then_some(b_idx + 1)
-            };
-            match last_insn.flow_control() {
-                FlowControl::Return | FlowControl::IndirectBranch | FlowControl::Exception => {}
-                FlowControl::UnconditionalBranch => {
-                    if let Some(t_rva) = self.pe.va_to_rva(last_insn.near_branch_target()) {
-                        if let Some(sb) = block_at(t_rva) {
-                            succs.push(sb);
-                        }
-                    }
-                }
-                FlowControl::ConditionalBranch => {
-                    if let Some(t_rva) = self.pe.va_to_rva(last_insn.near_branch_target()) {
-                        if let Some(sb) = block_at(t_rva) {
-                            succs.push(sb);
-                        }
-                    }
-                    if let Some(nb) = fallthrough_next() {
-                        succs.push(nb);
-                    }
-                }
-                _ => {
-                    if let Some(nb) = fallthrough_next() {
-                        succs.push(nb);
-                    }
-                }
-            }
-
-            for sb in succs {
-                match in_states.entry(sb) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(state.clone());
-                        worklist.push_back(sb);
-                    }
-                    Entry::Occupied(mut existing) => {
-                        if existing.get_mut().join_with(&state) {
-                            worklist.push_back(sb);
-                        }
-                    }
-                }
-            }
-        }
-
-        observed_at_site
-            .into_iter()
-            .filter_map(|(rva, v)| v.map(|val| (rva, val)))
-            .collect()
-    }
-
-    /// Split `func` into basic blocks ordered by RVA.
-    fn basic_blocks(&self, func: &GraphFunction) -> Vec<AddrRange> {
-        let mut chunks: Vec<AddrRange> = func
-            .chunks
-            .iter()
-            .copied()
-            .filter(|c| self.pe.slice_rva(c.start, c.len() as usize).is_some())
-            .collect();
-        chunks.sort_unstable_by_key(|c| (c.start, c.end));
-
-        // Block leaders besides fall-through: chunk starts and intra-function branch targets.
-        let mut leaders = self.graph.intra_branch_targets(func.primary_rva);
-        leaders.extend(chunks.iter().map(|c| c.start));
-        leaders.sort_unstable();
-        leaders.dedup();
-
-        // Decode overlapping chunks once.
-        let mut runs: Vec<AddrRange> = Vec::with_capacity(chunks.len());
-        for chunk in chunks {
-            match runs.last_mut() {
-                Some(prev) if chunk.start < prev.end => prev.end = prev.end.max(chunk.end),
-                _ => runs.push(chunk),
-            }
-        }
-
-        let mut blocks: Vec<AddrRange> = Vec::new();
-        let mut insn = Instruction::default();
-        for run in runs {
-            let Some(bytes) = self.pe.slice_rva(run.start, run.len() as usize) else {
-                continue;
-            };
-            let mut decoder =
-                Decoder::with_ip(64, bytes, self.pe.rva_to_va(run.start), DecoderOptions::NONE);
-            let mut next_leader = leaders.partition_point(|&l| l < run.start);
-            let mut starts_block = true;
-            while decoder.can_decode() {
-                let rva = run.start + decoder.position() as u32;
-                decoder.decode_out(&mut insn);
-                if insn.is_invalid() {
-                    continue;
-                }
-                while leaders.get(next_leader).is_some_and(|&l| l < rva) {
-                    next_leader += 1;
-                }
-                let end = rva + insn.len() as u32;
-                match blocks.last_mut() {
-                    Some(block) if !starts_block && leaders.get(next_leader) != Some(&rva) => {
-                        block.end = end;
-                    }
-                    _ => blocks.push(AddrRange::new(rva, end)),
-                }
-                starts_block = matches!(
-                    insn.flow_control(),
-                    FlowControl::UnconditionalBranch
-                        | FlowControl::ConditionalBranch
-                        | FlowControl::Return
-                        | FlowControl::IndirectBranch
-                        | FlowControl::Exception
-                );
-            }
-        }
-        blocks
-    }
-
-    /// Decode the valid instructions of one block produced by [`Self::basic_blocks`].
-    fn decode_block(&self, block: AddrRange, out: &mut Vec<(u32, Instruction)>) {
-        out.clear();
-        // Give the decoder the same lookahead it had when the block boundaries were found, so
-        // skipped invalid instructions near the end have the same length.
-        let len = block.len() as usize;
-        let Some(bytes) = self
-            .pe
-            .slice_rva(block.start, len + MAX_INSN_LEN)
-            .or_else(|| self.pe.slice_rva(block.start, len))
-        else {
-            return;
-        };
-        let mut decoder =
-            Decoder::with_ip(64, bytes, self.pe.rva_to_va(block.start), DecoderOptions::NONE);
-        while decoder.can_decode() {
-            let rva = block.start + decoder.position() as u32;
-            if rva >= block.end {
-                break;
-            }
-            let insn = decoder.decode();
-            if !insn.is_invalid() {
-                out.push((rva, insn));
-            }
-        }
-    }
-
-    fn step_instruction(
-        &self,
-        rva: u32,
-        insn: &Instruction,
-        calls: &[&CallEdge],
-        state: &mut AbstractState,
-        next_alias_id: &mut u32,
-    ) {
-        match insn.flow_control() {
-            FlowControl::Call => {
-                let callee = calls[..calls.partition_point(|e| e.site_rva <= rva)]
-                    .last()
-                    .filter(|e| e.site_rva == rva)
-                    .map(|e| e.callee_rva)
-                    .or_else(|| self.pe.va_to_rva(insn.near_branch_target()));
-                if let Some(callee_rva) = callee {
-                    if let Some(ctor_classes) = self.ctor_to_classes.get(&callee_rva) {
-                        if ctor_classes.len() == 1 {
-                            let c_idx = ctor_classes[0];
-                            let inst = AbsVal::Instance {
-                                class_idx: c_idx,
-                                offset: 0,
-                                exact: true,
-                            };
-                            // Upgrade aliases of `rcx` (Win64 `this` / placement buffer).
-                            match state.regs.get(&Register::RCX).cloned() {
-                                Some(AbsVal::Alias(tok)) => {
-                                    state.upgrade_alias(tok, &inst);
-                                }
-                                Some(AbsVal::StackAddr { rsp_offset, alias }) => {
-                                    for vt in &self.classes[c_idx].vtables {
-                                        if let Some(slot_off) =
-                                            rsp_offset.checked_add(vt.subobject_offset as i64)
-                                        {
-                                            state.stack.insert(
-                                                slot_off,
-                                                AbsVal::Vptr {
-                                                    class_idx: c_idx,
-                                                    subobject_offset: vt.subobject_offset,
-                                                    exact: true,
-                                                },
-                                            );
-                                        }
-                                    }
-                                    state.upgrade_alias(alias, &inst);
-                                }
-                                _ => {}
-                            }
-                            state.clobber_win64_volatile();
-                            state.regs.insert(Register::RAX, inst);
-                            return;
-                        } else if ctor_classes.len() > 1 {
-                            let multi = AbsVal::MultiInstance(
-                                ctor_classes.iter().map(|&c| (c, 0)).collect(),
-                            );
-                            state.clobber_win64_volatile();
-                            state.regs.insert(Register::RAX, multi);
-                            return;
-                        }
-                    }
-                }
-                state.clobber_win64_volatile();
-                return;
-            }
-            FlowControl::IndirectCall => {
-                // `__guard_check_icall_fptr` preserves all registers except R10/R11 under x64 CFG.
-                if insn.op_kind(0) == OpKind::Memory && insn.is_ip_rel_memory_operand() {
-                    let target = self.pe.va_to_rva(insn.ip_rel_memory_address());
-                    if target.is_some() && target == self.pe.guard_cf_check_fptr_rva {
-                        state.regs.remove(&Register::R10);
-                        state.regs.remove(&Register::R11);
-                        return;
-                    }
-                }
-                state.clobber_win64_volatile();
-                return;
-            }
-            _ => {}
-        }
-
-        // Track stack pointer adjustments (`sub rsp, imm`, `add rsp, imm`, `push`, `pop`).
-        match insn.mnemonic() {
-            Mnemonic::Sub
-                if insn.op_count() == 2
-                    && insn.op_kind(0) == OpKind::Register
-                    && insn.op_register(0) == Register::RSP =>
-            {
-                if let Some(imm) = Self::signed_imm(insn, 1) {
-                    state.shift_stack(imm);
-                }
-                return;
-            }
-            Mnemonic::Add
-                if insn.op_count() == 2
-                    && insn.op_kind(0) == OpKind::Register
-                    && insn.op_register(0) == Register::RSP =>
-            {
-                if let Some(imm) = Self::signed_imm(insn, 1) {
-                    state.shift_stack(imm.wrapping_neg());
-                }
-                return;
-            }
-            Mnemonic::Push => {
-                state.shift_stack(8);
-                return;
-            }
-            Mnemonic::Pop => {
-                state.shift_stack(-8);
-                if insn.op_count() >= 1 && insn.op_kind(0) == OpKind::Register {
-                    state.regs.remove(&insn.op_register(0).full_register());
-                }
-                return;
-            }
-            Mnemonic::Nop | Mnemonic::Cmp | Mnemonic::Test => return,
-            _ => {}
-        }
-
-        // `lea dst, [...]`
-        if insn.mnemonic() == Mnemonic::Lea
-            && insn.op_count() == 2
-            && insn.op_kind(0) == OpKind::Register
-            && insn.op_kind(1) == OpKind::Memory
-        {
-            let dst = insn.op_register(0).full_register();
-            if insn.is_ip_rel_memory_operand() {
-                if let Some(target_rva) = self.pe.va_to_rva(insn.ip_rel_memory_address()) {
-                    if let Some(&(class_idx, subobject_offset)) = self.vtable_by_rva.get(&target_rva)
-                    {
-                        state.regs.insert(
-                            dst,
-                            AbsVal::Vptr {
-                                class_idx,
-                                subobject_offset,
-                                exact: true,
-                            },
-                        );
-                        return;
-                    }
-                }
-                state.regs.remove(&dst);
-                return;
-            }
-
-            let base = insn.memory_base().full_register();
-            let index = insn.memory_index();
-            let disp = insn.memory_displacement64() as i64;
-            if index == Register::None {
-                if base == Register::RSP {
-                    let alias = *next_alias_id;
-                    *next_alias_id = next_alias_id.wrapping_add(1);
-                    state.regs.insert(
-                        dst,
-                        AbsVal::StackAddr {
-                            rsp_offset: disp,
-                            alias,
-                        },
-                    );
-                    return;
-                }
-                match state.regs.get(&base).cloned() {
-                    Some(AbsVal::Instance {
-                        class_idx,
-                        offset,
-                        exact,
-                    }) => {
-                        if let Some(new_off) = (offset as i64)
-                            .checked_add(disp)
-                            .and_then(|v| u32::try_from(v).ok())
-                        {
-                            state.regs.insert(
-                                dst,
-                                AbsVal::Instance {
-                                    class_idx,
-                                    offset: new_off,
-                                    exact,
-                                },
-                            );
-                            return;
-                        }
-                    }
-                    Some(AbsVal::StackAddr { rsp_offset, alias }) => {
-                        if let Some(new_off) = rsp_offset.checked_add(disp) {
-                            let new_alias = if disp == 0 {
-                                alias
-                            } else {
-                                let a = *next_alias_id;
-                                *next_alias_id = next_alias_id.wrapping_add(1);
-                                a
-                            };
-                            state.regs.insert(
-                                dst,
-                                AbsVal::StackAddr {
-                                    rsp_offset: new_off,
-                                    alias: new_alias,
-                                },
-                            );
-                            return;
-                        }
-                    }
-                    Some(val) if disp == 0 => {
-                        state.regs.insert(dst, val);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            state.regs.remove(&dst);
-            return;
-        }
-
-        // `mov ...`
-        if insn.mnemonic() == Mnemonic::Mov && insn.op_count() == 2 {
-            match (insn.op_kind(0), insn.op_kind(1)) {
-                // `mov dst, src`
-                (OpKind::Register, OpKind::Register) => {
-                    let dst_reg = insn.op_register(0);
-                    let src_reg = insn.op_register(1);
-                    let dst = dst_reg.full_register();
-                    let src = src_reg.full_register();
-                    if dst_reg.size() == 8 && src_reg.size() == 8 {
-                        if let Some(val) = state.regs.get(&src).cloned() {
-                            state.regs.insert(dst, val);
-                        } else {
-                            state.regs.remove(&dst);
-                        }
-                    } else {
-                        state.regs.remove(&dst);
-                    }
-                    return;
-                }
-                // `mov [mem], src`
-                (OpKind::Memory, OpKind::Register) => {
-                    let base = insn.memory_base().full_register();
-                    let index = insn.memory_index();
-                    let disp = insn.memory_displacement64() as i64;
-                    let src = insn.op_register(1).full_register();
-                    if index == Register::None {
-                        if base == Register::RSP {
-                            if let Some(val) = state.regs.get(&src).cloned() {
-                                state.stack.insert(disp, val);
-                            } else {
-                                state.stack.remove(&disp);
-                            }
-                            return;
-                        }
-                        // Direct vtable store `mov [obj + off], vptr` (inlined constructor!).
-                        if let Some(AbsVal::Vptr {
-                            class_idx,
-                            subobject_offset,
-                            exact: true,
-                        }) = state.regs.get(&src).cloned()
-                        {
-                            if disp == subobject_offset as i64 {
-                                let inst = AbsVal::Instance {
-                                    class_idx,
-                                    offset: 0,
-                                    exact: true,
-                                };
-                                match state.regs.get(&base).cloned() {
-                                    Some(AbsVal::Alias(tok)) => {
-                                        state.upgrade_alias(tok, &inst);
-                                    }
-                                    Some(AbsVal::StackAddr { rsp_offset, alias }) => {
-                                        if let Some(slot_off) = rsp_offset.checked_add(disp) {
-                                            state.stack.insert(
-                                                slot_off,
-                                                AbsVal::Vptr {
-                                                    class_idx,
-                                                    subobject_offset,
-                                                    exact: true,
-                                                },
-                                            );
-                                        }
-                                        state.upgrade_alias(alias, &inst);
-                                    }
-                                    _ => {
-                                        state.regs.insert(base, inst);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return;
-                }
-                // `mov dst, [mem]`
-                (OpKind::Register, OpKind::Memory) => {
-                    let dst_reg = insn.op_register(0);
-                    let dst = dst_reg.full_register();
-                    if dst_reg.size() != 8 {
-                        state.regs.remove(&dst);
-                        return;
-                    }
-                    let base = insn.memory_base().full_register();
-                    let index = insn.memory_index();
-                    let disp = insn.memory_displacement64() as i64;
-                    if index == Register::None && !insn.is_ip_rel_memory_operand() {
-                        if base == Register::RSP {
-                            if let Some(val) = state.stack.get(&disp).cloned() {
-                                state.regs.insert(dst, val);
-                            } else {
-                                state.regs.remove(&dst);
-                            }
-                            return;
-                        }
-                        match state.regs.get(&base).cloned() {
-                            Some(AbsVal::Instance {
-                                class_idx,
-                                offset,
-                                exact,
-                            }) => {
-                                if disp == 0 {
-                                    state.regs.insert(
-                                        dst,
-                                        AbsVal::Vptr {
-                                            class_idx,
-                                            subobject_offset: offset,
-                                            exact,
-                                        },
-                                    );
-                                    return;
-                                } else if let Some(sec_off) = (offset as i64)
-                                    .checked_add(disp)
-                                    .and_then(|v| u32::try_from(v).ok())
-                                {
-                                    // Direct load of a secondary base vptr (`mov rax, [obj + 0x10]`).
-                                    if self.classes[class_idx]
-                                        .vtables
-                                        .iter()
-                                        .any(|v| v.subobject_offset == sec_off)
-                                    {
-                                        state.regs.insert(
-                                            dst,
-                                            AbsVal::Vptr {
-                                                class_idx,
-                                                subobject_offset: sec_off,
-                                                exact,
-                                            },
-                                        );
-                                        return;
-                                    }
-                                }
-                            }
-                            Some(AbsVal::MultiInstance(list)) if disp == 0 => {
-                                state.regs.insert(dst, AbsVal::MultiVptr(list));
-                                return;
-                            }
-                            Some(AbsVal::Vptr {
-                                class_idx,
-                                subobject_offset,
-                                exact,
-                            }) if disp >= 0 && disp % 8 == 0 => {
-                                if let Ok(slot_offset) = u32::try_from(disp) {
-                                    state.regs.insert(
-                                        dst,
-                                        AbsVal::SlotFnPtr {
-                                            class_idx,
-                                            subobject_offset,
-                                            slot_offset,
-                                            exact,
-                                        },
-                                    );
-                                    return;
-                                }
-                            }
-                            Some(AbsVal::MultiVptr(list)) if disp >= 0 && disp % 8 == 0 => {
-                                if let Ok(slot_offset) = u32::try_from(disp) {
-                                    state.regs.insert(
-                                        dst,
-                                        AbsVal::MultiSlotFnPtr {
-                                            entries: list,
-                                            slot_offset,
-                                        },
-                                    );
-                                    return;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    state.regs.remove(&dst);
-                    return;
-                }
-                _ => {}
-            }
-        }
-
-        // Any other instruction modifying register operand 0 invalidates it.
-        if insn.op_count() >= 1 && insn.op_kind(0) == OpKind::Register {
-            state.regs.remove(&insn.op_register(0).full_register());
-        }
-    }
-
-    /// Build a [`VcallCandidate`] from `(class_idx, vtable, slot_index)` if the slot exists.
-    fn make_candidate(
-        &self,
-        class_idx: usize,
-        vt: &VtableInfo,
+        scopes: &[VtableScope],
         slot_index: usize,
-        allow_pure: bool,
-    ) -> Option<VcallCandidate> {
-        make_candidate_from_classes(self.classes, class_idx, vt, slot_index, allow_pure)
-    }
-
-    /// Collect bounded candidates for `root_idx` (at `root_subobj_offset`, or any vtable if `None`)
-    /// and all of `root_idx`'s precomputed derived classes, returning
-    /// `(inline_candidates, total_distinct_count, truncated)`.
-    fn candidates_for_hierarchy_bounded(
-        &self,
-        root_idx: usize,
-        root_subobj_offset: Option<u32>,
-        slot_index: usize,
-    ) -> (Vec<VcallCandidate>, usize, bool) {
-        let root = &self.classes[root_idx];
+    ) -> (Vec<VcallCandidate>, usize, bool, Vec<VtableScope>) {
         let mut refs: Vec<(usize, usize)> = Vec::new();
         let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
-
-        for c_idx in std::iter::once(root_idx).chain(self.descendants_by_class[root_idx].iter().copied()) {
-            let cls = &self.classes[c_idx];
-            let is_root = c_idx == root_idx;
-            if let Some(off) = root_subobj_offset {
-                if let Some(vt) = find_corresponding_vtable(cls, root, is_root, off) {
-                    if let Some(slot) = vt.slots.get(slot_index) {
-                        if !slot.is_pure_stub {
-                            if let Some(vt_idx) = cls.vtables.iter().position(|v| v.vtable_rva == vt.vtable_rva) {
-                                if seen.insert((cls.demangled_name.as_str(), vt.subobject_offset, slot.resolved_target_rva)) {
-                                    refs.push((c_idx, vt_idx));
-                                }
-                            }
-                        }
-                    }
-                }
+        let mut used = Vec::new();
+        for scope in scopes {
+            let root = &self.classes[scope.class_idx];
+            let derived: &[usize] = if scope.exact {
+                &[]
             } else {
-                for (vt_idx, vt) in cls.vtables.iter().enumerate() {
-                    if let Some(slot) = vt.slots.get(slot_index) {
-                        if !slot.is_pure_stub
-                            && seen.insert((cls.demangled_name.as_str(), vt.subobject_offset, slot.resolved_target_rva))
-                        {
-                            refs.push((c_idx, vt_idx));
-                        }
+                &self.descendants_by_class[scope.class_idx]
+            };
+            let mut matched = false;
+            for c_idx in std::iter::once(scope.class_idx).chain(derived.iter().copied()) {
+                let cls = &self.classes[c_idx];
+                for (vt_idx, vt) in corresponding_vtables(cls, root, scope.subobject_offset) {
+                    let Some(slot) = vt.slots.get(slot_index).filter(|s| !s.is_pure_stub) else {
+                        continue;
+                    };
+                    matched = true;
+                    if seen.insert((
+                        cls.demangled_name.as_str(),
+                        vt.subobject_offset,
+                        slot.resolved_target_rva,
+                    )) {
+                        refs.push((c_idx, vt_idx));
                     }
                 }
             }
-        }
-
-        materialize_bounded_refs(self.classes, refs, slot_index, self.max_inline_candidates)
-    }
-
-    /// Collect function-level local hints (calls to known constructors or `lea` refs to known
-    /// vtables) with the first site at which each one appears, sorted by hint. Computed once per
-    /// caller; a hint applies to the call sites after it when register-level dataflow could not
-    /// prove exact provenance.
-    fn function_local_class_hints(&self, caller_rva: u32) -> Vec<(ClassHint, u32)> {
-        let mut hints: Vec<(ClassHint, u32)> = Vec::new();
-
-        for edge in self.graph.calls_from(caller_rva) {
-            if let Some(ctor_classes) = self.ctor_to_classes.get(&edge.callee_rva) {
-                for &c_idx in ctor_classes {
-                    hints.push(((c_idx, None), edge.site_rva));
-                }
+            if matched {
+                used.push(*scope);
             }
         }
-
-        for xref in self.graph.xrefs_from(caller_rva) {
-            if xref.is_lea {
-                if let Some(&(c_idx, sub_off)) = self.vtable_by_rva.get(&xref.target_rva) {
-                    hints.push(((c_idx, Some(sub_off)), xref.site_rva));
-                }
-            }
-        }
-
-        hints.sort_unstable();
-        hints.dedup_by_key(|(hint, _)| *hint);
-        hints
+        let (candidates, total, truncated) =
+            materialize_bounded_refs(self.classes, refs, slot_index, self.max_inline_candidates);
+        (candidates, total, truncated, used)
     }
 
     fn resolve_single_site(
         &self,
         site: &IndirectCallSite,
-        observed: Option<&AbsVal>,
-        local_hints: &[(ClassHint, u32)],
+        proven: Option<&[VtableScope]>,
     ) -> Option<VcallResolution> {
         let raw_off = site.slot_offset?;
         if raw_off < 0 || raw_off % 8 != 0 {
@@ -1468,236 +401,27 @@ impl<'a> ResolveCtx<'a> {
         let slot_offset = u32::try_from(raw_off).ok()?;
         let slot_index = (slot_offset / 8) as usize;
 
-        // Tier 1: Dataflow-tracked exact or hierarchy-scoped vptr at `site.site_rva`.
-        if let Some(abs) = observed {
-            match abs {
-                AbsVal::Vptr {
-                    class_idx,
-                    subobject_offset,
-                    exact: true,
-                } => {
-                    let cls = &self.classes[*class_idx];
-                    if let Some(vt) = cls
-                        .vtables
-                        .iter()
-                        .find(|v| v.subobject_offset == *subobject_offset)
-                    {
-                        if let Some(cand) = self.make_candidate(*class_idx, vt, slot_index, false) {
-                            let name = cls.demangled_name.clone();
-                            return Some(VcallResolution {
-                                caller_rva: site.caller_rva,
-                                site_rva: site.site_rva,
-                                slot_offset,
-                                slot_index,
-                                base_reg: site.base_reg.clone(),
-                                is_tail: site.is_tail,
-                                confidence: VcallConfidence::ExactLocal,
-                                narrowed_class: Some(name.clone()),
-                                narrowed_classes: vec![name.clone()],
-                                narrowed_roots: vec![NarrowedRoot {
-                                    class_name: name,
-                                    subobject_offset: Some(*subobject_offset),
-                                }],
-                                candidates: vec![cand],
-                                total_candidate_count: 1,
-                                candidates_truncated: false,
-                            });
-                        }
-                    }
-                }
-                AbsVal::Vptr {
-                    class_idx,
-                    subobject_offset,
-                    exact: false,
-                } => {
-                    let (cands, total_count, truncated) = self.candidates_for_hierarchy_bounded(
-                        *class_idx,
-                        Some(*subobject_offset),
-                        slot_index,
-                    );
-                    if total_count > 0 {
-                        let name = self.classes[*class_idx].demangled_name.clone();
-                        return Some(VcallResolution {
-                            caller_rva: site.caller_rva,
-                            site_rva: site.site_rva,
-                            slot_offset,
-                            slot_index,
-                            base_reg: site.base_reg.clone(),
-                            is_tail: site.is_tail,
-                            confidence: VcallConfidence::HierarchyNarrowed,
-                            narrowed_class: Some(name.clone()),
-                            narrowed_classes: vec![name.clone()],
-                            narrowed_roots: vec![NarrowedRoot {
-                                class_name: name,
-                                subobject_offset: Some(*subobject_offset),
-                            }],
-                            candidates: cands,
-                            total_candidate_count: total_count,
-                            candidates_truncated: truncated,
-                        });
-                    }
-                }
-                AbsVal::MultiVptr(pairs) => {
-                    let mut refs: Vec<(usize, usize)> = Vec::new();
-                    let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
-                    for &(c_idx, sub_off) in pairs {
-                        let cls = &self.classes[c_idx];
-                        if let Some((vt_idx, vt)) = cls
-                            .vtables
-                            .iter()
-                            .enumerate()
-                            .find(|(_, v)| v.subobject_offset == sub_off)
-                        {
-                            if let Some(slot) = vt.slots.get(slot_index) {
-                                if !slot.is_pure_stub
-                                    && seen.insert((
-                                        cls.demangled_name.as_str(),
-                                        vt.subobject_offset,
-                                        slot.resolved_target_rva,
-                                    ))
-                                {
-                                    refs.push((c_idx, vt_idx));
-                                }
-                            }
-                        }
-                    }
-                    if !refs.is_empty() {
-                        let mut narrowed_classes: Vec<String> = refs
-                            .iter()
-                            .map(|&(ci, _)| self.classes[ci].demangled_name.clone())
-                            .collect();
-                        narrowed_classes.sort();
-                        narrowed_classes.dedup();
-                        let mut narrowed_roots: Vec<NarrowedRoot> = refs
-                            .iter()
-                            .map(|&(ci, vi)| NarrowedRoot {
-                                class_name: self.classes[ci].demangled_name.clone(),
-                                subobject_offset: Some(self.classes[ci].vtables[vi].subobject_offset),
-                            })
-                            .collect();
-                        narrowed_roots.sort();
-                        narrowed_roots.dedup();
-                        let unique_class = if narrowed_classes.len() == 1 {
-                            Some(narrowed_classes[0].clone())
-                        } else {
-                            None
-                        };
-                        let (cands, total_count, truncated) = materialize_bounded_refs(
-                            self.classes,
-                            refs,
-                            slot_index,
-                            self.max_inline_candidates,
-                        );
-                        return Some(VcallResolution {
-                            caller_rva: site.caller_rva,
-                            site_rva: site.site_rva,
-                            slot_offset,
-                            slot_index,
-                            base_reg: site.base_reg.clone(),
-                            is_tail: site.is_tail,
-                            confidence: VcallConfidence::HierarchyNarrowed,
-                            narrowed_class: unique_class,
-                            narrowed_classes,
-                            narrowed_roots,
-                            candidates: cands,
-                            total_candidate_count: total_count,
-                            candidates_truncated: truncated,
-                        });
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        // Tier 2: Function-level local narrowing (preceding ctor calls or vtable `lea` refs).
-        let hints: Vec<ClassHint> = local_hints
-            .iter()
-            .filter(|&&(_, first_site)| first_site < site.site_rva)
-            .map(|&(hint, _)| hint)
-            .collect();
-        if !hints.is_empty() {
-            let mut refs: Vec<(usize, usize)> = Vec::new();
-            let mut seen: HashSet<(&str, u32, u32)> = HashSet::new();
-            let mut hint_classes: HashSet<usize> = HashSet::new();
-            let mut hint_scopes: Vec<(usize, Option<u32>)> = Vec::new();
-            for (root_idx, off_opt) in hints {
-                let root = &self.classes[root_idx];
-                let mut matched_root = false;
-                for c_idx in std::iter::once(root_idx)
-                    .chain(self.descendants_by_class[root_idx].iter().copied())
-                {
-                    let cls = &self.classes[c_idx];
-                    let is_root = c_idx == root_idx;
-                    if let Some(off) = off_opt {
-                        if let Some(vt) = find_corresponding_vtable(cls, root, is_root, off) {
-                            if let Some(slot) = vt.slots.get(slot_index) {
-                                if !slot.is_pure_stub {
-                                    matched_root = true;
-                                    if let Some(vt_idx) = cls
-                                        .vtables
-                                        .iter()
-                                        .position(|v| v.vtable_rva == vt.vtable_rva)
-                                    {
-                                        if seen.insert((
-                                            cls.demangled_name.as_str(),
-                                            vt.subobject_offset,
-                                            slot.resolved_target_rva,
-                                        )) {
-                                            refs.push((c_idx, vt_idx));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        for (vt_idx, vt) in cls.vtables.iter().enumerate() {
-                            if let Some(slot) = vt.slots.get(slot_index) {
-                                if !slot.is_pure_stub {
-                                    matched_root = true;
-                                    if seen.insert((
-                                        cls.demangled_name.as_str(),
-                                        vt.subobject_offset,
-                                        slot.resolved_target_rva,
-                                    )) {
-                                        refs.push((c_idx, vt_idx));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if matched_root {
-                    hint_classes.insert(root_idx);
-                    hint_scopes.push((root_idx, off_opt));
-                }
-            }
-            if !refs.is_empty() {
-                let (cands, total_count, truncated) = materialize_bounded_refs(
-                    self.classes,
-                    refs,
-                    slot_index,
-                    self.max_inline_candidates,
-                );
-                let mut narrowed_classes: Vec<String> = hint_classes
+        // Tier 1: vtables proven by dataflow at `site.site_rva`.
+        if let Some(scopes) = proven {
+            let (candidates, total, truncated, used) =
+                self.candidates_for_scopes(scopes, slot_index);
+            if total > 0 {
+                let mut narrowed_classes: Vec<String> = used
                     .iter()
-                    .map(|&ci| self.classes[ci].demangled_name.clone())
+                    .map(|s| self.classes[s.class_idx].demangled_name.clone())
                     .collect();
                 narrowed_classes.sort();
                 narrowed_classes.dedup();
-                let mut narrowed_roots: Vec<NarrowedRoot> = hint_scopes
-                    .into_iter()
-                    .map(|(ci, off_opt)| NarrowedRoot {
-                        class_name: self.classes[ci].demangled_name.clone(),
-                        subobject_offset: off_opt,
+                let mut narrowed_roots: Vec<NarrowedRoot> = used
+                    .iter()
+                    .map(|s| NarrowedRoot {
+                        class_name: self.classes[s.class_idx].demangled_name.clone(),
+                        subobject_offset: Some(s.subobject_offset),
                     })
                     .collect();
                 narrowed_roots.sort();
                 narrowed_roots.dedup();
-                let narrowed_class = if narrowed_classes.len() == 1 {
-                    Some(narrowed_classes[0].clone())
-                } else {
-                    None
-                };
+                let is_exact = scopes.len() == 1 && scopes[0].exact;
                 return Some(VcallResolution {
                     caller_rva: site.caller_rva,
                     site_rva: site.site_rva,
@@ -1705,18 +429,23 @@ impl<'a> ResolveCtx<'a> {
                     slot_index,
                     base_reg: site.base_reg.clone(),
                     is_tail: site.is_tail,
-                    confidence: VcallConfidence::HierarchyNarrowed,
-                    narrowed_class,
+                    confidence: if is_exact {
+                        VcallConfidence::ExactLocal
+                    } else {
+                        VcallConfidence::HierarchyNarrowed
+                    },
+                    narrowed_class: (narrowed_classes.len() == 1)
+                        .then(|| narrowed_classes[0].clone()),
                     narrowed_classes,
                     narrowed_roots,
-                    candidates: cands,
-                    total_candidate_count: total_count,
+                    candidates,
+                    total_candidate_count: total,
                     candidates_truncated: truncated,
                 });
             }
         }
 
-        // Tier 3: O(1) lookup from precomputed bounded slot-wide cache.
+        // Tier 2: O(1) lookup from precomputed bounded slot-wide cache.
         let (candidates, total_candidate_count, candidates_truncated) =
             match self.slot_wide_cache.get(&slot_index) {
                 Some(SlotWideEntry::Inline(cands)) => (cands.clone(), cands.len(), false),
@@ -1964,38 +693,20 @@ pub(crate) fn hierarchy_candidates_for_classes(
             if !in_hierarchy {
                 continue;
             }
-            if let Some(off) = root_subobj_offset {
-                if let Some(vt) = find_corresponding_vtable(cls, root, is_root, off) {
-                    if let Some(slot) = vt.slots.get(slot_index) {
-                        if !slot.is_pure_stub {
-                            if let Some(vt_idx) =
-                                cls.vtables.iter().position(|v| v.vtable_rva == vt.vtable_rva)
-                            {
-                                if seen.insert((
-                                    cls.demangled_name.as_str(),
-                                    vt.subobject_offset,
-                                    slot.resolved_target_rva,
-                                )) {
-                                    refs.push((c_idx, vt_idx));
-                                }
-                            }
-                        }
+            let mut add = |(vt_idx, vt): (usize, &VtableInfo)| {
+                if let Some(slot) = vt.slots.get(slot_index).filter(|s| !s.is_pure_stub) {
+                    if seen.insert((
+                        cls.demangled_name.as_str(),
+                        vt.subobject_offset,
+                        slot.resolved_target_rva,
+                    )) {
+                        refs.push((c_idx, vt_idx));
                     }
                 }
-            } else {
-                for (vt_idx, vt) in cls.vtables.iter().enumerate() {
-                    if let Some(slot) = vt.slots.get(slot_index) {
-                        if !slot.is_pure_stub
-                            && seen.insert((
-                                cls.demangled_name.as_str(),
-                                vt.subobject_offset,
-                                slot.resolved_target_rva,
-                            ))
-                        {
-                            refs.push((c_idx, vt_idx));
-                        }
-                    }
-                }
+            };
+            match root_subobj_offset {
+                Some(off) => corresponding_vtables(cls, root, off).for_each(&mut add),
+                None => cls.vtables.iter().enumerate().for_each(&mut add),
             }
         }
     }
@@ -2012,6 +723,104 @@ pub fn resolve_vcalls(
 ) -> Vec<VcallResolution> {
     resolve_vcalls_with_limit(pe, graph, classes, DEFAULT_MAX_INLINE_VCALL_CANDIDATES, None)
         .expect("resolution without a memory guard cannot exceed a limit")
+}
+
+/// Prepare the dataflow with summaries of the functions that install vtables, so callers know
+/// which object a constructor or factory call produces.
+fn build_dataflow<'a>(
+    pe: &'a Pe64,
+    graph: &'a CallGraph,
+    classes: &'a [ClassInfo],
+    ctx: &'a ResolveCtx<'a>,
+    guard: Option<&MemoryGuard>,
+) -> Result<Dataflow<'a>, MemoryLimitExceeded> {
+    let mut installers: Vec<u32> = ctx
+        .vtable_by_rva
+        .keys()
+        .flat_map(|&vtable_rva| graph.xrefs_to(vtable_rva))
+        .filter(|xref| xref.is_lea)
+        .map(|xref| xref.func_rva)
+        .collect();
+    installers.sort_unstable();
+    installers.dedup();
+
+    let mut dataflow = Dataflow {
+        pe,
+        graph,
+        classes,
+        vtable_by_rva: &ctx.vtable_by_rva,
+        method_owner: &ctx.method_owner,
+        summaries: HashMap::new(),
+        globals: GlobalFacts::default(),
+        vtable_users: installers.iter().copied().collect(),
+    };
+    // Every write to a global variable, or `None` when its address is taken.
+    let writers = |address: i64| -> Option<Vec<u32>> {
+        let xrefs = graph.xrefs_to(pe.va_to_rva(address as u64)?);
+        if xrefs.iter().any(|x| x.is_lea) {
+            return None;
+        }
+        Some(xrefs.iter().filter(|x| x.is_write).map(|x| x.site_rva).collect())
+    };
+    // Each round lets facts travel one step: constructor, factory or accessor, their caller.
+    // After the first, only functions with changed inputs are analyzed again.
+    let mut analyzed: HashSet<u32> = installers.iter().copied().collect();
+    let mut effects: HashMap<u32, GlobalEffects> = HashMap::new();
+    let mut pending = installers;
+    for _ in 0..SUMMARY_ROUNDS {
+        if let Some(g) = guard {
+            g.check("while summarizing constructors")?;
+        }
+        let results: Vec<_> = pending
+            .par_iter()
+            .map(|&rva| (rva, dataflow.summarize(rva)))
+            .collect();
+        let mut next: HashSet<u32> = HashSet::new();
+        for (rva, (summary, effect)) in results {
+            if dataflow.summaries.get(&rva) != summary.as_ref() {
+                // Small callers may pass the object on, so they are worth summarizing too.
+                next.extend(graph.callers(rva).iter().map(|e| e.caller_rva).filter(|rva| {
+                    analyzed.contains(rva)
+                        || graph.func(*rva).is_some_and(|f| f.insn_count <= MAX_FACTORY_INSNS)
+                }));
+                match summary {
+                    Some(summary) => dataflow.summaries.insert(rva, summary),
+                    None => dataflow.summaries.remove(&rva),
+                };
+            }
+            // A pointer variable can only be trusted once all functions writing it are analyzed.
+            let variables = effect.stores.iter().filter(|(_, _, stored)| {
+                stored.as_ref().is_some_and(|vtables| !vtables.is_empty())
+            });
+            for variable in variables.filter_map(|(_, addr, _)| pe.va_to_rva(*addr as u64)) {
+                let writers = graph.xrefs_to(variable).into_iter().filter(|x| x.is_write);
+                next.extend(writers.map(|x| x.func_rva).filter(|rva| !analyzed.contains(rva)));
+            }
+            effects.insert(rva, effect);
+        }
+        let globals = dataflow.global_facts(effects.values(), writers);
+        let changed = dataflow.globals.differing_addresses(&globals);
+        for rva in changed.into_iter().filter_map(|addr| pe.va_to_rva(addr as u64)) {
+            let users = graph.xrefs_to(rva).into_iter().map(|x| x.func_rva);
+            next.extend(users.filter(|rva| {
+                analyzed.contains(rva)
+                    || graph.func(*rva).is_some_and(|f| f.insn_count <= MAX_FACTORY_INSNS)
+            }));
+        }
+        dataflow.globals = globals;
+        analyzed.extend(&next);
+        pending = next.into_iter().collect();
+        if pending.is_empty() {
+            break;
+        }
+    }
+    let globals = dataflow.globals.addresses();
+    let global_users = globals
+        .filter_map(|address| pe.va_to_rva(address as u64))
+        .flat_map(|rva| graph.xrefs_to(rva))
+        .map(|xref| xref.func_rva);
+    dataflow.vtable_users.extend(global_users);
+    Ok(dataflow)
 }
 
 /// Resolve every [`IndirectKind::VtableSlot`] indirect call/jump site in `graph` in parallel
@@ -2051,7 +860,9 @@ pub(crate) fn resolve_vcalls_with_limit(
             .push(site);
     }
 
-    let ctx = ResolveCtx::new(pe, graph, classes, &queried_slots, max_inline_candidates);
+    let ctx = ResolveCtx::new(classes, &queried_slots, max_inline_candidates);
+
+    let dataflow = build_dataflow(pe, graph, classes, &ctx, guard)?;
 
     let caller_groups: Vec<(u32, Vec<&IndirectCallSite>)> = sites_by_caller.into_iter().collect();
     // Check the memory cap from inside the parallel loop: this stage can grow far beyond what the
@@ -2078,21 +889,13 @@ pub(crate) fn resolve_vcalls_with_limit(
             if limit_error.get().is_some() {
                 return Vec::new();
             }
-            let target_sites: HashMap<u32, (bool, Option<u32>)> = sites
-                .iter()
-                .map(|s| {
-                    let slot = s.slot_offset.and_then(|o| u32::try_from(o).ok());
-                    (s.site_rva, (s.rip_target.is_some(), slot))
-                })
-                .collect();
-            let observed = ctx.analyze_function_vcalls(*caller_rva, &target_sites);
-            let hints = ctx.function_local_class_hints(*caller_rva);
+            let target_set: HashMap<u32, bool> =
+                sites.iter().map(|s| (s.site_rva, s.rip_target.is_some())).collect();
+            let proven = dataflow.vtables_at_sites(*caller_rva, &target_set);
             sites
                 .iter()
                 .take_while(|_| within_limit())
-                .filter_map(|site| {
-                    ctx.resolve_single_site(site, observed.get(&site.site_rva), &hints)
-                })
+                .filter_map(|site| ctx.resolve_single_site(site, proven.get(&site.site_rva).map(|s| &**s)))
                 .collect::<Vec<_>>()
         })
         .collect();

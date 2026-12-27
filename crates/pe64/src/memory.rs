@@ -264,6 +264,8 @@ fn parse_byte_size(lower: &str, flag: &str, raw: &str) -> Result<u64, String> {
 #[serde(rename_all = "kebab-case")]
 pub enum ResourceKind {
     Memory,
+    /// The whole system is about to run out of RAM (`--max-ram auto`).
+    SystemMemory,
     Storage,
 }
 
@@ -301,6 +303,16 @@ impl fmt::Display for MemoryLimitExceeded {
                     sys = sys_note,
                 )
             }
+            ResourceKind::SystemMemory => write!(
+                f,
+                "stopped {stage} to keep the system responsive: only {avail} of {tot} RAM is still available (minimum {min}) and callscope is using {cur}. \
+                 Close other programs and re-run, or set `--max-ram unlimited` to continue regardless.",
+                stage = self.stage,
+                avail = format_bytes(self.system_available_bytes.unwrap_or(0)),
+                tot = format_bytes(self.system_total_bytes.unwrap_or(0)),
+                min = format_bytes(self.limit_bytes),
+                cur = format_bytes(self.current_rss_bytes),
+            ),
             ResourceKind::Storage => {
                 let disk_note = match (self.system_total_bytes, self.system_available_bytes) {
                     (Some(tot), Some(avail)) => {
@@ -560,10 +572,28 @@ impl MemoryGuard {
 
     /// Cooperative live RSS check at `stage`.
     ///
-    /// Under default `--max-ram auto`, returns `Ok(None)` without polling RSS or refusing work.
+    /// Under default `--max-ram auto`, only stops when the whole system is about to run out of RAM
+    /// and this process holds a relevant part of it.
     /// Under an explicit `--max-ram <size|%>`, returns `Err(MemoryLimitExceeded)` as soon as RSS
     /// exceeds the cap.
     pub fn check(&self, stage: &str) -> Result<Option<u64>, MemoryLimitExceeded> {
+        if self.spec == MemoryLimitSpec::Auto {
+            let (rss_opt, _) = current_process_memory_bytes();
+            if let (Some(rss), Some(now)) = (rss_opt, detect_system_memory()) {
+                if must_stop_for_system(now.total_bytes, now.available_bytes, rss) {
+                    return Err(MemoryLimitExceeded {
+                        kind: ResourceKind::SystemMemory,
+                        stage: stage.to_string(),
+                        current_rss_bytes: rss,
+                        projected_bytes: rss,
+                        limit_bytes: system_reserve_bytes(now.total_bytes),
+                        mode: self.spec.to_string(),
+                        system_total_bytes: Some(now.total_bytes),
+                        system_available_bytes: Some(now.available_bytes),
+                    });
+                }
+            }
+        }
         if !self.enforces_live_cap() {
             return Ok(None);
         }
@@ -889,6 +919,19 @@ impl Drop for LimitedFileWriter<'_> {
             self.cleanup_partial();
         }
     }
+}
+
+/// RAM that `--max-ram auto` always leaves to the rest of the system: 1/32 of it, but at least
+/// 256 MiB and at most 512 MiB.
+fn system_reserve_bytes(total: u64) -> u64 {
+    (total / 32).clamp(256 * MIB, 512 * MIB)
+}
+
+/// True if continuing risks an unresponsive system and stopping would noticeably help. A small
+/// job never stops just because other programs already use most of the RAM.
+fn must_stop_for_system(total: u64, available: u64, process_rss: u64) -> bool {
+    let reserve = system_reserve_bytes(total);
+    available < reserve && process_rss > reserve
 }
 
 /// Compute the automatic `--max-ram auto` target from detected host/container RAM:
@@ -1406,6 +1449,18 @@ mod tests {
         assert_eq!(g_weak.effective_threads(), 2);
         assert!(!g_weak.enforces_live_cap());
 
+        // A small explicit cap alone does not slow the run down.
+        let g_capped = MemoryGuard::from_options_with_system(
+            MemoryLimitSpec::Bytes(512 * MIB),
+            StorageLimitSpec::Unlimited,
+            Some(desktop_32g.clone()),
+            None,
+            false,
+        );
+        assert_eq!(g_capped.select_profile(), MemoryProfile::Default);
+        assert_eq!(g_capped.effective_threads(), 32);
+        assert!(g_capped.enforces_live_cap());
+
         // Explicit --threads always overrides profile default.
         let g_override = MemoryGuard::from_options_with_system(
             MemoryLimitSpec::Bytes(512 * MIB),
@@ -1417,6 +1472,18 @@ mod tests {
         assert_eq!(g_override.select_profile(), MemoryProfile::LowRam);
         assert_eq!(g_override.effective_threads(), 6);
         assert!(g_override.enforces_live_cap());
+    }
+
+    #[test]
+    fn auto_mode_stops_only_when_the_system_runs_out_of_ram_because_of_us() {
+        // Plenty left, or exactly the reserve.
+        assert!(!must_stop_for_system(16 * GIB, 2 * GIB, 8 * GIB));
+        assert!(!must_stop_for_system(16 * GIB, 512 * MIB, 8 * GIB));
+        // Nearly out of RAM and we are a large part of it.
+        assert!(must_stop_for_system(16 * GIB, 500 * MIB, 8 * GIB));
+        assert!(must_stop_for_system(4 * GIB, 200 * MIB, GIB));
+        // Nearly out of RAM, but stopping a small job would not help.
+        assert!(!must_stop_for_system(16 * GIB, 100 * MIB, 200 * MIB));
     }
 
     #[test]

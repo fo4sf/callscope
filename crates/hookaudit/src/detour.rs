@@ -548,6 +548,131 @@ pub fn check_hotpatch_padding(pe: &Pe64, graph: &CallGraph, target_rva: u32) -> 
     }
 }
 
+/// Free space for trampolines in the executable sections of one image. Finding it means scanning
+/// all code, so callers with many targets build this once.
+pub(crate) struct CaveMap<'a> {
+    /// `0xCC`/`0x90` runs outside known functions: `(section, rva, size, fill byte)`.
+    runs: Vec<(&'a str, u32, u32, u8)>,
+    /// Page-tail slack after each section: `(rva, size)`.
+    tails: Vec<(u32, u32)>,
+}
+
+impl<'a> CaveMap<'a> {
+    pub(crate) fn build(pe: &'a Pe64, graph: &CallGraph, min_cave_bytes: u32) -> Self {
+        let min_bytes = min_cave_bytes.max(1);
+        let mut runs = Vec::new();
+        let mut tails = Vec::new();
+        for sec in pe.exec_sections() {
+            let bytes = pe.section_bytes(sec);
+            let base_rva = sec.virtual_address;
+
+            // 1. Scan contiguous 0xCC / 0x90 runs outside known function chunks.
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let start = i;
+                let mut cc_cnt = 0usize;
+                let mut nop_cnt = 0usize;
+                while i < bytes.len() && (bytes[i] == 0xCC || bytes[i] == 0x90) {
+                    let rva = base_rva.saturating_add(i as u32);
+                    if graph.func_containing(rva).is_some() || pe.func_containing(rva).is_some() {
+                        break;
+                    }
+                    if bytes[i] == 0xCC {
+                        cc_cnt += 1;
+                    } else {
+                        nop_cnt += 1;
+                    }
+                    i += 1;
+                }
+                let run_len = (i - start) as u32;
+                if run_len >= min_bytes {
+                    let fill_byte = if cc_cnt >= nop_cnt { 0xCC } else { 0x90 };
+                    let cave_rva = base_rva.saturating_add(start as u32);
+                    runs.push((sec.name.as_str(), cave_rva, run_len, fill_byte));
+                }
+                if i == start {
+                    // Not slack, or a byte inside a function chunk; advance past it.
+                    i += 1;
+                }
+            }
+
+            // 2. Executable section 4 KiB page-tail slack (`[va + mapped_size, align_up(4096))`),
+            //    clamped to the next section start and `pe.size_of_image`.
+            let mapped_end = sec.rva_end();
+            let next_sec_rva = pe
+                .sections
+                .iter()
+                .filter_map(|s| (s.virtual_address >= mapped_end).then_some(s.virtual_address))
+                .min()
+                .unwrap_or(pe.size_of_image);
+            let limit_end = pe.size_of_image.min(next_sec_rva);
+            let page_aligned_end = ((mapped_end.saturating_add(0xFFF)) & !0xFFF).min(limit_end);
+            let tail_slack = page_aligned_end.saturating_sub(mapped_end);
+            if tail_slack >= min_bytes {
+                tails.push((mapped_end, tail_slack));
+            }
+        }
+        Self { runs, tails }
+    }
+
+    /// Distance from the end of a 5-byte `rel32` jump at `target_rva`, if it can be encoded.
+    fn distance(target_rva: u32, cave_rva: u32) -> Option<i64> {
+        let dist = i64::from(cave_rva) - (i64::from(target_rva) + 5);
+        (REL32_MIN_DIST..=REL32_MAX_DIST).contains(&dist).then_some(dist)
+    }
+
+    /// Same as [`CaveFeasibility::rel32_reachable`] of [`CaveMap::feasibility`], but cheap.
+    pub(crate) fn rel32_reachable(&self, target_rva: u32) -> bool {
+        let runs = self.runs.iter().map(|r| r.1);
+        let tails = self.tails.iter().map(|t| t.0);
+        runs.chain(tails)
+            .any(|rva| Self::distance(target_rva, rva).is_some())
+    }
+
+    pub(crate) fn feasibility(&self, target_rva: u32) -> CaveFeasibility {
+        let mut cave_count = 0usize;
+        let mut largest_cave_size = 0u32;
+        let mut nearest_cave: Option<CaveMatch> = None;
+        for &(section, rva, size, fill_byte) in &self.runs {
+            let Some(dist) = Self::distance(target_rva, rva) else {
+                continue;
+            };
+            cave_count += 1;
+            largest_cave_size = largest_cave_size.max(size);
+            let is_nearer = nearest_cave.as_ref().is_none_or(|cur| {
+                (dist.abs(), rva) < (cur.distance_from_target.abs(), cur.rva)
+            });
+            if is_nearer {
+                nearest_cave = Some(CaveMatch {
+                    section: section.to_string(),
+                    rva,
+                    size,
+                    distance_from_target: dist,
+                    fill_byte,
+                });
+            }
+        }
+        let nearest_tail = self
+            .tails
+            .iter()
+            .filter_map(|&(rva, size)| Some((Self::distance(target_rva, rva)?.abs(), rva, size)))
+            .min_by_key(|&(dist, ..)| dist);
+
+        let has_in_section_cave = cave_count > 0;
+        let has_section_tail_slack = nearest_tail.is_some();
+        CaveFeasibility {
+            has_in_section_cave,
+            has_section_tail_slack,
+            rel32_reachable: has_in_section_cave || has_section_tail_slack,
+            nearest_cave,
+            cave_count,
+            largest_cave_size,
+            section_tail_slack_bytes: nearest_tail.map_or(0, |(_, _, size)| size),
+            nearest_section_tail_rva: nearest_tail.map(|(_, rva, _)| rva),
+        }
+    }
+}
+
 /// Scan executable sections for free `0xCC`/`0x90` slack runs `>= min_cave_bytes` (excluding bytes
 /// inside known function chunks) and 4 KiB section page-tail slack within ±2 GiB of `target_rva`.
 pub fn check_cave_feasibility(
@@ -556,114 +681,7 @@ pub fn check_cave_feasibility(
     target_rva: u32,
     min_cave_bytes: u32,
 ) -> CaveFeasibility {
-    let min_bytes = min_cave_bytes.max(1);
-    let origin = (target_rva as i64) + 5;
-
-    let mut cave_count = 0usize;
-    let mut largest_cave_size = 0u32;
-    let mut nearest_cave: Option<CaveMatch> = None;
-
-    let mut best_tail_rva: Option<u32> = None;
-    let mut best_tail_dist = i64::MAX;
-    let mut best_tail_slack = 0u32;
-
-    for sec in pe.exec_sections() {
-        let bytes = pe.section_bytes(sec);
-        let base_rva = sec.virtual_address;
-
-        // 1. Scan contiguous 0xCC / 0x90 runs outside known function chunks.
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if b != 0xCC && b != 0x90 {
-                i += 1;
-                continue;
-            }
-            let start = i;
-            let mut cc_cnt = 0usize;
-            let mut nop_cnt = 0usize;
-            while i < bytes.len() && (bytes[i] == 0xCC || bytes[i] == 0x90) {
-                let rva = base_rva.saturating_add(i as u32);
-                if graph.func_containing(rva).is_some() || pe.func_containing(rva).is_some() {
-                    break;
-                }
-                if bytes[i] == 0xCC {
-                    cc_cnt += 1;
-                } else {
-                    nop_cnt += 1;
-                }
-                i += 1;
-            }
-            let run_len = (i - start) as u32;
-            if run_len >= min_bytes {
-                let cave_rva = base_rva.saturating_add(start as u32);
-                let dist = (cave_rva as i64) - origin;
-                if (REL32_MIN_DIST..=REL32_MAX_DIST).contains(&dist) {
-                    cave_count += 1;
-                    if run_len > largest_cave_size {
-                        largest_cave_size = run_len;
-                    }
-                    let fill_byte = if cc_cnt >= nop_cnt { 0xCC } else { 0x90 };
-                    let better = match &nearest_cave {
-                        None => true,
-                        Some(cur) => {
-                            dist.abs() < cur.distance_from_target.abs()
-                                || (dist.abs() == cur.distance_from_target.abs()
-                                    && cave_rva < cur.rva)
-                        }
-                    };
-                    if better {
-                        nearest_cave = Some(CaveMatch {
-                            section: sec.name.clone(),
-                            rva: cave_rva,
-                            size: run_len,
-                            distance_from_target: dist,
-                            fill_byte,
-                        });
-                    }
-                }
-            }
-            if i == start {
-                // Byte belonged to a function chunk; advance past it.
-                i += 1;
-            }
-        }
-
-        // 2. Check executable section 4 KiB page-tail slack (`[va + mapped_size, align_up(4096))`),
-        //    clamped to the next section start and `pe.size_of_image`.
-        let mapped_end = sec.rva_end();
-        let next_sec_rva = pe
-            .sections
-            .iter()
-            .filter_map(|s| (s.virtual_address >= mapped_end).then_some(s.virtual_address))
-            .min()
-            .unwrap_or(pe.size_of_image);
-        let limit_end = pe.size_of_image.min(next_sec_rva);
-        let page_aligned_end = ((mapped_end.saturating_add(0xFFF)) & !0xFFF).min(limit_end);
-        let tail_slack = page_aligned_end.saturating_sub(mapped_end);
-        if tail_slack >= min_bytes {
-            let dist = (mapped_end as i64) - origin;
-            if (REL32_MIN_DIST..=REL32_MAX_DIST).contains(&dist) && dist.abs() < best_tail_dist {
-                best_tail_dist = dist.abs();
-                best_tail_rva = Some(mapped_end);
-                best_tail_slack = tail_slack;
-            }
-        }
-    }
-
-    let has_in_section_cave = cave_count > 0;
-    let has_section_tail_slack = best_tail_rva.is_some();
-
-    CaveFeasibility {
-        has_in_section_cave,
-        has_section_tail_slack,
-        rel32_reachable: has_in_section_cave || has_section_tail_slack,
-        nearest_cave,
-        cave_count,
-        largest_cave_size,
-        section_tail_slack_bytes: best_tail_slack,
-        nearest_section_tail_rva: best_tail_rva,
-    }
+    CaveMap::build(pe, graph, min_cave_bytes).feasibility(target_rva)
 }
 
 /// Canonical architectural register metadata for Win64 ABI liveness tracking.

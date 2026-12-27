@@ -11,7 +11,7 @@ use rtti::{RttiIndex, VcallResolution};
 use serde::{Deserialize, Serialize};
 
 use crate::detour::{
-    audit_detour, check_cave_feasibility, format_insn_intel, BranchHazard, CaveFeasibility,
+    audit_detour, check_cave_feasibility, format_insn_intel, BranchHazard, CaveFeasibility, CaveMap,
     DetourAudit, DetourKind, Verdict, DEFAULT_MIN_CAVE_BYTES,
 };
 use crate::signature::{generate_signature_with_rtti, SignatureOptions, SignatureResult};
@@ -690,20 +690,14 @@ fn evaluate_callsite_patch(
     let mut non_5b_count = 0usize;
     let mut mid_hazard_count = 0usize;
     let mut unreachable_cave_count = 0usize;
+    let caves = CaveMap::build(pe, graph, DEFAULT_MIN_CAVE_BYTES);
 
-    let mut cave_reachable_cache: std::collections::HashMap<u32, bool> =
-        std::collections::HashMap::new();
     for edge in callers {
         let (insn_len, is_clean_rel32_5b, has_mid_hazard, disassembly) =
             inspect_callsite_encoding(pe, graph, edge.caller_rva, edge.site_rva);
         if is_clean_rel32_5b {
             clean_5b_count += 1;
-            let bucket = edge.site_rva >> 12;
-            let reachable = *cave_reachable_cache.entry(bucket).or_insert_with(|| {
-                check_cave_feasibility(pe, graph, edge.site_rva, DEFAULT_MIN_CAVE_BYTES)
-                    .rel32_reachable
-            });
-            if !reachable {
+            if !caves.rel32_reachable(edge.site_rva) {
                 unreachable_cave_count += 1;
             }
         } else {

@@ -6,6 +6,10 @@
 //! - `lea rcx, [rcx + disp]` (`48 8d 49 <disp8>` / `48 8d 89 <disp32>`)
 //!
 //! followed by `jmp rel32`, `jmp rel8`, or `jmp qword ptr [rip + disp32]`.
+//!
+//! Classes with virtual bases use `vtordisp` thunks, which first subtract a displacement stored
+//! just before the virtual base (`movsxd rax, [rcx - 4]; sub rcx, rax`). The `vtordispex` variant
+//! then also adds an offset read from the vbtable.
 
 use std::collections::HashSet;
 
@@ -22,7 +26,8 @@ const MAX_TRANSPARENT_HOPS: usize = 8;
 pub struct ThisAdjustor {
     /// Entry RVA of the adjusting thunk (as stored in the secondary vtable slot).
     pub thunk_rva: u32,
-    /// Signed byte adjustment applied to `rcx` (`this`), e.g. `-16`.
+    /// Signed byte adjustment applied to `rcx` (`this`), e.g. `-16`. For `vtordisp` thunks this
+    /// is the constant part, which may be `0`; the rest is only known at run time.
     pub delta: i64,
     /// Resolved target method RVA (or indirect slot RVA in raw-slice mode for `jmp [rip+disp]`).
     pub target_rva: u32,
@@ -80,6 +85,64 @@ fn extract_rcx_delta(insn: &Instruction) -> Option<i64> {
         return None;
     }
     Some(delta)
+}
+
+/// Decode the `this` adjustment at the start of a thunk, returning its constant part and the
+/// first instruction after it.
+fn decode_adjustment(decoder: &mut Decoder<'_>) -> Option<(i64, Instruction)> {
+    let mut next = || {
+        let insn = decoder.can_decode().then(|| decoder.decode())?;
+        (!insn.is_invalid()).then_some(insn)
+    };
+    // `op reg, qword/dword ptr [base + disp]`
+    let is_load = |insn: &Instruction, mnemonic, reg, base| {
+        insn.mnemonic() == mnemonic
+            && insn.op_kind(0) == OpKind::Register
+            && insn.op_register(0) == reg
+            && insn.op_kind(1) == OpKind::Memory
+            && insn.memory_base() == base
+            && insn.memory_index() == Register::None
+    };
+
+    let first = next()?;
+    if let Some(delta) = extract_rcx_delta(&first) {
+        return Some((delta, next()?));
+    }
+    if !is_load(&first, Mnemonic::Movsxd, Register::RAX, Register::RCX)
+        || first.memory_displacement64() as i64 >= 0
+    {
+        return None;
+    }
+    let sub = next()?;
+    if sub.code() != Code::Sub_r64_rm64 && sub.code() != Code::Sub_rm64_r64
+        || sub.op_kind(0) != OpKind::Register
+        || sub.op_kind(1) != OpKind::Register
+        || sub.op_register(0) != Register::RCX
+        || sub.op_register(1) != Register::RAX
+    {
+        return None;
+    }
+    let third = next()?;
+    if let Some(delta) = extract_rcx_delta(&third) {
+        return Some((delta, next()?));
+    }
+    if !is_load(&third, Mnemonic::Mov, Register::RAX, Register::RCX) {
+        return Some((0, third));
+    }
+    // `vtordispex`: `mov rax, [rcx + vbptr]; movsxd rax, [rax + n]; lea rcx, [rcx + rax + disp]`
+    let offset = next()?;
+    let lea = next()?;
+    let adds_offset = lea.mnemonic() == Mnemonic::Lea
+        && lea.op_register(0) == Register::RCX
+        && matches!(
+            (lea.memory_base(), lea.memory_index()),
+            (Register::RCX, Register::RAX) | (Register::RAX, Register::RCX)
+        )
+        && lea.memory_index_scale() == 1;
+    if !is_load(&offset, Mnemonic::Movsxd, Register::RAX, Register::RAX) || !adds_offset {
+        return None;
+    }
+    Some((lea.memory_displacement64() as i64, next()?))
 }
 
 /// Read up to `max_bytes` contiguous bytes starting at `rva` inside its containing executable section.
@@ -140,16 +203,7 @@ pub fn decode_this_adjustor_bytes(
     let start_va = image_base.wrapping_add(rva as u64);
     let mut decoder = Decoder::with_ip(64, bytes, start_va, DecoderOptions::NONE);
 
-    let first = decoder.decode();
-    if first.is_invalid() || !decoder.can_decode() {
-        return None;
-    }
-    let delta = extract_rcx_delta(&first)?;
-
-    let second = decoder.decode();
-    if second.is_invalid() {
-        return None;
-    }
+    let (delta, second) = decode_adjustment(&mut decoder)?;
 
     let target_va = match second.flow_control() {
         FlowControl::UnconditionalBranch => second.near_branch_target(),
@@ -186,16 +240,7 @@ pub fn decode_this_adjustor(pe: &Pe64, rva: u32) -> Option<ThisAdjustor> {
     let bytes = read_exec_window(pe, cur_rva, 32)?;
     let mut decoder = Decoder::with_ip(64, bytes, pe.rva_to_va(cur_rva), DecoderOptions::NONE);
 
-    let first = decoder.decode();
-    if first.is_invalid() || !decoder.can_decode() {
-        return None;
-    }
-    let delta = extract_rcx_delta(&first)?;
-
-    let second = decoder.decode();
-    if second.is_invalid() {
-        return None;
-    }
+    let (delta, second) = decode_adjustment(&mut decoder)?;
 
     let target_rva = match second.flow_control() {
         FlowControl::UnconditionalBranch => {
@@ -362,40 +407,27 @@ pub(crate) fn is_definitive_purecall_stub(pe: &Pe64, graph: &CallGraph, rva: u32
     false
 }
 
-/// True if `rva` is a trivial constant-returning leaf (`ret`, `xor eax, eax; ret`,
-/// `mov eax, imm; ret`), which MSVC `/OPT:ICF` commonly folds across unrelated virtual getters
-/// and should NOT be confused with a shared pure-virtual abort stub.
-pub(crate) fn is_trivial_const_return_stub(pe: &Pe64, rva: u32) -> bool {
-    let Some(bytes) = read_exec_window(pe, rva, 16) else {
-        return false;
-    };
-    let mut decoder = Decoder::with_ip(64, bytes, pe.rva_to_va(rva), DecoderOptions::NONE);
-    let mut insn = Instruction::default();
-    let mut count = 0usize;
-    while decoder.can_decode() && count < 3 {
-        decoder.decode_out(&mut insn);
-        if insn.is_invalid() {
-            return false;
-        }
-        count += 1;
-        if insn.flow_control() == FlowControl::Return {
-            return true;
-        }
-        match insn.mnemonic() {
-            Mnemonic::Xor
-                if insn.op_count() == 2
-                    && insn.op_kind(0) == OpKind::Register
-                    && insn.op_kind(1) == OpKind::Register
-                    && insn.op_register(0) == insn.op_register(1) => {}
-            Mnemonic::Mov
-                if insn.op_count() == 2
-                    && insn.op_kind(0) == OpKind::Register
-                    && insn.op_kind(1) != OpKind::Memory => {}
-            Mnemonic::Nop => {}
-            _ => return false,
-        }
+/// True if the function at `rva` returns or leaves through a tail jump somewhere, so it cannot be
+/// a pure-virtual abort stub. Functions that cannot be decoded count as returning.
+pub(crate) fn can_return(pe: &Pe64, graph: &CallGraph, rva: u32) -> bool {
+    /// Enough for any abort stub: it only looks up a handler and calls `abort`.
+    const MAX_STUB_BYTES: u32 = 256;
+    let rva = unwrap_transparent_jmps(pe, rva);
+    let size = graph.func(rva).map_or(0, |f| f.size_bytes);
+    if size == 0 || size > MAX_STUB_BYTES {
+        return true;
     }
-    false
+    let Some(bytes) = pe.slice_rva(rva, size as usize) else {
+        return true;
+    };
+    let decoder = Decoder::with_ip(64, bytes, pe.rva_to_va(rva), DecoderOptions::NONE);
+    decoder.into_iter().any(|insn| match insn.flow_control() {
+        FlowControl::Return | FlowControl::IndirectBranch => true,
+        FlowControl::UnconditionalBranch => pe
+            .va_to_rva(insn.near_branch_target())
+            .is_none_or(|target| !(rva..rva + size).contains(&target)),
+        _ => insn.is_invalid(),
+    })
 }
 
 #[cfg(test)]
@@ -403,6 +435,27 @@ mod tests {
     use super::*;
 
     const BASE: u64 = 0x1_4000_0000;
+
+    #[test]
+    fn decodes_vtordisp_thunks_of_virtual_bases() {
+        const VTORDISP: [u8; 7] = [0x48, 0x63, 0x41, 0xFC, 0x48, 0x2B, 0xC8];
+        const JMP: [u8; 5] = [0xE9, 0x20, 0x00, 0x00, 0x00];
+        // Between the vtordisp and the jump: nothing, `sub rcx, 16`, or the `vtordispex` lookup
+        // `mov rax, [rcx-24]; movsxd rax, [rax+8]; lea rcx, [rcx+rax+32]`.
+        let ex: &[u8] = &[
+            0x48, 0x8B, 0x41, 0xE8, 0x48, 0x63, 0x40, 0x08, 0x48, 0x8D, 0x4C, 0x01, 0x20,
+        ];
+        let cases: [(&[u8], i64); 3] = [(&[], 0), (&[0x48, 0x83, 0xE9, 0x10], -16), (ex, 32)];
+        for (middle, delta) in cases {
+            let bytes = [&VTORDISP, middle, &JMP].concat();
+            let adj = decode_this_adjustor_bytes(&bytes, 0x1000, BASE).expect("vtordisp thunk");
+            assert_eq!(adj.delta, delta);
+            assert_eq!(adj.target_rva, 0x1000 + bytes.len() as u32 + 0x20);
+        }
+        // A plain load through `this` is not a thunk.
+        let getter = [&VTORDISP[..4], &JMP].concat();
+        assert!(decode_this_adjustor_bytes(&getter, 0x1000, BASE).is_none());
+    }
 
     #[test]
     fn decodes_add_rcx_neg_imm8_and_imm32_adjustors() {

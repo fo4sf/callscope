@@ -16,7 +16,7 @@ pub struct GlobalOpts {
     pub max_ram: Option<MemoryLimitSpec>,
     /// Optional output storage cap (`--max-disk` / `--max-storage unlimited|500M|2G|50%`; falls back to `CALLSCOPE_MAX_DISK` / `CALLSCOPE_MAX_STORAGE`).
     pub max_disk: Option<StorageLimitSpec>,
-    /// Smaller decode batches & sequential decode (`--low-ram`; also `CALLSCOPE_LOW_RAM=1`).
+    /// Smaller decode batches & fewer threads (`--low-ram`; also `CALLSCOPE_LOW_RAM=1`).
     pub low_ram: bool,
     /// Optional worker thread override (`--threads <N|auto>`; falls back to `CALLSCOPE_THREADS`, then `auto`).
     pub threads: Option<usize>,

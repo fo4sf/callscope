@@ -1,6 +1,7 @@
 //! Target resolution and execution of all 18 `callscope` subcommands.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
@@ -118,6 +119,9 @@ pub struct AnalysisContext {
     pub rtti: RttiIndex,
     pub symbols: SymbolTable,
     pub addrlib: Option<AddrLib>,
+    /// Labels already built. Tables repeat them, and naming a function shared by thousands of
+    /// vtables is slow.
+    labels: RefCell<HashMap<u32, String>>,
 }
 
 impl AnalysisContext {
@@ -209,6 +213,7 @@ impl AnalysisContext {
             rtti,
             symbols,
             addrlib,
+            labels: RefCell::default(),
         })
     }
 
@@ -224,7 +229,13 @@ impl AnalysisContext {
     }
 
     fn label(&self, rva: u32) -> String {
-        display_name(rva, &self.pe, &self.rtti, &self.symbols, self.addrlib.as_ref())
+        self.labels
+            .borrow_mut()
+            .entry(rva)
+            .or_insert_with(|| {
+                display_name(rva, &self.pe, &self.rtti, &self.symbols, self.addrlib.as_ref())
+            })
+            .clone()
     }
 
     fn opt_label(&self, rva: u32) -> Option<String> {
@@ -2888,8 +2899,6 @@ fn cmd_vcall(
         ("Narrowed", Align::Left),
         ("Candidates", Align::Left),
     ]);
-    let mut labels: HashMap<u32, String> = HashMap::new();
-    let mut label = |rva: u32| labels.entry(rva).or_insert_with(|| ctx.label(rva)).clone();
     for vc in &payload.vcalls {
         let conf_str = match vc.confidence {
             VcallConfidence::ExactLocal => "ExactLocal",
@@ -2900,7 +2909,7 @@ fn cmd_vcall(
             .candidates
             .iter()
             .map(|c| {
-                let sym = label(c.resolved_target_rva);
+                let sym = ctx.label(c.resolved_target_rva);
                 let adj = c
                     .adjustor_delta
                     .map(|d| format!(" adj:{d:+}"))
@@ -2937,7 +2946,7 @@ fn cmd_vcall(
             text
         };
         tbl.push_row([
-            format!("{} ({})", label(vc.caller_rva), fmt_rva(vc.caller_rva)),
+            format!("{} ({})", ctx.label(vc.caller_rva), fmt_rva(vc.caller_rva)),
             fmt_rva(vc.site_rva),
             format!("#{} (+0x{:x})", vc.slot_index, vc.slot_offset),
             vc.base_reg.clone().unwrap_or_else(|| "-".to_string()),
@@ -3681,6 +3690,7 @@ fn cmd_reloc(
         rtti: new_rtti,
         symbols: new_symbols,
         addrlib: new_addrlib,
+        ..
     } = new_ctx;
     let new_rtti_for_hooks = if hook_specs.is_some() {
         Some(new_rtti.clone())

@@ -409,9 +409,10 @@ fn scan_vtables(
 }
 
 /// Second-pass heuristic for custom (non-trap, non-exported) shared `_purecall` stubs:
-/// if the exact same non-trivial function pointer occupies `>= 2` distinct slot indices in a
-/// base class vtable, and a derived class overrides those slots to distinct targets, flag it
-/// as `is_pure_stub`.
+/// if the exact same function pointer occupies `>= 2` distinct slot indices in a base class
+/// vtable, never returns, and a derived class overrides those slots to distinct targets, flag it
+/// as `is_pure_stub`. Functions that return are ordinary methods with identical code, which the
+/// linker merged (`/OPT:ICF`).
 fn refine_shared_purecall_stubs(
     pe: &Pe64,
     graph: &CallGraph,
@@ -459,10 +460,7 @@ fn refine_shared_purecall_stubs(
             }
 
             for (func_rva, indices) in slots_by_func {
-                if indices.len() < 2
-                    || thunk::is_trivial_const_return_stub(pe, func_rva)
-                    || func_contains_return(pe, graph, func_rva)
-                {
+                if indices.len() < 2 || thunk::can_return(pe, graph, func_rva) {
                     continue;
                 }
                 // Check if any derived class overrides these slots to distinct implementations.
@@ -530,38 +528,6 @@ fn refine_shared_purecall_stubs(
             }
         }
     }
-}
-
-fn func_contains_return(pe: &Pe64, graph: &CallGraph, func_rva: u32) -> bool {
-    let Some(func) = graph.func(func_rva) else {
-        return false;
-    };
-    let Some(&chunk) = func.chunks.first() else {
-        return false;
-    };
-    let max_len = (chunk.len() as usize).min(256);
-    let Some(bytes) = pe.slice_rva(chunk.start, max_len) else {
-        return false;
-    };
-    let mut decoder = iced_x86::Decoder::with_ip(
-        64,
-        bytes,
-        pe.rva_to_va(chunk.start),
-        iced_x86::DecoderOptions::NONE,
-    );
-    let mut insn = iced_x86::Instruction::default();
-    let mut count = 0usize;
-    while decoder.can_decode() && count < 64 {
-        decoder.decode_out(&mut insn);
-        if insn.is_invalid() {
-            break;
-        }
-        if insn.flow_control() == iced_x86::FlowControl::Return {
-            return true;
-        }
-        count += 1;
-    }
-    false
 }
 
 #[inline]
