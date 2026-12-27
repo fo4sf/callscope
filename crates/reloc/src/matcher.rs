@@ -893,7 +893,7 @@ fn relocate_views(
     if match_by_call_order(old, new, &idf, &mut state) > 0 {
         wave3_callgraph_propagation(old, new, &idf, opts, &none, &mut state);
     }
-    post_wave3_same_rva_exact_tiebreaker(old_rtti, new_rtti, old_feats, new_feats, &mut state);
+    post_wave3_same_rva_exact_tiebreaker(old, new, &mut state);
     post_wave3_bracketed_exact_tiebreaker(old_rtti, new_rtti, old_feats, new_feats, &mut state);
     let w3_matched = state.old_to_new.len();
     if opts.progress {
@@ -1601,12 +1601,12 @@ fn wave1_same_rva_exact_code(
 /// Guarded post-Wave-3 tie-breaker for remaining unmatched `(rva, rva)` pairs with identical
 /// unmasked machine code when layout continuity holds or RIP-relative bytes themselves match.
 fn post_wave3_same_rva_exact_tiebreaker(
-    old_rtti: &RttiIndex,
-    new_rtti: &RttiIndex,
-    old_feats: &BinaryFeatures,
-    new_feats: &BinaryFeatures,
+    old: &PreparedRelocView<'_>,
+    new: &PreparedRelocView<'_>,
     state: &mut MatchState,
 ) {
+    let (old_rtti, new_rtti) = (old.rtti, new.rtti);
+    let (old_feats, new_feats) = (old.features, new.features);
     let same_rva_matches = state
         .old_to_new
         .iter()
@@ -1630,6 +1630,16 @@ fn post_wave3_same_rva_exact_tiebreaker(
             || has_hard_semantic_conflict(of, nf)
             || has_rtti_class_conflict(rva, rva, old_rtti, new_rtti)
         {
+            continue;
+        }
+        // The same call target address is a coincidence if the function there moved. Without a
+        // matched callee to confirm it, only an unchanged layout is good enough.
+        let callees = old.relational.callees.get(&rva).map_or(&[][..], Vec::as_slice);
+        let mut mapped = callees.iter().filter_map(|&(c, _)| Some((c, state.mapped_new(c)?))).peekable();
+        if !callees.is_empty() && mapped.peek().is_none() && !strong_layout_continuity {
+            continue;
+        }
+        if mapped.any(|(c, n)| c != n) {
             continue;
         }
         state.try_commit(
