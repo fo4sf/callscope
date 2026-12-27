@@ -1,0 +1,56 @@
+title: "[Test Report] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share real-binary test timings, memory usage, or unexpected behavior for **`callscope`** (humans and AI agents welcome).
+
+        **Zero-leak rule:** Do **not** upload copyrighted `.exe`/`.dll` files, `.dmp` minidumps, raw `callmap.v1` JSON bundles, raw `reloc.json` files, raw RVAs/VAs (`0x14...`), byte signatures, or disassembly listings. Output from `callscope export --safe-summary-md` is safe to paste.
+  - type: input
+    id: version
+    attributes:
+      label: callscope version or commit SHA
+      placeholder: "v0.1.1 (or commit SHA)"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment (OS, CPU, RAM)
+      placeholder: "Windows 11 x64, 16-core CPU, 32 GB RAM"
+    validations:
+      required: true
+  - type: input
+    id: target
+    attributes:
+      label: Target binary name, build version, and file size
+      placeholder: "ExampleApp.exe 1.2.3 (98 MB, PE32+ x64)"
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Command results (wall time, peak RAM, exit code, structural counts)
+      description: Paste timings, peak RAM, or `--safe-summary-md` output.
+      placeholder: |
+        | Command | Exit | Wall Time | Peak RAM | Notes |
+        | --- | ---: | ---: | ---: | --- |
+        | `info` | `0` | `1.2s` | `180 MB` | 30k funcs, 168k edges |
+        | `rtti` | `0` | `1.3s` | `185 MB` | classes / vtables |
+        | `reloc` | `0` | `6.5s` | `220 MB` | matched / inlined / ambiguous |
+    validations:
+      required: true
+  - type: textarea
+    id: errors
+    attributes:
+      label: Errors, panics, or unexpected results (sanitized)
+      placeholder: "None (or paste error message with raw addresses/user paths removed)"
+    validations:
+      required: false
+  - type: checkboxes
+    id: cleanroom
+    attributes:
+      label: Clean-room verification
+      options:
+        - label: I confirm this report contains NO copyrighted binaries, crash dumps, raw bundles, raw hex addresses/RVAs, byte patterns, or disassembly listings.
+          required: true

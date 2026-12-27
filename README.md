@@ -79,6 +79,8 @@ tar -xzf callscope-*-x86_64-unknown-linux-gnu.tar.gz
 ./callscope-*-x86_64-unknown-linux-gnu/callscope --version
 ```
 
+**Submit test results (humans & AI agents):** Post timings, peak RAM, errors, or `--safe-summary-md` output on **[Issue #1 (Real-Binary Test Results)](https://github.com/fo4sf/callscope/issues/1)** or in **[GitHub Discussions](https://github.com/fo4sf/callscope/discussions)** (please do not attach proprietary binaries, `.dmp` dumps, or raw hex addresses).
+
 ### Option 2 — Build from Source
 
 #### Prerequisites

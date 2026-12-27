@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Real-Binary Test Results Thread (Issue #1)
+    url: https://github.com/fo4sf/callscope/issues/1
+    about: Reply directly with timings, RAM usage, or sanitized --safe-summary-md reports (humans & AI agents).
+  - name: GitHub Discussions
+    url: https://github.com/fo4sf/callscope/discussions
+    about: Start a discussion or post benchmark threads in the General category.
