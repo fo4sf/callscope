@@ -7,13 +7,12 @@ mod commands;
 mod format;
 
 use std::env;
-use std::fs;
 use std::io::{self, Write as _};
 use std::process::ExitCode;
 
 use args::{format_help, parse_args, CliAction};
 use commands::CommandError;
-use pe64::{MemoryGuard, MemoryLimitSpec};
+use pe64::{MemoryGuard, MemoryLimitSpec, ResourceWriteError, StorageLimitSpec};
 
 fn resolve_runtime_guard(global: &args::GlobalOpts) -> Result<MemoryGuard, String> {
     let spec = match global.max_ram {
@@ -25,6 +24,26 @@ fn resolve_runtime_guard(global: &args::GlobalOpts) -> Result<MemoryGuard, Strin
         },
     };
 
+    let disk_spec = match global.max_disk {
+        Some(s) => s,
+        None => {
+            let env_disk = env::var("CALLSCOPE_MAX_DISK")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .or_else(|| {
+                    env::var("CALLSCOPE_MAX_STORAGE")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                });
+            match env_disk {
+                Some(raw) => StorageLimitSpec::parse(&raw).map_err(|e| {
+                    format!("invalid CALLSCOPE_MAX_DISK/CALLSCOPE_MAX_STORAGE env var: {e}")
+                })?,
+                None => StorageLimitSpec::Unlimited,
+            }
+        }
+    };
+
     let threads = match global.threads {
         Some(n) => Some(n),
         None => match env::var("CALLSCOPE_THREADS") {
@@ -34,7 +53,9 @@ fn resolve_runtime_guard(global: &args::GlobalOpts) -> Result<MemoryGuard, Strin
                     None
                 } else {
                     let n = trimmed.parse::<usize>().map_err(|_| {
-                        format!("invalid CALLSCOPE_THREADS env var `{raw}` (expected >= 1 or `auto`)")
+                        format!(
+                            "invalid CALLSCOPE_THREADS env var `{raw}` (expected >= 1 or `auto`)"
+                        )
                     })?;
                     if n == 0 {
                         return Err("CALLSCOPE_THREADS must be >= 1 (or `auto`)".to_string());
@@ -49,14 +70,14 @@ fn resolve_runtime_guard(global: &args::GlobalOpts) -> Result<MemoryGuard, Strin
     let low_ram = global.low_ram
         || env::var("CALLSCOPE_LOW_RAM")
             .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
 
-    Ok(MemoryGuard::from_options(
-        spec,
-        threads,
-        low_ram,
-        global.strict_max_ram,
-    ))
+    Ok(MemoryGuard::from_options(spec, disk_spec, threads, low_ram))
 }
 
 fn run() -> Result<ExitCode, CommandError> {
@@ -79,22 +100,15 @@ fn run() -> Result<ExitCode, CommandError> {
 
             let outcome = commands::execute(*command, &global, &guard)?;
             if let Some(out_path) = &global.out {
-                if let Some(parent) = out_path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent).map_err(|e| {
-                            CommandError::Message(format!(
-                                "failed to create directory `{}`: {e}",
-                                parent.display()
-                            ))
-                        })?;
-                    }
-                }
-                fs::write(out_path, &outcome.output).map_err(|e| {
-                    CommandError::Message(format!(
-                        "failed to write output `{}`: {e}",
-                        out_path.display()
-                    ))
-                })?;
+                guard
+                    .write_file_checked(out_path, outcome.output.as_bytes())
+                    .map_err(|e| match e {
+                        ResourceWriteError::Limit(lim) => CommandError::MemoryLimit(lim),
+                        ResourceWriteError::Io { path, source } => CommandError::Message(format!(
+                            "failed to write output `{}`: {source}",
+                            path.display()
+                        )),
+                    })?;
             } else {
                 let mut stdout = io::stdout().lock();
                 stdout

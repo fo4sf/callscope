@@ -50,6 +50,7 @@ mod tests {
                 function_count: 3,
                 chained_chunk_count: 0,
                 string_count: 1,
+                guard_cf: false,
             },
             image_base: 0x1_4000_0000,
             symbols,

@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use addrlib::RelocVariant;
-use pe64::MemoryLimitSpec;
+use pe64::{MemoryLimitSpec, StorageLimitSpec};
 
 /// Global options accepted before or after any subcommand.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -12,12 +12,12 @@ pub struct GlobalOpts {
     pub symbols: Vec<PathBuf>,
     /// Address Library binary (`--addrlib <versionlib.bin>`).
     pub addrlib: Option<PathBuf>,
-    /// Optional memory ceiling (`--max-ram auto|8G|4096M|50%|unlimited`; falls back to `CALLSCOPE_MAX_RAM`, then `auto`).
+    /// Optional cooperative memory ceiling (`--max-ram auto|8G|4096M|50%|unlimited`; falls back to `CALLSCOPE_MAX_RAM`, then `auto`).
     pub max_ram: Option<MemoryLimitSpec>,
-    /// Force low-memory execution profile (`--low-ram`; also `CALLSCOPE_LOW_RAM=1`).
+    /// Optional output storage cap (`--max-disk` / `--max-storage unlimited|500M|2G|50%`; falls back to `CALLSCOPE_MAX_DISK` / `CALLSCOPE_MAX_STORAGE`).
+    pub max_disk: Option<StorageLimitSpec>,
+    /// Smaller decode batches & sequential decode (`--low-ram`; also `CALLSCOPE_LOW_RAM=1`).
     pub low_ram: bool,
-    /// Fail closed with exit code 3 if even auto/preflight budgets are exceeded (`--strict-max-ram`).
-    pub strict_max_ram: bool,
     /// Optional worker thread override (`--threads <N|auto>`; falls back to `CALLSCOPE_THREADS`, then `auto`).
     pub threads: Option<usize>,
     /// Emit structured JSON output instead of human-readable tables.
@@ -338,6 +338,11 @@ fn try_parse_global_flag(
             global.max_ram = Some(MemoryLimitSpec::parse(&val)?);
             Ok(true)
         }
+        "--max-disk" | "--max-storage" => {
+            let val = cur.take_value(flag, inline)?;
+            global.max_disk = Some(StorageLimitSpec::parse(&val)?);
+            Ok(true)
+        }
         "--threads" => {
             let val = cur.take_value("--threads", inline)?;
             let trimmed = val.trim();
@@ -357,13 +362,6 @@ fn try_parse_global_flag(
                 return Err("`--low-ram` does not accept a value".to_string());
             }
             global.low_ram = true;
-            Ok(true)
-        }
-        "--strict-max-ram" => {
-            if inline.is_some() {
-                return Err("`--strict-max-ram` does not accept a value".to_string());
-            }
-            global.strict_max_ram = true;
             Ok(true)
         }
         "--json" => {
@@ -1464,11 +1462,11 @@ fn parse_export(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command,
 pub fn format_help(subcommand: Option<&str>) -> String {
     match subcommand {
         Some("sysinfo") => "\
-callscope sysinfo [--max-ram <budget>] [--threads <N|auto>] [--json]
+callscope sysinfo [--max-ram <budget>] [--max-disk <budget>] [--threads <N|auto>] [--low-ram] [--json]
 
-Inspect detected host/container RAM (total & available), logical CPU threads,
-live process RSS, and the effective `--max-ram` budget computed from hardware
-or explicit override (`auto`, `16G`, `4096M`, `75%`, `unlimited`)."
+Inspect detected host/container RAM (total & available), free/total storage on the
+target filesystem, logical CPU threads, live process RSS, and active `--max-ram` /
+`--max-disk` (`--max-storage`) budgets."
             .to_string(),
         Some("info") => "\
 callscope info <pe> [global options]
@@ -1613,11 +1611,11 @@ USAGE:
 GLOBAL OPTIONS:
   --symbols <file>           Load symbol overlay (JSON/JSONL/CSV; repeatable)
   --addrlib <versionlib.bin> Load Address Library v2/v5 for id:<N> target resolution
-  --max-ram <budget>         Memory target/cap: auto (default, scales to host RAM), 16G, 4096M, 75%, unlimited
-                             (also reads CALLSCOPE_MAX_RAM; weak machines scale down automatically under auto)
-  --low-ram                  Force low-memory execution profile (chunked decode, staged dual-PE reloc,
-                             sequential passes — slower, lower peak RAM, identical output; also CALLSCOPE_LOW_RAM=1)
-  --strict-max-ram           Fail closed with exit code 3 before/during analysis if auto or explicit budget is exceeded
+  --max-ram <budget>         Memory target/cap: auto (default), 16G, 4096M, 75%, unlimited
+                             (cooperative RSS cap checked during decode batches & stages; exit code 3; CALLSCOPE_MAX_RAM)
+  --max-disk <budget>        Max total output storage written to disk: unlimited (default), 500M, 2G, 50%
+  --max-storage <budget>     Alias for --max-disk (exit code 3, cleans up partial files; CALLSCOPE_MAX_DISK/CALLSCOPE_MAX_STORAGE)
+  --low-ram                  Smaller decode batches & sequential decode (default 2 threads unless --threads set; CALLSCOPE_LOW_RAM=1)
   --threads <N|auto>         Worker threads (default: auto / scales to hardware; also CALLSCOPE_THREADS)
   --json                     Emit structured JSON output
   --out <file>               Write output to file instead of stdout (auto-enables --json for *.json)
@@ -1631,7 +1629,7 @@ TARGET SPECIFIERS (<target>, <from>, <to>):
   entry_alpha                PE export, loaded symbol, dll!import, or Class::method / Class::slot_N
 
 SUBCOMMANDS:
-  sysinfo        Show detected system RAM, CPU threads, live RSS, active profile, and --max-ram budget
+  sysinfo        Show detected system RAM, free disk space, CPU threads, active mode, and resource budgets
   info           PE32+ summary, sections, .pdata/.xdata, RTTI, and graph overview
   funcs          List functions with filters (--filter, --cold-only, --leaf-only, --icf-only)
   callers        Direct/tail callers, addr_taken_by, data_ptrs_to, and vtable slots
@@ -1666,8 +1664,9 @@ mod tests {
             "--json",
             "--max-ram",
             "16G",
+            "--max-storage",
+            "500M",
             "--low-ram",
-            "--strict-max-ram",
             "--symbols",
             "a.json",
             "funcs",
@@ -1687,8 +1686,11 @@ mod tests {
             CliAction::Run { global, command } => {
                 assert!(global.json);
                 assert_eq!(global.max_ram, Some(MemoryLimitSpec::Bytes(16 * pe64::GIB)));
+                assert_eq!(
+                    global.max_disk,
+                    Some(StorageLimitSpec::Bytes(500 * pe64::MIB))
+                );
                 assert!(global.low_ram);
-                assert!(global.strict_max_ram);
                 assert_eq!(global.threads, Some(16));
                 assert_eq!(global.symbols, vec![PathBuf::from("a.json"), PathBuf::from("b.csv")]);
                 assert_eq!(global.addrlib, Some(PathBuf::from("v.bin")));

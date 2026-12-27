@@ -123,10 +123,10 @@ Global options are accepted before or after any subcommand:
 | :--- | :--- |
 | `--symbols <file>` | Load a symbol overlay file (`JSON` address map, `c2scope` `tools/c2builds/*.json`, JSON array, `JSONL`, or `CSV`/`TSV`). Repeatable. |
 | `--addrlib <versionlib.bin>` | Load an Address Library v2 or v5 binary to enable `id:<N>` target resolution and overlay naming. |
-| `--max-ram <budget>` | Memory target/cap: `auto` (default — scans host/container RAM and sets `min(50% total, available - OS reserve)`), bare GiB (`8`, `16`), suffixed size (`16G`, `4096M`, `1.5GB`), percentage (`75%`), or `unlimited`. Also reads `CALLSCOPE_MAX_RAM`. Explicit caps abort cleanly with exit code `3` if live RSS exceeds the limit. |
-| `--low-ram` | Force low-memory execution profile (chunked call-graph decoding, sequential passes, staged dual-PE relocation dropping `old_pe` + `old_graph` before opening `new_pe`, and streaming JSON export — slower, much lower peak RAM, bit-for-bit identical results). Also reads `CALLSCOPE_LOW_RAM=1`. |
-| `--strict-max-ram` | Fail closed with exit code `3` on pre-flight estimates and live RSS even under `--max-ram auto`. Without this flag, weak machines under `auto` automatically step down to `balanced`/`low-ram` instead of refusing large `.exe` files. |
-| `--threads <N\|auto>` | Override worker thread count (`auto` uses all logical CPU threads in `fast` mode — e.g. 32 threads on a 16-core/32-thread desktop — and automatically caps threads in `balanced`/`low-ram` profiles). Also reads `CALLSCOPE_THREADS`. |
+| `--max-ram <budget>` | Cooperative RAM cap: `auto` (default — reports host/container RAM and scales automatically without refusing work), bare GiB (`8`, `16`), suffixed size (`16G`, `4096M`, `1.5GB`), percentage (`75%`), or `unlimited`. Also reads `CALLSCOPE_MAX_RAM`. Explicit caps check live RSS between stages and after every decoded call-graph/feature batch, aborting cleanly with exit code `3` and zero partial output files. |
+| `--max-disk`, `--max-storage <budget>` | Maximum total disk/storage bytes `callscope` may write across all output files (`unlimited` by default; accepts sizes like `500M`, `2G`, or `%` of available disk space like `10%`). Also reads `CALLSCOPE_MAX_DISK` / `CALLSCOPE_MAX_STORAGE`. Aborts cleanly with exit code `3` and deletes any partial file if exceeded. |
+| `--low-ram` | Lower-memory execution profile (smaller `1024`-function sequential decode batches and reduced thread count; chunked decoding, compact slice features, staged dual-PE relocation, and streaming `--bundle` JSON export are now always on). Also reads `CALLSCOPE_LOW_RAM=1`. |
+| `--threads <N\|auto>` | Override worker thread count (`auto` uses all logical CPU threads in `default` mode and caps threads in `low-ram` mode). Also reads `CALLSCOPE_THREADS`. |
 | `--json` | Emit structured JSON instead of human-readable tables. |
 | `--out <file>` | Write primary output to `<file>` instead of stdout (automatically enables `--json` when `<file>` ends with `.json`). |
 | `-h`, `--help` | Show top-level or per-subcommand help (`callscope <subcommand> --help`). |
@@ -142,10 +142,10 @@ Target arguments (`<target>`, `<from>`, `<to>`, `--root`, `--func`, `--hook-targ
 
 ## Complete 18-Subcommand CLI Reference
 
-### 0. `sysinfo` — Hardware RAM, CPU Threads & Active Memory Budget
+### 0. `sysinfo` — Hardware RAM, Disk Storage, CPU Threads & Active Limits
 ```bash
 callscope sysinfo
-callscope sysinfo --max-ram 75% --threads 16 --json
+callscope sysinfo --max-ram 75% --max-disk 2G --threads 16 --json
 ```
 
 ### 1. `info` — PE32+, `.pdata`/`.xdata`, RTTI, Call-Graph & Memory Overview
@@ -284,7 +284,7 @@ callscope scan-contracts ./plugins --variant ae --json --out out/scan_report.jso
 ### 16. `update-check` — Unified "Did the Update Break Our Plugins?" Verifier
 Flags: `[--contracts <manifest.json>] [--scan <plugin_dir>] [--old-addrlib <old.bin>] [--new-addrlib <new.bin>] [--hooks <hooks.json>] [--old-symbols <file>] [--new-symbols <file>] [--use-exports] [--variant se|ae|vr]`
 
-Combines cross-build relocation, RTTI vtable slot diffing, Address Library validation/diffing, plugin source scanning, runtime version-pin checks, and hook portfolio re-auditing into a single fail-closed check with a plain-English `SAFE TO SHIP` / `ACTION REQUIRED` top verdict (works both with `--new-addrlib` and on patch day without `--new-addrlib`). Exits `0` if clean or `2` if action is required.
+Combines cross-build relocation, RTTI vtable slot diffing, Address Library validation/diffing, plugin source scanning, runtime version-pin checks, and hook portfolio re-auditing into a single fail-closed check with a plain-English `SAFE TO SHIP` / `INCONCLUSIVE` / `ACTION REQUIRED` top verdict (works both with `--new-addrlib` and on patch day without `--new-addrlib`). Exits `0` only when `SAFE`, or `2` when `INCONCLUSIVE` (e.g., 0 contracts found or unrelated binaries with < 25% match rate) or `ACTION_REQUIRED`.
 ```bash
 # Full check when old and new Address Libraries exist:
 callscope update-check OldGame.exe NewGame.exe \

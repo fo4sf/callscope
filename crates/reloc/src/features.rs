@@ -1,13 +1,13 @@
 //! Parallel per-function feature extraction, `.xdata` unwind signatures,
-//! normalized mnemonic histograms, and IDF-weighted constant fingerprinting.
+//! compact sorted-slice mnemonic histograms, and IDF-weighted constant fingerprinting.
 
+use std::cmp::Ordering;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, BTreeSet};
 
 use graph::{mask_chunk_rip_bytes, CallGraph, CallKind, GraphFunction, IndirectKind};
 use hashbrown::HashMap as FastMap;
 use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
-use pe64::Pe64;
+use pe64::{MemoryGuard, MemoryLimitExceeded, Pe64};
 use rayon::prelude::*;
 
 /// Fast `hashbrown::HashMap` with explicit `RandomState` hasher (required when
@@ -17,6 +17,56 @@ pub(crate) type FastU32Map<V> = FastMap<u32, V, RandomState>;
 #[inline]
 pub(crate) fn new_u32_map<V>(cap: usize) -> FastU32Map<V> {
     FastMap::with_capacity_and_hasher(cap, RandomState::new())
+}
+
+/// Lookup a key in a sorted `[(K, u32)]` compact map slice.
+#[inline]
+pub(crate) fn slice_map_get<K: Ord>(slice: &[(K, u32)], key: &K) -> Option<u32> {
+    slice
+        .binary_search_by(|(k, _)| k.cmp(key))
+        .ok()
+        .map(|i| slice[i].1)
+}
+
+/// True if `key` exists in a sorted `[(K, u32)]` compact map slice.
+#[inline]
+pub(crate) fn slice_map_contains_key<K: Ord>(slice: &[(K, u32)], key: &K) -> bool {
+    slice.binary_search_by(|(k, _)| k.cmp(key)).is_ok()
+}
+
+/// True if `key` exists in a sorted `[T]` compact set slice.
+#[inline]
+pub(crate) fn slice_set_contains<T: Ord>(slice: &[T], key: &T) -> bool {
+    slice.binary_search(key).is_ok()
+}
+
+/// Fold a raw unsorted list of keys into a compact, exact-sized sorted `Box<[(K, u32)]>` histogram.
+fn fold_counts<K: Ord>(mut raw: Vec<K>) -> Box<[(K, u32)]> {
+    if raw.is_empty() {
+        return Box::new([]);
+    }
+    raw.sort_unstable();
+    let mut out: Vec<(K, u32)> = Vec::new();
+    for item in raw {
+        if let Some(last) = out.last_mut() {
+            if last.0 == item {
+                last.1 = last.1.saturating_add(1);
+                continue;
+            }
+        }
+        out.push((item, 1));
+    }
+    out.into_boxed_slice()
+}
+
+/// Sort and deduplicate a list into a compact exact-sized `Box<[T]>`.
+fn fold_set<T: Ord>(mut raw: Vec<T>) -> Box<[T]> {
+    if raw.is_empty() {
+        return Box::new([]);
+    }
+    raw.sort_unstable();
+    raw.dedup();
+    raw.into_boxed_slice()
 }
 
 /// Compact `.xdata` unwind profile for structural matching.
@@ -33,6 +83,9 @@ pub(crate) struct UnwindSignature {
 }
 
 /// Precomputed structural, byte-signature, CFG, unwind, and semantic features for one function.
+///
+/// Histograms and sets are stored as sorted compact boxed slices (`Box<[(K, u32)]>` / `Box<[T]>`)
+/// so empty fields allocate zero heap memory and non-empty fields avoid `BTreeMap` node slack.
 #[derive(Debug, Clone)]
 pub(crate) struct FunctionFeatures {
     pub primary_rva: u32,
@@ -49,8 +102,8 @@ pub(crate) struct FunctionFeatures {
     /// Compact 256-bit four-lane digest over chunk-segmented RIP-masked bytes (zero heap retention
     /// of duplicated `.text` machine code).
     pub masked_digest: [u64; 4],
-    pub mnemonic_hist: BTreeMap<u16, u32>,
-    pub mnemonic_bigrams: BTreeMap<u32, u32>,
+    pub mnemonic_hist: Box<[(u16, u32)]>,
+    pub mnemonic_bigrams: Box<[(u32, u32)]>,
     pub intra_branch_count: u32,
     pub cond_branch_count: u32,
     pub basic_block_count: u32,
@@ -60,9 +113,9 @@ pub(crate) struct FunctionFeatures {
     pub vtable_call_count: u32,
     pub other_indirect_call_count: u32,
     pub unwind: UnwindSignature,
-    pub imports: BTreeMap<String, u32>,
-    pub strings: BTreeSet<(bool, String)>,
-    pub constants: BTreeMap<u64, u32>,
+    pub imports: Box<[(String, u32)]>,
+    pub strings: Box<[(bool, String)]>,
+    pub constants: Box<[(u64, u32)]>,
 }
 
 /// True when two functions have identical non-empty chunk-segmented RIP-masked machine code.
@@ -81,28 +134,21 @@ pub(crate) struct BinaryFeatures {
 }
 
 impl BinaryFeatures {
-    /// Extract features for every function in `graph` in parallel via `rayon`.
-    pub(crate) fn extract(pe: &Pe64, graph: &CallGraph) -> Self {
-        Self::extract_with_options(pe, graph, false)
-    }
-
-    /// Extract features for every function in `graph`, optionally running sequentially
-    /// to avoid multi-thread scratch allocations and intermediate `Vec<FunctionFeatures>` spikes
-    /// on low-RAM machines.
-    pub(crate) fn extract_with_options(pe: &Pe64, graph: &CallGraph, sequential: bool) -> Self {
+    /// Extract features in bounded parallel batches (avoiding a full-corpus temporary `Vec`),
+    /// cooperatively checking `guard` after each batch when provided.
+    pub(crate) fn extract_checked(
+        pe: &Pe64,
+        graph: &CallGraph,
+        batch_size: usize,
+        guard: Option<&MemoryGuard>,
+    ) -> Result<Self, MemoryLimitExceeded> {
         let count = graph.functions.len();
         let mut by_rva = new_u32_map(count);
         let mut ordered_rvas = Vec::with_capacity(count);
+        let chunk_len = batch_size.max(1);
 
-        if sequential {
-            for func in &graph.functions {
-                let feat = extract_function_features(pe, graph, func);
-                ordered_rvas.push(feat.primary_rva);
-                by_rva.insert(feat.primary_rva, feat);
-            }
-        } else {
-            let extracted: Vec<FunctionFeatures> = graph
-                .functions
+        for (batch_idx, batch) in graph.functions.chunks(chunk_len).enumerate() {
+            let extracted: Vec<FunctionFeatures> = batch
                 .par_iter()
                 .map(|func| extract_function_features(pe, graph, func))
                 .collect();
@@ -110,12 +156,18 @@ impl BinaryFeatures {
                 ordered_rvas.push(feat.primary_rva);
                 by_rva.insert(feat.primary_rva, feat);
             }
+            if let Some(g) = guard {
+                g.check(&format!(
+                    "while extracting relocation features (batch {})",
+                    batch_idx + 1
+                ))?;
+            }
         }
         ordered_rvas.sort_unstable();
-        Self {
+        Ok(Self {
             by_rva,
             ordered_rvas,
-        }
+        })
     }
 
     #[inline]
@@ -138,7 +190,7 @@ impl IdfTable {
             FastMap::with_capacity_and_hasher(256, RandomState::new());
 
         for feat in old.by_rva.values().chain(new.by_rva.values()) {
-            for &c in feat.constants.keys() {
+            for &(c, _) in &feat.constants {
                 *doc_freq.entry(c).or_insert(0) += 1;
             }
         }
@@ -265,9 +317,9 @@ fn extract_function_features(
     let mut digest = MaskedDigest256::new();
     let mut masked_chunk_count = 0u32;
     let mut masked_len = 0usize;
-    let mut mnemonic_hist: BTreeMap<u16, u32> = BTreeMap::new();
-    let mut mnemonic_bigrams: BTreeMap<u32, u32> = BTreeMap::new();
-    let mut constants: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut raw_mnems: Vec<u16> = Vec::new();
+    let mut raw_bigrams: Vec<u32> = Vec::new();
+    let mut raw_constants: Vec<u64> = Vec::new();
 
     for &chunk in &func.chunks {
         let Some(bytes) = pe.slice_rva(chunk.start, chunk.len() as usize) else {
@@ -293,10 +345,9 @@ fn extract_function_features(
                 continue;
             }
             let m_id = mnem as u16;
-            *mnemonic_hist.entry(m_id).or_insert(0) += 1;
+            raw_mnems.push(m_id);
             if let Some(pm) = prev_mnem {
-                let bigram = (u32::from(pm) << 16) | u32::from(m_id);
-                *mnemonic_bigrams.entry(bigram).or_insert(0) += 1;
+                raw_bigrams.push((u32::from(pm) << 16) | u32::from(m_id));
             }
             prev_mnem = Some(m_id);
 
@@ -321,7 +372,7 @@ fn extract_function_features(
                     };
                     if let Some(val) = raw {
                         if !is_trivial_constant(val) {
-                            *constants.entry(val).or_insert(0) += 1;
+                            raw_constants.push(val);
                         }
                     }
                 }
@@ -335,7 +386,7 @@ fn extract_function_features(
             {
                 let disp = insn.memory_displacement64();
                 if !is_trivial_constant(disp) {
-                    *constants.entry(disp).or_insert(0) += 1;
+                    raw_constants.push(disp);
                 }
             }
         }
@@ -343,27 +394,31 @@ fn extract_function_features(
 
     let masked_digest = digest.finish();
     let masked_hash = masked_digest[0];
+    let mnemonic_hist = fold_counts(raw_mnems);
+    let mnemonic_bigrams = fold_counts(raw_bigrams);
+    let constants = fold_counts(raw_constants);
 
     // Intra-function branches & approximate basic block count.
     let branches = graph.intra_branches_in(func.primary_rva);
     let intra_branch_count = branches.len() as u32;
     let cond_branch_count = branches.iter().filter(|b| b.is_conditional).count() as u32;
-    let mut bb_starts: BTreeSet<u32> = BTreeSet::new();
+    let mut bb_starts: Vec<u32> = Vec::with_capacity(func.chunks.len() + branches.len() * 2);
     for c in &func.chunks {
-        bb_starts.insert(c.start);
+        bb_starts.push(c.start);
     }
     for b in &branches {
-        bb_starts.insert(b.target_rva);
-        // Instruction following a branch starts a new block.
-        bb_starts.insert(b.site_rva.saturating_add(1));
+        bb_starts.push(b.target_rva);
+        bb_starts.push(b.site_rva.saturating_add(1));
     }
+    bb_starts.sort_unstable();
+    bb_starts.dedup();
     let basic_block_count = bb_starts.len().max(1) as u32;
 
     // Outgoing direct / tail / import calls.
     let mut direct_call_count = 0u32;
     let mut tail_call_count = 0u32;
     let mut import_call_count = 0u32;
-    let mut imports: BTreeMap<String, u32> = BTreeMap::new();
+    let mut raw_imports: Vec<String> = Vec::new();
     for edge in graph.calls_from(func.primary_rva) {
         match edge.kind {
             CallKind::DirectCall => direct_call_count += 1,
@@ -371,11 +426,12 @@ fn extract_function_features(
             CallKind::ImportCall | CallKind::ImportTail => {
                 import_call_count += 1;
                 if let Some(ref imp) = edge.import {
-                    *imports.entry(canonical_import_key(imp)).or_insert(0) += 1;
+                    raw_imports.push(canonical_import_key(imp));
                 }
             }
         }
     }
+    let imports = fold_counts(raw_imports);
 
     // Indirect / virtual call counts.
     let mut vtable_call_count = 0u32;
@@ -416,11 +472,12 @@ fn extract_function_features(
     };
 
     // Referenced string literals.
-    let strings: BTreeSet<(bool, String)> = graph
+    let raw_strings: Vec<(bool, String)> = graph
         .strings_referenced_by(pe, func.primary_rva)
         .into_iter()
         .map(|s| (s.wide, s.value.clone()))
         .collect();
+    let strings = fold_set(raw_strings);
 
     FunctionFeatures {
         primary_rva: func.primary_rva,
@@ -449,23 +506,46 @@ fn extract_function_features(
     }
 }
 
+/// True if two sorted slices share at least one equal key (`O(n + m)` merge).
+fn sorted_slices_overlap<T: Ord>(a: &[T], b: &[T]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => return true,
+        }
+    }
+    false
+}
+
+/// True if two sorted `[(K, u32)]` slices share at least one equal key (`O(n + m)` merge).
+fn sorted_maps_overlap<K: Ord>(a: &[(K, u32)], b: &[(K, u32)]) -> bool {
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => return true,
+        }
+    }
+    false
+}
+
 /// True if two functions both reference strings or imports yet have zero overlap in them
 /// (prevents false masked-byte matches between tiny wrappers targeting different strings/imports).
 pub(crate) fn has_hard_semantic_conflict(a: &FunctionFeatures, b: &FunctionFeatures) -> bool {
-    if !a.strings.is_empty() && !b.strings.is_empty() && a.strings.is_disjoint(&b.strings) {
+    if !a.strings.is_empty() && !b.strings.is_empty() && !sorted_slices_overlap(&a.strings, &b.strings) {
         return true;
     }
-    if !a.imports.is_empty()
-        && !b.imports.is_empty()
-        && !a.imports.keys().any(|k| b.imports.contains_key(k))
-    {
+    if !a.imports.is_empty() && !b.imports.is_empty() && !sorted_maps_overlap(&a.imports, &b.imports) {
         return true;
     }
     false
 }
 
-/// Cosine similarity between two `BTreeMap<K, u32>` histograms.
-fn cosine_u32<K: Ord>(a: &BTreeMap<K, u32>, b: &BTreeMap<K, u32>) -> f64 {
+/// O(n + m) cosine similarity between two sorted `[(K, u32)]` histograms.
+fn cosine_u32<K: Ord>(a: &[(K, u32)], b: &[(K, u32)]) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
     }
@@ -475,16 +555,39 @@ fn cosine_u32<K: Ord>(a: &BTreeMap<K, u32>, b: &BTreeMap<K, u32>) -> f64 {
     let mut dot = 0.0f64;
     let mut norm_a = 0.0f64;
     let mut norm_b = 0.0f64;
-    for (k, &va) in a {
-        let fa = f64::from(va);
-        norm_a += fa * fa;
-        if let Some(&vb) = b.get(k) {
-            dot += fa * f64::from(vb);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            Ordering::Less => {
+                let fa = f64::from(a[i].1);
+                norm_a += fa * fa;
+                i += 1;
+            }
+            Ordering::Greater => {
+                let fb = f64::from(b[j].1);
+                norm_b += fb * fb;
+                j += 1;
+            }
+            Ordering::Equal => {
+                let fa = f64::from(a[i].1);
+                let fb = f64::from(b[j].1);
+                norm_a += fa * fa;
+                norm_b += fb * fb;
+                dot += fa * fb;
+                i += 1;
+                j += 1;
+            }
         }
     }
-    for &vb in b.values() {
-        let fb = f64::from(vb);
+    while i < a.len() {
+        let fa = f64::from(a[i].1);
+        norm_a += fa * fa;
+        i += 1;
+    }
+    while j < b.len() {
+        let fb = f64::from(b[j].1);
         norm_b += fb * fb;
+        j += 1;
     }
     let denom = norm_a.sqrt() * norm_b.sqrt();
     if denom == 0.0 {
@@ -494,10 +597,10 @@ fn cosine_u32<K: Ord>(a: &BTreeMap<K, u32>, b: &BTreeMap<K, u32>) -> f64 {
     }
 }
 
-/// IDF-weighted cosine similarity between two constant histograms.
+/// O(n + m) IDF-weighted cosine similarity between two sorted constant histograms.
 pub(crate) fn constant_idf_similarity(
-    a: &BTreeMap<u64, u32>,
-    b: &BTreeMap<u64, u32>,
+    a: &[(u64, u32)],
+    b: &[(u64, u32)],
     idf: &IdfTable,
 ) -> f64 {
     if a.is_empty() && b.is_empty() {
@@ -509,18 +612,40 @@ pub(crate) fn constant_idf_similarity(
     let mut dot = 0.0f64;
     let mut norm_a = 0.0f64;
     let mut norm_b = 0.0f64;
-    for (&k, &va) in a {
-        let w = idf.weight(k);
-        let fa = w * f64::from(va);
-        norm_a += fa * fa;
-        if let Some(&vb) = b.get(&k) {
-            dot += fa * (w * f64::from(vb));
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].0.cmp(&b[j].0) {
+            Ordering::Less => {
+                let fa = idf.weight(a[i].0) * f64::from(a[i].1);
+                norm_a += fa * fa;
+                i += 1;
+            }
+            Ordering::Greater => {
+                let fb = idf.weight(b[j].0) * f64::from(b[j].1);
+                norm_b += fb * fb;
+                j += 1;
+            }
+            Ordering::Equal => {
+                let w = idf.weight(a[i].0);
+                let fa = w * f64::from(a[i].1);
+                let fb = w * f64::from(b[j].1);
+                norm_a += fa * fa;
+                norm_b += fb * fb;
+                dot += fa * fb;
+                i += 1;
+                j += 1;
+            }
         }
     }
-    for (&k, &vb) in b {
-        let w = idf.weight(k);
-        let fb = w * f64::from(vb);
+    while i < a.len() {
+        let fa = idf.weight(a[i].0) * f64::from(a[i].1);
+        norm_a += fa * fa;
+        i += 1;
+    }
+    while j < b.len() {
+        let fb = idf.weight(b[j].0) * f64::from(b[j].1);
         norm_b += fb * fb;
+        j += 1;
     }
     let denom = norm_a.sqrt() * norm_b.sqrt();
     if denom == 0.0 {
@@ -550,17 +675,14 @@ fn unwind_similarity(a: &UnwindSignature, b: &UnwindSignature) -> f64 {
     let mut score = 0.0f64;
     let mut weight = 0.0f64;
 
-    // Presence of unwind record.
     weight += 0.15;
     if a.has_unwind == b.has_unwind {
         score += 0.15;
     }
 
-    // Stack allocation bytes.
     weight += 0.25;
     score += 0.25 * ratio_sim(a.stack_alloc_bytes, b.stack_alloc_bytes);
 
-    // Pushed non-volatile register count.
     weight += 0.20;
     score += 0.20
         * ratio_sim(
@@ -568,11 +690,9 @@ fn unwind_similarity(a: &UnwindSignature, b: &UnwindSignature) -> f64 {
             u64::from(b.pushed_nonvol_count),
         );
 
-    // Prolog size.
     weight += 0.10;
     score += 0.10 * ratio_sim(u64::from(a.prolog_size), u64::from(b.prolog_size));
 
-    // Frame reg / exception handler / unwind handler / cold chunks.
     weight += 0.30;
     let mut flags_match = 0.0;
     if a.has_frame_reg == b.has_frame_reg {
@@ -611,20 +731,32 @@ fn cfg_profile_similarity(a: &FunctionFeatures, b: &FunctionFeatures) -> f64 {
     (sum / dims.len() as f64).clamp(0.0, 1.0)
 }
 
-/// Jaccard similarity between two string literal sets.
-fn string_set_similarity(a: &BTreeSet<(bool, String)>, b: &BTreeSet<(bool, String)>) -> f64 {
+/// O(n + m) Jaccard similarity between two sorted string literal sets.
+fn string_set_similarity(a: &[(bool, String)], b: &[(bool, String)]) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 1.0;
     }
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
-    let inter = a.intersection(b).count() as f64;
-    let union = a.union(b).count() as f64;
-    if union == 0.0 {
+    let mut inter = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
         0.0
     } else {
-        (inter / union).clamp(0.0, 1.0)
+        (inter as f64 / union as f64).clamp(0.0, 1.0)
     }
 }
 
@@ -635,7 +767,6 @@ pub(crate) fn structural_similarity(
     b: &FunctionFeatures,
     idf: &IdfTable,
 ) -> f64 {
-    // Exact chunk-segmented RIP-masked byte equality (when semantically compatible).
     if exact_masked_equal(a, b) && !has_hard_semantic_conflict(a, b) {
         return 0.99;
     }
@@ -643,56 +774,47 @@ pub(crate) fn structural_similarity(
     let mut total_score = 0.0f64;
     let mut total_weight = 0.0f64;
 
-    // 1. Normalized mnemonic histogram (register-independent).
     let mnem_sim = cosine_u32(&a.mnemonic_hist, &b.mnemonic_hist);
     total_score += 0.26 * mnem_sim;
     total_weight += 0.26;
 
-    // 2. Mnemonic bigram sequence structure.
     if !a.mnemonic_bigrams.is_empty() || !b.mnemonic_bigrams.is_empty() {
         let bi_sim = cosine_u32(&a.mnemonic_bigrams, &b.mnemonic_bigrams);
         total_score += 0.18 * bi_sim;
         total_weight += 0.18;
     }
 
-    // 3. Size & instruction count ratio.
     let size_sim = 0.5 * ratio_sim(u64::from(a.size_bytes), u64::from(b.size_bytes))
         + 0.5 * ratio_sim(u64::from(a.insn_count), u64::from(b.insn_count));
     total_score += 0.14 * size_sim;
     total_weight += 0.14;
 
-    // 4. CFG / branch / call-profile counts.
     let cfg_sim = cfg_profile_similarity(a, b);
     total_score += 0.14 * cfg_sim;
     total_weight += 0.14;
 
-    // 5. `.xdata` unwind signature.
     let unw_sim = unwind_similarity(&a.unwind, &b.unwind);
     total_score += 0.12 * unw_sim;
     total_weight += 0.12;
 
-    // 6. IDF-weighted rare immediate / LEA constants (active whenever either has constants).
     if !a.constants.is_empty() || !b.constants.is_empty() {
         let c_sim = constant_idf_similarity(&a.constants, &b.constants, idf);
         total_score += 0.30 * c_sim;
         total_weight += 0.30;
     }
 
-    // 7. Import-call target multiset (active whenever either calls imports).
     if !a.imports.is_empty() || !b.imports.is_empty() {
         let imp_sim = cosine_u32(&a.imports, &b.imports);
         total_score += 0.25 * imp_sim;
         total_weight += 0.25;
     }
 
-    // 8. Referenced string literals (active whenever either references strings).
     if !a.strings.is_empty() || !b.strings.is_empty() {
         let str_sim = string_set_similarity(&a.strings, &b.strings);
         total_score += 0.30 * str_sim;
         total_weight += 0.30;
     }
 
-    // Penalize thunkness mismatch and slight mismatch for `.pdata` vs inferred-leaf status.
     let mut final_score = if total_weight > 0.0 {
         total_score / total_weight
     } else {

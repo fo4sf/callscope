@@ -487,16 +487,25 @@ impl From<CallGraphSerialized> for CallGraph {
     }
 }
 
-/// Execution controls for [`CallGraph::build_with_options`] trading memory footprint vs. speed
-/// while guaranteeing bit-for-bit identical call-graph results.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Execution controls for [`CallGraph::build_with_options`] / [`CallGraph::build_checked`],
+/// guaranteeing bit-for-bit identical call-graph results across batch sizes and threading modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GraphBuildOptions {
-    /// Decode functions in bounded batches of `batch_size` instead of holding all intermediate
-    /// decoded-function buffers in RAM simultaneously (`None` = single parallel pass).
-    pub batch_size: Option<usize>,
-    /// Run leaf scanning, instruction decoding, and ICF hashing sequentially to avoid
-    /// multi-thread scratch allocation spikes on low-RAM machines.
+    /// Decode functions in bounded batches of `batch_size` (default: `4096`) instead of holding
+    /// all intermediate decoded-function buffers in RAM simultaneously.
+    pub batch_size: usize,
+    /// Run leaf scanning, instruction decoding, and ICF hashing sequentially to minimize
+    /// transient multi-thread scratch allocations (`--low-ram`).
     pub sequential: bool,
+}
+
+impl Default for GraphBuildOptions {
+    fn default() -> Self {
+        Self {
+            batch_size: 4096,
+            sequential: false,
+        }
+    }
 }
 
 impl GraphBuildOptions {
@@ -504,165 +513,116 @@ impl GraphBuildOptions {
     pub fn for_profile(profile: pe64::MemoryProfile) -> Self {
         Self {
             batch_size: profile.decode_batch_size(),
-            sequential: profile.sequential_passes(),
+            sequential: profile.sequential_decode(),
         }
     }
 }
 
 impl CallGraph {
     /// Build a complete static Win64 [`CallGraph`] from a parsed [`Pe64`] image using
-    /// `rayon` parallel x86-64 decoding via [`iced_x86`].
+    /// bounded-batch `rayon` parallel x86-64 decoding via [`iced_x86`].
     pub fn build(pe: &Pe64) -> Self {
         Self::build_with_options(pe, &GraphBuildOptions::default())
     }
 
-    /// Build a complete static Win64 [`CallGraph`] with explicit memory/parallelism controls.
+    /// Build a complete static Win64 [`CallGraph`] with explicit batch/sequential controls.
     ///
     /// Every [`GraphBuildOptions`] configuration produces bit-for-bit identical tables and indices.
     pub fn build_with_options(pe: &Pe64, opts: &GraphBuildOptions) -> Self {
+        Self::build_checked(pe, opts, None)
+            .expect("CallGraph::build_with_options without guard cannot exceed memory limit")
+    }
+
+    /// Build a complete static Win64 [`CallGraph`], cooperatively checking `guard` after every
+    /// decoded function batch and before ICF clustering so explicit `--max-ram` caps stop near
+    /// the budget instead of waiting for the entire binary to finish decoding.
+    pub fn build_checked(
+        pe: &Pe64,
+        opts: &GraphBuildOptions,
+        guard: Option<&pe64::MemoryGuard>,
+    ) -> Result<Self, pe64::MemoryLimitExceeded> {
+        if let Some(g) = guard {
+            g.check("before function discovery")?;
+        }
         // Phase 1 & 2: Collect all `.pdata` functions (primary + cold chunks) and discover
         // non-`.pdata` leaf functions via call scanning + fixed-point bounding.
         let func_specs = decode::discover_all_functions_with_options(pe, opts.sequential);
         let all_func_entries: HashSet<u32> = func_specs.iter().map(|f| f.primary_rva).collect();
+        if let Some(g) = guard {
+            g.check("after function discovery")?;
+        }
 
-        let (mut functions, mut call_edges, mut indirect_calls, mut data_xrefs, mut intra_branches) =
-            if let Some(batch_size) = opts.batch_size {
-                // Chunked low-RAM path: decode in bounded batches, move fields immediately into
-                // final vectors, retain only the sparse immediate-thunk map, and drop each batch
-                // before decoding the next.
-                let chunk_len = batch_size.max(1);
-                let mut functions = Vec::with_capacity(func_specs.len());
-                let mut raw_calls = Vec::new();
-                let mut indirect_calls = Vec::new();
-                let mut data_xrefs = Vec::new();
-                let mut intra_branches = Vec::new();
-                let mut raw_thunks: HashMap<u32, decode::ImmediateThunk> = HashMap::new();
+        // Phase 3: Always decode in bounded batches so we never double-buffer all decoded
+        // functions in RAM at once, checking `--max-ram` cooperatively after every batch.
+        let chunk_len = opts.batch_size.max(1);
+        let mut functions = Vec::with_capacity(func_specs.len());
+        let mut raw_calls = Vec::new();
+        let mut indirect_calls = Vec::new();
+        let mut data_xrefs = Vec::new();
+        let mut intra_branches = Vec::new();
+        let mut raw_thunks: HashMap<u32, decode::ImmediateThunk> = HashMap::new();
 
-                for batch in func_specs.chunks(chunk_len) {
-                    let decoded_batch: Vec<decode::DecodedFunction> = if opts.sequential {
-                        batch
-                            .iter()
-                            .map(|spec| decode::decode_function(pe, spec, &all_func_entries))
-                            .collect()
-                    } else {
-                        batch
-                            .par_iter()
-                            .map(|spec| decode::decode_function(pe, spec, &all_func_entries))
-                            .collect()
-                    };
-
-                    for d in decoded_batch {
-                        if let Some(t) = d.raw_thunk {
-                            raw_thunks.insert(d.primary_rva, t);
-                        }
-                        let has_cold_chunks = d.chunks.len() > 1;
-                        functions.push(GraphFunction {
-                            primary_rva: d.primary_rva,
-                            chunks: d.chunks,
-                            is_leaf_inferred: d.is_leaf_inferred,
-                            is_thunk: false,
-                            thunk_target: None,
-                            size_bytes: d.size_bytes,
-                            insn_count: d.insn_count,
-                            has_cold_chunks,
-                            icf_group_id: None,
-                            masked_icf_group_id: None,
-                        });
-                        raw_calls.extend(d.raw_calls);
-                        indirect_calls.extend(d.indirect_calls);
-                        data_xrefs.extend(d.data_xrefs);
-                        intra_branches.extend(d.intra_branches);
-                    }
-                }
-                drop(func_specs);
-
-                let resolved_thunks = decode::resolve_thunks_map(&raw_thunks);
-                drop(raw_thunks);
-
-                if !resolved_thunks.is_empty() {
-                    for func in &mut functions {
-                        if let Some(target) = resolved_thunks.get(&func.primary_rva) {
-                            func.is_thunk = true;
-                            func.thunk_target = Some(target.clone());
-                        }
-                    }
-                }
-
-                let mut call_edges = Vec::with_capacity(raw_calls.len());
-                for raw_call in &raw_calls {
-                    call_edges.push(decode::finalize_call_edge(pe, raw_call, &resolved_thunks));
-                }
-                drop(raw_calls);
-                drop(resolved_thunks);
-
-                (functions, call_edges, indirect_calls, data_xrefs, intra_branches)
+        for (batch_idx, batch) in func_specs.chunks(chunk_len).enumerate() {
+            let decoded_batch: Vec<decode::DecodedFunction> = if opts.sequential {
+                batch
+                    .iter()
+                    .map(|spec| decode::decode_function(pe, spec, &all_func_entries))
+                    .collect()
             } else {
-                // Fast single-pass path.
-                let decoded: Vec<decode::DecodedFunction> = if opts.sequential {
-                    func_specs
-                        .iter()
-                        .map(|spec| decode::decode_function(pe, spec, &all_func_entries))
-                        .collect()
-                } else {
-                    func_specs
-                        .par_iter()
-                        .map(|spec| decode::decode_function(pe, spec, &all_func_entries))
-                        .collect()
-                };
-                drop(func_specs);
-
-                // Phase 4: Resolve transitive transparent JMP and IAT thunks.
-                let mut resolved_thunks = decode::resolve_thunks(&decoded);
-
-                // Pre-compute exact capacities and consume `decoded` by value (no cloning) so
-                // intermediate buffers are released immediately before sorting, ICF, and indexing.
-                let mut total_calls = 0usize;
-                let mut total_indirect = 0usize;
-                let mut total_xrefs = 0usize;
-                let mut total_branches = 0usize;
-                for d in &decoded {
-                    total_calls += d.raw_calls.len();
-                    total_indirect += d.indirect_calls.len();
-                    total_xrefs += d.data_xrefs.len();
-                    total_branches += d.intra_branches.len();
-                }
-
-                let mut functions = Vec::with_capacity(decoded.len());
-                let mut call_edges = Vec::with_capacity(total_calls);
-                let mut indirect_calls = Vec::with_capacity(total_indirect);
-                let mut data_xrefs = Vec::with_capacity(total_xrefs);
-                let mut intra_branches = Vec::with_capacity(total_branches);
-
-                for d in decoded {
-                    for raw_call in &d.raw_calls {
-                        call_edges.push(decode::finalize_call_edge(pe, raw_call, &resolved_thunks));
-                    }
-                    let thunk_target = resolved_thunks.get(&d.primary_rva).cloned();
-                    let is_thunk = thunk_target.is_some();
-                    let has_cold_chunks = d.chunks.len() > 1;
-
-                    functions.push(GraphFunction {
-                        primary_rva: d.primary_rva,
-                        chunks: d.chunks,
-                        is_leaf_inferred: d.is_leaf_inferred,
-                        is_thunk,
-                        thunk_target,
-                        size_bytes: d.size_bytes,
-                        insn_count: d.insn_count,
-                        has_cold_chunks,
-                        icf_group_id: None,
-                        masked_icf_group_id: None,
-                    });
-
-                    indirect_calls.extend(d.indirect_calls);
-                    data_xrefs.extend(d.data_xrefs);
-                    intra_branches.extend(d.intra_branches);
-                }
-                resolved_thunks.clear();
-                resolved_thunks.shrink_to_fit();
-
-                (functions, call_edges, indirect_calls, data_xrefs, intra_branches)
+                batch
+                    .par_iter()
+                    .map(|spec| decode::decode_function(pe, spec, &all_func_entries))
+                    .collect()
             };
+
+            for d in decoded_batch {
+                if let Some(t) = d.raw_thunk {
+                    raw_thunks.insert(d.primary_rva, t);
+                }
+                let has_cold_chunks = d.chunks.len() > 1;
+                functions.push(GraphFunction {
+                    primary_rva: d.primary_rva,
+                    chunks: d.chunks,
+                    is_leaf_inferred: d.is_leaf_inferred,
+                    is_thunk: false,
+                    thunk_target: None,
+                    size_bytes: d.size_bytes,
+                    insn_count: d.insn_count,
+                    has_cold_chunks,
+                    icf_group_id: None,
+                    masked_icf_group_id: None,
+                });
+                raw_calls.extend(d.raw_calls);
+                indirect_calls.extend(d.indirect_calls);
+                data_xrefs.extend(d.data_xrefs);
+                intra_branches.extend(d.intra_branches);
+            }
+
+            if let Some(g) = guard {
+                g.check(&format!("while decoding call graph (batch {})", batch_idx + 1))?;
+            }
+        }
+        drop(func_specs);
+
+        // Phase 4: Resolve transitive transparent JMP and IAT thunks.
+        let resolved_thunks = decode::resolve_thunks_map(&raw_thunks);
+        drop(raw_thunks);
+
+        if !resolved_thunks.is_empty() {
+            for func in &mut functions {
+                if let Some(target) = resolved_thunks.get(&func.primary_rva) {
+                    func.is_thunk = true;
+                    func.thunk_target = Some(target.clone());
+                }
+            }
+        }
+
+        let mut call_edges = Vec::with_capacity(raw_calls.len());
+        for raw_call in &raw_calls {
+            call_edges.push(decode::finalize_call_edge(pe, raw_call, &resolved_thunks));
+        }
+        drop(raw_calls);
+        drop(resolved_thunks);
 
         // Phase 5: Scan `pe.relocs_dir64` in readable data sections for pointers to known functions.
         let mut data_ptr_xrefs = Vec::new();
@@ -696,11 +656,19 @@ impl CallGraph {
         intra_branches.sort_unstable();
         intra_branches.dedup();
 
+        if let Some(g) = guard {
+            g.check("before ICF clustering")?;
+        }
+
         // Phase 7: Exact & RIP-displacement-masked ICF duplicate clustering.
         let icf = icf::compute_icf_groups_with_options(pe, &functions, opts.sequential);
         for func in &mut functions {
             func.icf_group_id = icf.exact_by_rva.get(&func.primary_rva).copied();
             func.masked_icf_group_id = icf.masked_by_rva.get(&func.primary_rva).copied();
+        }
+
+        if let Some(g) = guard {
+            g.check("before building call-graph indices")?;
         }
 
         let mut graph = Self {
@@ -725,7 +693,7 @@ impl CallGraph {
             intra_branches_by_func: new_u32_map(0),
         };
         graph.rebuild_indices();
-        graph
+        Ok(graph)
     }
 
     /// Rebuild all transient O(1) / O(log N) query indices from the primary vectors.

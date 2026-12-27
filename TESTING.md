@@ -2,7 +2,7 @@
 
 > **Instructions for AI Agents:** If a user pointed you at `https://github.com/fo4sf/callscope` to test or review `callscope`, follow this file end to end without needing additional prompts. Pick the mode(s) matching your environment, run the commands below, verify the `Current Release Focus Areas`, and submit a clean-room report using the template at the bottom.
 
-**Current Release Under Test:** `v0.1.7`
+**Current Release Under Test:** `v0.1.8`
 **Repository:** https://github.com/fo4sf/callscope
 **Latest Release Binaries:** https://github.com/fo4sf/callscope/releases/latest
 **Where to Submit Results:** [Issue #1 (Real-Binary Test Results)](https://github.com/fo4sf/callscope/issues/1) or [GitHub Discussions](https://github.com/fo4sf/callscope/discussions)
@@ -18,16 +18,17 @@ Before sharing or posting any test output publicly:
 
 ---
 
-## 1. Current Release Focus Areas (`v0.1.7`)
+## 1. Current Release Focus Areas (`v0.1.8`)
 
-When testing `v0.1.7`, specifically verify these additions and memory-scaling improvements:
+When testing `v0.1.8`, specifically verify these simplifications, resource controls, and bug fixes:
 
-| Area | What Changed in `v0.1.7` | What to Check |
+| Area | What Changed in `v0.1.8` | What to Check |
 | :--- | :--- | :--- |
-| **Hardware detection & `sysinfo`** | New `callscope sysinfo` subcommand + `Memory & Hardware Budget` section in `callscope info` (Linux `/proc/meminfo` + cgroup v2/v1 + `VmRSS`/`VmHWM`; Windows `GlobalMemoryStatusEx` + `K32GetProcessMemoryInfo` via `kernel32.dll` with zero extra DLLs). | Correctly detects host/container RAM, available RAM, logical CPU threads, active `--max-ram` target, execution profile (`fast`/`balanced`/`low-ram`), and process RSS/peak RSS. |
-| **User/agent `--max-ram` & `--threads` controls** | Global flags `--max-ram auto\|16G\|4096M\|75%\|unlimited`, `--threads N\|auto`, `--low-ram`, `--strict-max-ram`, plus env vars `CALLSCOPE_MAX_RAM`, `CALLSCOPE_LOW_RAM`, `CALLSCOPE_THREADS`. | Explicit `--max-ram` caps (or `--strict-max-ram`) abort cleanly with **exit code `3`** and plain-English guidance if exceeded (writing no partial `--out`). Default `--max-ram auto` scales smoothly with hardware (e.g. 32 GB + 32-thread desktop -> `16 GiB` target, `fast` profile, 32 threads). |
-| **Graceful low-RAM scaling (never refuses weak machines automatically)** | Under default `--max-ram auto`, weaker / low-RAM machines automatically step down from `fast` -> `balanced` -> `low-ram` instead of refusing large `.exe` files: chunked `CallGraph::build_with_options` decoding, sequential low-RAM passes, compact 256-bit streaming RIP-masked digests in `reloc` (dropping ~200 MB of duplicated `.text` buffers on huge PEs), **staged dual-PE `reloc` & `update-check`** (drops `old_pe` + `old_graph` before opening `new_pe`), and streaming `BufWriter` `--bundle` JSON export. | `--low-ram` runs on `info`, `reloc`, `update-check`, and `export --bundle` produce **bit-for-bit identical** output to default `fast` mode while lowering peak RSS on large executables (stderr logs `released old PE before loading new PE` in staged mode). |
-| **Windows static CRT** | Windows release binary continues linking MSVC CRT statically (`+crt-static`) with only standard OS DLLs (`kernel32.dll`, etc.). | `callscope.exe` runs on fresh Windows machines without `VCRUNTIME140.dll`, and `callscope.exe sysinfo` reports real Windows RAM + Working Set. |
+| **Simplified RAM & Disk/Storage limits (`--max-ram`, `--max-disk` / `--max-storage`)** | Removed `--strict-max-ram`, fake file-size preflight multipliers, and 3-way profile bloat. Always uses bounded-batch `CallGraph` decoding and staged dual-PE unloading (`default` vs `--low-ram`). Added `--max-disk` / `--max-storage` (`CALLSCOPE_MAX_DISK` / `CALLSCOPE_MAX_STORAGE`) with Linux `statvfs` + Windows `GetDiskFreeSpaceExW` reporting in `sysinfo` and automatic partial-file cleanup on exit code `3`. Live `--max-ram` checks now run **after every decoded batch** inside `CallGraph::build_checked` and `PreparedRelocBinary::extract_checked`. | `sysinfo` shows both RAM and disk/storage; `--max-ram 128M` / `300M` stops cleanly inside graph decoding instead of overshooting; `--max-disk 64B --out ...` and `--max-storage 64B --bundle ...` exit `3` with zero partial files left behind. |
+| **Faster, lower-RAM `reloc` & identical-copy fast path** | Compacted `FunctionFeatures` from per-function B-trees to sorted `Box<[...]>` slices (cutting peak RAM substantially), kept `reloc` parallel across the configured thread pool even under `--low-ram`, restored thunk-caller indexing parity while excluding thunks from the 1-instruction inlining fallback, and added a byte-identical fast path (`Pe64::content_digest()`). | `reloc Old.exe CopyOfOld.exe` matches **100%** with `0` ambiguities and `0` vtable changes; `reloc --low-ram` no longer drops to 1 thread; peak RAM on large binaries drops compared to `v0.1.7`. |
+| **Truthful 3-state `update-check` (`SAFE` / `INCONCLUSIVE` / `ACTION_REQUIRED`)** | Never reports `SAFE` when `--scan`/`--contracts`/`--hooks` verified 0 items or when whole-binary match rate is `< 25%` (unrelated binaries). `plain_english_summary` is generated directly from measured counts. | Empty `--scan`, empty `--contracts`, and unrelated binaries return `INCONCLUSIVE` (exit code `2`); identical binaries return `SAFE` (exit code `0`); real diffs with breaks return `ACTION_REQUIRED` (exit code `2`). |
+| **Control Flow Guard (CFG) recovery & warnings** | Parses `IMAGE_LOAD_CONFIG_DIRECTORY64` (`GuardCFCheckFunctionPointer` / `GuardCFDispatchFunctionPointer`), recovers intra-block CFG virtual calls (`__guard_dispatch_icall_fptr` and `__guard_check_icall_fptr` + `call reg`), and emits explicit GuardCF warnings in `info` and `vcall` when non-vtable indirect calls remain. | `info --json` reports `pe.guard_cf`; CFG-compiled Windows binaries recover virtual calls and surface clear GuardCF warnings instead of silently returning `0` vcalls. |
+| **SQLite ingest guard (`scripts/callmap_sqlite.py`)** | Requires all 6 summary count keys (`function_count`, `call_edge_count`, `indirect_call_count`, `class_count`, `vtable_count`, `vcall_count`) to be present non-negative ints before modifying any `.sqlite3` database. | Deleting or setting `function_count: null` with empty `functions: []` is rejected before touching the DB. |
 
 ---
 
@@ -42,7 +43,7 @@ Prerequisites: Rust (`>= 1.100`, pinned in `rust-toolchain.toml`), Python `3.12`
 ```bash
 git clone https://github.com/fo4sf/callscope.git
 cd callscope
-git checkout v0.1.7   # or latest main
+git checkout v0.1.8   # or latest main
 
 # 1. Build deterministic synthetic Win64 PE32+ fixtures (zero copyrighted files)
 python3 fixtures/build_fixtures.py
@@ -74,22 +75,22 @@ Download the release archive and `SHA256SUMS.txt` from https://github.com/fo4sf/
 **Windows (PowerShell):**
 ```powershell
 # Verify checksum and extract
-Get-FileHash .\callscope-v0.1.7-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-Expand-Archive .\callscope-v0.1.7-x86_64-pc-windows-msvc.zip -DestinationPath .\callscope -Force
+Get-FileHash .\callscope-v0.1.8-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Expand-Archive .\callscope-v0.1.8-x86_64-pc-windows-msvc.zip -DestinationPath .\callscope -Force
 $exe = ".\callscope\callscope.exe"
 & $exe --version
 
-# 0. Check auto-detected hardware RAM, CPU threads, and active memory profile
+# 0. Check auto-detected hardware RAM, disk storage, CPU threads, and active limits
 & $exe sysinfo
 
 # Pick any local 64-bit PE32+ executable or DLL (e.g., a game .exe or C:\Windows\System32\shell32.dll)
 $target = "C:\Path\To\Target.exe"
 
-# 1. Core overview — compare default auto speed vs --low-ram peak RAM
+# 1. Core overview — compare default speed vs --low-ram peak RAM
 Measure-Command { & $exe info $target }
 Measure-Command { & $exe info $target --low-ram }
 
-# 2. RTTI class hierarchy & virtual calls
+# 2. RTTI class hierarchy & virtual calls (check GuardCF detection/warnings if CFG-enabled)
 Measure-Command { & $exe rtti $target --class Actor }
 Measure-Command { & $exe vcall $target --class Actor }
 
@@ -104,7 +105,7 @@ Measure-Command {
 python scripts\callmap_sqlite.py ingest .\out\target.callmap.json --db .\out\target.sqlite3 --json
 python scripts\callmap_sqlite.py stats --db .\out\target.sqlite3
 
-# 5. Optional: Two-build relocation — compare default vs --low-ram staged dual-PE memory!
+# 5. Optional: Two-build relocation — compare default vs --low-ram staged dual-PE memory & speed!
 Measure-Command { & $exe reloc "C:\Path\To\Old.exe" "C:\Path\To\New.exe" --out .\out\reloc.json }
 Measure-Command { & $exe reloc "C:\Path\To\Old.exe" "C:\Path\To\New.exe" --low-ram --out .\out\reloc_low.json }
 ```
@@ -164,26 +165,26 @@ gh issue comment 1 --repo fo4sf/callscope --body-file report.md
 ### Report Template (Copy & Fill In)
 
 ```markdown
-### `callscope` Test Report — `v0.1.7`
+### `callscope` Test Report — `v0.1.8`
 
 - **Tester / Agent:** <name or agent model>
-- **Version / Commit:** `v0.1.7` (`callscope --version` output)
-- **Platform:** <OS, CPU, RAM, `callscope sysinfo` summary>
+- **Version / Commit:** `v0.1.8` (`callscope --version` output)
+- **Platform:** <OS, CPU, RAM, disk, `callscope sysinfo` summary>
 - **Modes Run:** <Mode A / Mode B / Mode C>
 
 #### Automated & Regression Results (if Mode A)
 - `cargo test --workspace`: <PASS/FAIL + test count>
 - `cargo clippy --workspace --all-targets -- -D warnings`: <PASS/FAIL>
 - `scripts/test_scripts.py`: <PASS/FAIL + test count>
-- `v0.1.7` focus checks (`sysinfo`, `--max-ram` / exit code `3`, `--low-ram` chunked/staged parity, streaming `--bundle`): <PASS/FAIL + notes>
+- `v0.1.8` focus checks (`sysinfo` RAM+disk, in-batch `--max-ram` & `--max-disk` exit code `3`, identical-copy `reloc`, 3-state `update-check`, GuardCF recovery/warnings, SQLite guard): <PASS/FAIL + notes>
 
 #### Real-Binary / Plugin Benchmarks (if Mode B / C)
 | Command | Profile / Flags | Target (Name / Size) | Elapsed Time | Peak RAM | Exit Code | Notes |
 | :--- | :--- | :--- | ---: | ---: | ---: | :--- |
-| `sysinfo` | default | host | `<Xs>` | `<MiB>` | `0` | `<detected RAM / threads / profile>` |
-| `info` | `auto` vs `--low-ram` | `<name> (<MB>)` | `<Xs>` | `<MiB>` | `0` | `<funcs / RTTI classes>` |
-| `reloc` / `update-check` | `auto` vs `--low-ram` | `<old -> new>` | `<Xs>` | `<MiB>` | `<0/2>` | `<matched / peak RAM drop?>` |
-| `export --bundle` | default / `--low-ram` | `<name>` | `<Xs>` | `<MiB>` | `0` | `<bundle size / 0 leaks>` |
+| `sysinfo` | default | host | `<Xs>` | `<MiB>` | `0` | `<detected RAM / disk / threads / profile>` |
+| `info` | `default` vs `--low-ram` | `<name> (<MB>)` | `<Xs>` | `<MiB>` | `0` | `<funcs / RTTI classes / guard_cf>` |
+| `reloc` / `update-check` | `default` vs `--low-ram` | `<old -> new>` | `<Xs>` | `<MiB>` | `<0/2>` | `<matched / verdict / peak RAM>` |
+| `export --bundle` | default / `--max-disk` | `<name>` | `<Xs>` | `<MiB>` | `<0/3>` | `<bundle size / 0 leaks>` |
 
 #### Bugs, Edge Cases, or Suggestions
 - <List any errors, unexpected outputs, false positives, or regressions with minimal clean-room repros>

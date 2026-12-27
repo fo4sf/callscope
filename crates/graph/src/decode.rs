@@ -622,28 +622,148 @@ fn find_nearby_store(
     None
 }
 
+/// Canonical 64-bit GPR parent for simple CFG register tracking.
+fn cfg_gpr64(reg: Register) -> Option<Register> {
+    if !reg.is_gpr() {
+        return None;
+    }
+    Some(reg.full_register())
+}
+
+/// For binaries built with Control Flow Guard (`IMAGE_DLLCHARACTERISTICS_GUARD_CF`), trace
+/// `target_reg` backwards within the current basic block (up to 16 instructions) to recover a
+/// preceding `mov target_reg, [vtable_reg + slot_offset]` load (`slot_offset >= 0`, 8-byte aligned).
+///
+/// Handles both MSVC `/guard:cf` dispatch forms:
+/// 1. `mov rax, [vtable + off]; call/jmp [rip + __guard_dispatch_icall_fptr]`
+/// 2. `mov rbx, [vtable + off]; mov rcx, rbx; call [rip + __guard_check_icall_fptr]; call rbx`
+fn recover_cfg_vtable_slot(
+    pe: &Pe64,
+    insns: &[Instruction],
+    call_idx: usize,
+    initial_reg: Register,
+) -> Option<(Register, i64)> {
+    let mut tracked = cfg_gpr64(initial_reg)?;
+    let start = call_idx.saturating_sub(16);
+    for prev in insns[start..call_idx].iter().rev() {
+        match prev.flow_control() {
+            FlowControl::Next => {}
+            FlowControl::IndirectCall => {
+                // `__guard_check_icall_fptr` preserves non-volatile & target registers.
+                if prev.op_kind(0) == OpKind::Memory && prev.is_ip_rel_memory_operand() {
+                    let target = pe.va_to_rva(prev.ip_rel_memory_address());
+                    if target.is_some() && target == pe.guard_cf_check_fptr_rva {
+                        continue;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+
+        if prev.mnemonic() == Mnemonic::Mov && prev.op_count() >= 2 && prev.op_kind(0) == OpKind::Register {
+            let Some(dst) = cfg_gpr64(prev.op_register(0)) else {
+                continue;
+            };
+            if dst != tracked {
+                continue;
+            }
+            match prev.op_kind(1) {
+                OpKind::Register => {
+                    tracked = cfg_gpr64(prev.op_register(1))?;
+                    continue;
+                }
+                OpKind::Memory => {
+                    if prev.is_ip_rel_memory_operand() {
+                        return None;
+                    }
+                    let base = prev.memory_base();
+                    let index = prev.memory_index();
+                    let disp = prev.memory_displacement64() as i64;
+                    if base != Register::None
+                        && base != Register::RSP
+                        && base != Register::ESP
+                        && index == Register::None
+                        && disp >= 0
+                        && disp % 8 == 0
+                    {
+                        return Some((base, disp));
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+
+        // Stop if another instruction overwrites `tracked`.
+        if prev.op_count() >= 1
+            && prev.op_kind(0) == OpKind::Register
+            && cfg_gpr64(prev.op_register(0)) == Some(tracked)
+            && !matches!(prev.mnemonic(), Mnemonic::Cmp | Mnemonic::Test)
+        {
+            return None;
+        }
+    }
+    None
+}
+
 /// Classify an indirect call or indirect jump instruction (excluding IAT calls/jumps,
 /// which are already emitted as resolved [`CallEdge`] entries).
 fn classify_indirect_site(
     pe: &Pe64,
     caller_rva: u32,
     site_rva: u32,
+    insns: &[Instruction],
+    insn_idx: usize,
     insn: &Instruction,
     is_tail: bool,
 ) -> IndirectCallSite {
     match insn.op_kind(0) {
-        OpKind::Register => IndirectCallSite {
-            caller_rva,
-            site_rva,
-            kind: IndirectKind::RegDirect,
-            base_reg: Some(register_name(insn.op_register(0))),
-            slot_offset: None,
-            rip_target: None,
-            is_tail,
-        },
+        OpKind::Register => {
+            let reg = insn.op_register(0);
+            if pe.has_guard_cf() {
+                if let Some((vtable_reg, slot_off)) =
+                    recover_cfg_vtable_slot(pe, insns, insn_idx, reg)
+                {
+                    return IndirectCallSite {
+                        caller_rva,
+                        site_rva,
+                        kind: IndirectKind::VtableSlot,
+                        base_reg: Some(register_name(vtable_reg)),
+                        slot_offset: Some(slot_off),
+                        rip_target: None,
+                        is_tail,
+                    };
+                }
+            }
+            IndirectCallSite {
+                caller_rva,
+                site_rva,
+                kind: IndirectKind::RegDirect,
+                base_reg: Some(register_name(reg)),
+                slot_offset: None,
+                rip_target: None,
+                is_tail,
+            }
+        }
         OpKind::Memory => {
             if insn.is_ip_rel_memory_operand() {
                 let rip_target = pe.va_to_rva(insn.ip_rel_memory_address());
+                if rip_target.is_some() && rip_target == pe.guard_cf_dispatch_fptr_rva {
+                    if let Some((vtable_reg, slot_off)) =
+                        recover_cfg_vtable_slot(pe, insns, insn_idx, Register::RAX)
+                    {
+                        return IndirectCallSite {
+                            caller_rva,
+                            site_rva,
+                            kind: IndirectKind::VtableSlot,
+                            base_reg: Some(register_name(vtable_reg)),
+                            slot_offset: Some(slot_off),
+                            rip_target,
+                            is_tail,
+                        };
+                    }
+                }
                 IndirectCallSite {
                     caller_rva,
                     site_rva,
@@ -813,10 +933,10 @@ pub(crate) fn decode_function(
                                 });
                                 continue;
                             }
-                            // Non-IAT RIP-relative indirect call/jump: record as RipMem indirect site
-                            // AND emit a DataRef xref to the global pointer slot.
+                            // Non-IAT RIP-relative indirect call/jump: record as RipMem or CFG
+                            // VtableSlot indirect site AND emit a DataRef xref to the pointer slot.
                             indirect_calls.push(classify_indirect_site(
-                                pe, caller_rva, site_rva, insn, is_tail,
+                                pe, caller_rva, site_rva, &insns, idx, insn, is_tail,
                             ));
                             data_xrefs.push(DataXref {
                                 func_rva: caller_rva,
@@ -832,7 +952,7 @@ pub(crate) fn decode_function(
                         }
                     }
                     indirect_calls.push(classify_indirect_site(
-                        pe, caller_rva, site_rva, insn, is_tail,
+                        pe, caller_rva, site_rva, &insns, idx, insn, is_tail,
                     ));
                 }
                 _ => {
@@ -905,15 +1025,6 @@ pub(crate) fn resolve_thunks_map(
     let ref_map: HashMap<u32, &ImmediateThunk> =
         raw_map.iter().map(|(&rva, t)| (rva, t)).collect();
     resolve_thunks_ref_map(&ref_map)
-}
-
-/// Resolve transitive chains of transparent JMP/IAT thunks with cycle protection.
-pub(crate) fn resolve_thunks(decoded: &[DecodedFunction]) -> HashMap<u32, ThunkTarget> {
-    let raw_map: HashMap<u32, &ImmediateThunk> = decoded
-        .iter()
-        .filter_map(|d| d.raw_thunk.as_ref().map(|t| (d.primary_rva, t)))
-        .collect();
-    resolve_thunks_ref_map(&raw_map)
 }
 
 fn resolve_thunks_ref_map(

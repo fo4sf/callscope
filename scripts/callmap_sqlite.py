@@ -537,17 +537,20 @@ def ingest_bundle(bundle_path: pathlib.Path, db_path: pathlib.Path) -> dict[str,
         ("rtti_summary", rtti_summary, "vcall_count", vcall_resolutions_raw),
     )
     for summary_name, summary_obj, count_key, items in count_checks:
-        if count_key in summary_obj and summary_obj[count_key] is not None:
-            declared = summary_obj[count_key]
-            if not isinstance(declared, int) or isinstance(declared, bool) or declared < 0:
-                raise ValueError(
-                    f"invalid callmap.v1 bundle: {summary_name}.{count_key} must be a non-negative integer"
-                )
-            if len(items) != declared:
-                raise ValueError(
-                    f"inconsistent callmap.v1 bundle: {summary_name}.{count_key}={declared} "
-                    f"but list contains {len(items)} item(s)"
-                )
+        if count_key not in summary_obj or summary_obj[count_key] is None:
+            raise ValueError(
+                f"invalid callmap.v1 bundle: missing required summary count `{summary_name}.{count_key}`"
+            )
+        declared = summary_obj[count_key]
+        if not isinstance(declared, int) or isinstance(declared, bool) or declared < 0:
+            raise ValueError(
+                f"invalid callmap.v1 bundle: {summary_name}.{count_key} must be a non-negative integer"
+            )
+        if len(items) != declared:
+            raise ValueError(
+                f"inconsistent callmap.v1 bundle: {summary_name}.{count_key}={declared} "
+                f"but list contains {len(items)} item(s)"
+            )
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(

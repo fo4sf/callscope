@@ -1764,8 +1764,8 @@ void install() {
 }
 
 #[test]
-fn e2e_sysinfo_max_ram_low_ram_scaling_and_strict_enforcement() {
-    let dir = temp_dir("memory_scaling");
+fn e2e_sysinfo_memory_and_storage_limits() {
+    let dir = temp_dir("memory_storage");
     let manifest = load_manifest();
     let v1 = fixture("fixture_v1.dll");
     let v2 = fixture("fixture_v2.dll");
@@ -1786,7 +1786,7 @@ fn e2e_sysinfo_max_ram_low_ram_scaling_and_strict_enforcement() {
     let v1_s = v1.to_str().unwrap();
     let v2_s = v2.to_str().unwrap();
 
-    // 1. `sysinfo` human + JSON reports detected RAM, CPU threads, active budget, and profile.
+    // 1. `sysinfo` human + JSON reports detected RAM, disk storage, CPU threads, and active limits.
     let sys_txt = assert_ok(&run_cli(["sysinfo"]), "sysinfo human");
     assert!(sys_txt.contains("Plain-English Summary"));
     assert!(sys_txt.contains("Memory & Hardware Budget"));
@@ -1795,21 +1795,28 @@ fn e2e_sysinfo_max_ram_low_ram_scaling_and_strict_enforcement() {
     let sys_json = assert_json_ok(&run_cli(["sysinfo", "--json"]), "sysinfo json");
     assert_eq!(sys_json["schema"].as_str(), Some("callscope.sysinfo.v1"));
     assert_eq!(sys_json["memory"]["mode"].as_str(), Some("auto"));
+    assert_eq!(sys_json["memory"]["storage_mode"].as_str(), Some("unlimited"));
     assert!(
         sys_json["memory"]["system_total_bytes"].as_u64().unwrap_or(0) > 0,
         "system_total_bytes must be detected"
+    );
+    assert!(
+        sys_json["memory"]["storage_total_bytes"].as_u64().unwrap_or(0) > 0,
+        "storage_total_bytes must be detected"
     );
     assert!(
         sys_json["memory"]["cpu_threads"].as_u64().unwrap_or(0) >= 1,
         "cpu_threads must be >= 1"
     );
 
-    // 2. Explicit CLI overrides (`--max-ram 75% --threads 2 --low-ram`) and env var overrides.
+    // 2. Explicit CLI overrides (`--max-ram 75% --max-disk 512M --threads 2 --low-ram`) and env vars.
     let sys_override = assert_json_ok(
         &run_cli([
             "sysinfo",
             "--max-ram",
             "75%",
+            "--max-disk",
+            "512M",
             "--threads",
             "2",
             "--low-ram",
@@ -1818,47 +1825,67 @@ fn e2e_sysinfo_max_ram_low_ram_scaling_and_strict_enforcement() {
         "sysinfo override",
     );
     assert_eq!(sys_override["memory"]["mode"].as_str(), Some("75%"));
+    assert_eq!(sys_override["memory"]["storage_mode"].as_str(), Some("512.0 MiB"));
+    assert_eq!(
+        sys_override["memory"]["effective_storage_limit_bytes"].as_u64(),
+        Some(512 * 1024 * 1024)
+    );
     assert_eq!(sys_override["memory"]["profile"].as_str(), Some("low-ram"));
     assert_eq!(sys_override["memory"]["effective_threads"].as_u64(), Some(2));
+
+    let sys_storage_alias = assert_json_ok(
+        &run_cli(["sysinfo", "--max-storage", "256M", "--json"]),
+        "sysinfo --max-storage alias",
+    );
+    assert_eq!(
+        sys_storage_alias["memory"]["effective_storage_limit_bytes"].as_u64(),
+        Some(256 * 1024 * 1024)
+    );
 
     let env_out = Command::new(bin_path())
         .args(["sysinfo", "--json"])
         .env("CALLSCOPE_MAX_RAM", "50%")
+        .env("CALLSCOPE_MAX_STORAGE", "128M")
         .env("CALLSCOPE_LOW_RAM", "1")
         .env("CALLSCOPE_THREADS", "2")
         .output()
         .expect("spawn sysinfo with env vars");
     let sys_env = assert_json_ok(&env_out, "sysinfo env overrides");
     assert_eq!(sys_env["memory"]["mode"].as_str(), Some("50%"));
+    assert_eq!(
+        sys_env["memory"]["effective_storage_limit_bytes"].as_u64(),
+        Some(128 * 1024 * 1024)
+    );
     assert_eq!(sys_env["memory"]["profile"].as_str(), Some("low-ram"));
     assert_eq!(sys_env["memory"]["effective_threads"].as_u64(), Some(2));
 
-    // 3. `info` fast vs `--low-ram`: identical PE/graph/RTTI results, profile recorded accurately.
+    // 3. `info` default vs `--low-ram`: identical PE/graph/RTTI results, profile recorded accurately.
     let info_human = assert_ok(&run_cli(["info", v1_s]), "info human");
     assert!(info_human.contains("Memory & Hardware Budget"));
-    let info_fast = assert_json_ok(&run_cli(["info", v1_s, "--json"]), "info fast json");
+    let info_def = assert_json_ok(&run_cli(["info", v1_s, "--json"]), "info default json");
     let info_low_out = run_cli(["info", v1_s, "--low-ram", "--json"]);
     let info_low = assert_json_ok(&info_low_out, "info low-ram json");
     assert_eq!(info_low["memory"]["profile"].as_str(), Some("low-ram"));
-    assert_eq!(info_fast["pe"], info_low["pe"]);
-    assert_eq!(info_fast["graph"], info_low["graph"]);
-    assert_eq!(info_fast["rtti"], info_low["rtti"]);
+    assert_eq!(info_def["pe"], info_low["pe"]);
+    assert_eq!(info_def["graph"], info_low["graph"]);
+    assert_eq!(info_def["rtti"], info_low["rtti"]);
 
-    // 4. `reloc` fast vs `--low-ram`: staged drop of old PE produces bit-for-bit identical report!
-    let reloc_fast = assert_json_ok(&run_cli(["reloc", v1_s, v2_s, "--json"]), "reloc fast");
+    // 4. `reloc` default vs `--low-ram`: always-staged old-PE drop produces bit-for-bit identical report!
+    let reloc_def_out = run_cli(["reloc", v1_s, v2_s, "--json"]);
+    let reloc_def = assert_json_ok(&reloc_def_out, "reloc default");
     let reloc_low_out = run_cli(["reloc", v1_s, v2_s, "--low-ram", "--json"]);
     let reloc_low = assert_json_ok(&reloc_low_out, "reloc low-ram");
     assert_eq!(
-        reloc_fast, reloc_low,
-        "`reloc --low-ram` staged execution must produce identical output to fast mode"
+        reloc_def, reloc_low,
+        "`reloc --low-ram` staged execution must produce identical output to default mode"
     );
-    let reloc_low_stderr = String::from_utf8_lossy(&reloc_low_out.stderr);
+    let reloc_def_stderr = String::from_utf8_lossy(&reloc_def_out.stderr);
     assert!(
-        reloc_low_stderr.contains("released old PE before loading new PE"),
-        "expected staged old PE release log on stderr, got:\n{reloc_low_stderr}"
+        reloc_def_stderr.contains("released old PE before loading new PE"),
+        "expected always-staged old PE release log on stderr, got:\n{reloc_def_stderr}"
     );
 
-    // 5. `update-check` fast vs `--low-ram` (with both old + new addrlib + `--scan`): identical output!
+    // 5. `update-check` default vs `--low-ram` (with both old + new addrlib + `--scan`): identical output!
     let uc_scan_dir = dir.join("uc_plugins");
     let uc_plugin = uc_scan_dir.join("DemoPlugin").join("src");
     fs::create_dir_all(&uc_plugin).unwrap();
@@ -1870,7 +1897,7 @@ void init() { auto a = REL::ID(1003).offset(); auto b = REL::ID(1002).offset(); 
 "#,
     )
     .unwrap();
-    let uc_fast_out = run_cli([
+    let uc_def_out = run_cli([
         "update-check",
         v1_s,
         v2_s,
@@ -1896,22 +1923,22 @@ void init() { auto a = REL::ID(1003).offset(); auto b = REL::ID(1002).offset(); 
         "--json",
     ]);
     assert_eq!(
-        uc_fast_out.status.code(),
+        uc_def_out.status.code(),
         Some(2),
         "expected ACTION_REQUIRED exit code 2, stderr:\n{}",
-        String::from_utf8_lossy(&uc_fast_out.stderr)
+        String::from_utf8_lossy(&uc_def_out.stderr)
     );
-    assert_eq!(uc_fast_out.status.code(), uc_low_out.status.code());
-    let uc_fast: Value = serde_json::from_slice(&uc_fast_out.stdout).expect("uc_fast json");
+    assert_eq!(uc_def_out.status.code(), uc_low_out.status.code());
+    let uc_def: Value = serde_json::from_slice(&uc_def_out.stdout).expect("uc_def json");
     let uc_low: Value = serde_json::from_slice(&uc_low_out.stdout).expect("uc_low json");
     assert_eq!(
-        uc_fast, uc_low,
-        "`update-check --low-ram` staged execution must match fast mode identically"
+        uc_def, uc_low,
+        "`update-check --low-ram` staged execution must match default mode identically"
     );
-    let uc_low_stderr = String::from_utf8_lossy(&uc_low_out.stderr);
+    let uc_def_stderr = String::from_utf8_lossy(&uc_def_out.stderr);
     assert!(
-        uc_low_stderr.contains("released old PE before loading new PE"),
-        "expected staged old PE release log in update-check stderr, got:\n{uc_low_stderr}"
+        uc_def_stderr.contains("released old PE before loading new PE"),
+        "expected staged old PE release log in update-check stderr, got:\n{uc_def_stderr}"
     );
     // Whole-binary update-check with --old-addrlib (no --scan) must still flag inlines/vtable shifts.
     let uc_whole_out = run_cli([
@@ -1928,18 +1955,18 @@ void init() { auto a = REL::ID(1003).offset(); auto b = REL::ID(1002).offset(); 
     assert_eq!(uc_whole["verdict"].as_str(), Some("ACTION_REQUIRED"));
     assert_eq!(uc_whole["passed"].as_bool(), Some(false));
 
-    // 6. Streaming `--bundle` export under `--low-ram` matches fast export identically.
-    let bundle_fast = dir.join("fast.callmap.json");
+    // 6. Streaming `--bundle` export under `--low-ram` matches default export identically.
+    let bundle_def = dir.join("default.callmap.json");
     let bundle_low = dir.join("low.callmap.json");
     assert_ok(
         &run_cli([
             "export",
             v1_s,
             "--bundle",
-            bundle_fast.to_str().unwrap(),
+            bundle_def.to_str().unwrap(),
             "--json",
         ]),
-        "export bundle fast",
+        "export bundle default",
     );
     assert_ok(
         &run_cli([
@@ -1952,9 +1979,9 @@ void init() { auto a = REL::ID(1003).offset(); auto b = REL::ID(1002).offset(); 
         ]),
         "export bundle low-ram",
     );
-    let b_fast_raw = fs::read_to_string(&bundle_fast).unwrap();
+    let b_def_raw = fs::read_to_string(&bundle_def).unwrap();
     let b_low_raw = fs::read_to_string(&bundle_low).unwrap();
-    assert_eq!(b_fast_raw, b_low_raw, "streaming low-ram bundle JSON must match fast mode");
+    assert_eq!(b_def_raw, b_low_raw, "streaming low-ram bundle JSON must match default mode");
     let parsed_bundle = CallMapBundle::from_json(&b_low_raw).expect("valid streamed callmap.v1");
     assert_eq!(parsed_bundle.schema, CALLMAP_SCHEMA_V1);
 
@@ -1982,22 +2009,278 @@ void init() { auto a = REL::ID(1003).offset(); auto b = REL::ID(1002).offset(); 
         "no partial --out file should be written on memory limit abort"
     );
 
-    // 8. `--strict-max-ram` preflight exits cleanly with code 3 before loading.
-    let strict_out = run_cli([
+    // 8. Explicit `--max-disk 32B` on `--out` exits cleanly with code 3 and writes no partial file.
+    let disk_out_path = dir.join("disk_capped.json");
+    let disk_cap = run_cli([
         "info",
         v1_s,
-        "--max-ram",
-        "100B",
-        "--strict-max-ram",
+        "--json",
+        "--max-disk",
+        "32B",
+        "--out",
+        disk_out_path.to_str().unwrap(),
     ]);
     assert_eq!(
-        strict_out.status.code(),
+        disk_cap.status.code(),
         Some(3),
-        "--strict-max-ram preflight breach must exit with code 3"
+        "explicit --max-disk 32B breach must exit with code 3; stderr:\n{}",
+        String::from_utf8_lossy(&disk_cap.stderr)
+    );
+    let disk_err = String::from_utf8_lossy(&disk_cap.stderr);
+    assert!(
+        disk_err.contains("storage limit exceeded"),
+        "expected storage limit message, got:\n{disk_err}"
+    );
+    assert!(
+        !disk_out_path.exists(),
+        "no partial --out file should remain after --max-disk abort"
+    );
+
+    // 9. Explicit `--max-storage 64B` on streaming `--bundle` aborts with code 3 and deletes partial file.
+    let stream_bundle_path = dir.join("stream_capped.callmap.json");
+    let stream_cap = run_cli([
+        "export",
+        v1_s,
+        "--bundle",
+        stream_bundle_path.to_str().unwrap(),
+        "--max-storage",
+        "64B",
+    ]);
+    assert_eq!(
+        stream_cap.status.code(),
+        Some(3),
+        "explicit --max-storage 64B streaming bundle breach must exit with code 3; stderr:\n{}",
+        String::from_utf8_lossy(&stream_cap.stderr)
+    );
+    let stream_err = String::from_utf8_lossy(&stream_cap.stderr);
+    assert!(
+        stream_err.contains("storage limit exceeded"),
+        "expected storage limit message, got:\n{stream_err}"
+    );
+    assert!(
+        !stream_bundle_path.exists(),
+        "partial streaming bundle must be removed on --max-storage abort"
     );
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn e2e_v018_identical_reloc_update_check_inconclusive_and_guard_cf() {
+    let manifest = load_manifest();
+    let dir = temp_dir("v018_fixes");
+    let v1 = fixture("fixture_v1.dll");
+    let v2 = fixture("fixture_v2.dll");
+    let host = fixture("synthetic_host.dll");
+    let v1_lib = fixture("fixture_v1.versionlib.bin");
+    let v1_s = v1.to_str().unwrap();
+    let v2_s = v2.to_str().unwrap();
+    let host_s = host.to_str().unwrap();
+
+    // 1. Byte-identical `reloc` fast path: 100% matched, 0 ambiguous, 0 vtable diffs.
+    let v1_copy = dir.join("fixture_v1_copy.dll");
+    fs::copy(&v1, &v1_copy).unwrap();
+    let v1_copy_s = v1_copy.to_str().unwrap();
+    let id_reloc = assert_json_ok(
+        &run_cli(["reloc", v1_s, v1_copy_s, "--json"]),
+        "identical reloc json",
+    );
+    assert_eq!(
+        id_reloc["reloc"]["summary"]["matched_count"].as_u64(),
+        id_reloc["reloc"]["summary"]["old_function_count"].as_u64()
+    );
+    assert_eq!(id_reloc["reloc"]["summary"]["ambiguous_count"].as_u64(), Some(0));
+    assert_eq!(id_reloc["reloc"]["summary"]["unmatched_old_count"].as_u64(), Some(0));
+    assert_eq!(id_reloc["reloc"]["summary"]["unmatched_new_count"].as_u64(), Some(0));
+    assert_eq!(id_reloc["reloc"]["summary"]["vtable_shifted_slot_count"].as_u64(), Some(0));
+    assert_eq!(id_reloc["reloc"]["summary"]["vtable_inserted_slot_count"].as_u64(), Some(0));
+    assert_eq!(id_reloc["reloc"]["summary"]["vtable_removed_slot_count"].as_u64(), Some(0));
+    assert_eq!(id_reloc["reloc"]["summary"]["vtable_target_changed_count"].as_u64(), Some(0));
+    assert!(
+        id_reloc["reloc"]["vtable_diffs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["slots"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["status"].as_str() == Some("Unchanged"))),
+        "byte-identical binary must have zero vtables with slot changes"
+    );
+
+    // 2. Byte-identical whole-binary `update-check`: SAFE (exit 0).
+    let id_uc = assert_json_ok(
+        &run_cli(["update-check", v1_s, v1_copy_s, "--json"]),
+        "identical update-check json",
+    );
+    assert_eq!(id_uc["verdict"].as_str(), Some("SAFE"));
+    assert_eq!(id_uc["passed"].as_bool(), Some(true));
+    assert!(id_uc["plain_english_summary"]
+        .as_str()
+        .unwrap()
+        .contains("SAFE"));
+
+    // 3. `update-check` with empty `--scan` directory -> INCONCLUSIVE (exit 2), NEVER SAFE!
+    let empty_scan = dir.join("empty_scan");
+    fs::create_dir_all(&empty_scan).unwrap();
+    let empty_scan_out = run_cli([
+        "update-check",
+        v1_s,
+        v1_copy_s,
+        "--old-addrlib",
+        v1_lib.to_str().unwrap(),
+        "--scan",
+        empty_scan.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(empty_scan_out.status.code(), Some(2));
+    let empty_scan_json: Value = serde_json::from_slice(&empty_scan_out.stdout).unwrap();
+    assert_eq!(empty_scan_json["verdict"].as_str(), Some("INCONCLUSIVE"));
+    assert_eq!(empty_scan_json["passed"].as_bool(), Some(false));
+    assert!(empty_scan_json["plain_english_summary"]
+        .as_str()
+        .unwrap()
+        .contains("INCONCLUSIVE"));
+
+    // 4. `update-check` with empty `--contracts` manifest -> INCONCLUSIVE (exit 2).
+    let empty_contracts = dir.join("empty_contracts.json");
+    fs::write(
+        &empty_contracts,
+        r#"{"schema":"callscope.contracts.v1","functions":[],"classes":[]}"#,
+    )
+    .unwrap();
+    let empty_ct_out = run_cli([
+        "update-check",
+        v1_s,
+        v1_copy_s,
+        "--old-addrlib",
+        v1_lib.to_str().unwrap(),
+        "--contracts",
+        empty_contracts.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(empty_ct_out.status.code(), Some(2));
+    let empty_ct_json: Value = serde_json::from_slice(&empty_ct_out.stdout).unwrap();
+    assert_eq!(empty_ct_json["verdict"].as_str(), Some("INCONCLUSIVE"));
+    assert_eq!(empty_ct_json["passed"].as_bool(), Some(false));
+
+    // 5. `update-check` comparing unrelated binaries (`fixture_v1.dll` -> `synthetic_host.dll`)
+    //    must report INCONCLUSIVE (or ACTION_REQUIRED), NEVER SAFE!
+    let unrelated_out = run_cli(["update-check", v1_s, host_s, "--json"]);
+    assert_eq!(
+        unrelated_out.status.code(),
+        Some(2),
+        "unrelated binary pair must not return SAFE exit 0"
+    );
+    let unrelated_json: Value = serde_json::from_slice(&unrelated_out.stdout).unwrap();
+    assert_ne!(unrelated_json["verdict"].as_str(), Some("SAFE"));
+    assert_eq!(unrelated_json["passed"].as_bool(), Some(false));
+    assert!(!unrelated_json["plain_english_summary"]
+        .as_str()
+        .unwrap()
+        .starts_with("SAFE"));
+
+    // 6. Control Flow Guard binary: `info` & `vcall` surface `guard_cf: true`, emit explicit
+    //    GuardCF warnings when non-vtable indirect calls remain, and recover CFG virtual calls!
+    let mut cfg_bytes = fs::read(&v1).unwrap();
+    let e_lfanew = u32::from_le_bytes(cfg_bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    let opt = e_lfanew + 24;
+    let orig_chars = u16::from_le_bytes(cfg_bytes[opt + 70..opt + 72].try_into().unwrap());
+    cfg_bytes[opt + 70..opt + 72].copy_from_slice(&(orig_chars | 0x4000).to_le_bytes());
+    let image_base = u64::from_le_bytes(cfg_bytes[opt + 24..opt + 32].try_into().unwrap());
+    let num_sections = u16::from_le_bytes(cfg_bytes[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
+    let opt_size = u16::from_le_bytes(cfg_bytes[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+    let sec_base = opt + opt_size;
+    let mut data_raw = 0usize;
+    let mut text_raw = 0usize;
+    let mut text_rva = 0u32;
+    for i in 0..num_sections {
+        let off = sec_base + i * 40;
+        let name = std::str::from_utf8(&cfg_bytes[off..off + 8])
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        if name == ".data" {
+            cfg_bytes[off + 8..off + 12].copy_from_slice(&0x200u32.to_le_bytes());
+            data_raw = u32::from_le_bytes(cfg_bytes[off + 20..off + 24].try_into().unwrap()) as usize;
+        } else if name == ".text" {
+            text_rva = u32::from_le_bytes(cfg_bytes[off + 12..off + 16].try_into().unwrap());
+            text_raw = u32::from_le_bytes(cfg_bytes[off + 20..off + 24].try_into().unwrap()) as usize;
+        }
+    }
+    let load_cfg_dir_off = opt + 112 + 10 * 8;
+    cfg_bytes[load_cfg_dir_off..load_cfg_dir_off + 4].copy_from_slice(&0x2100u32.to_le_bytes());
+    cfg_bytes[load_cfg_dir_off + 4..load_cfg_dir_off + 8].copy_from_slice(&0x90u32.to_le_bytes());
+    let lc_raw = data_raw + 0x100;
+    let check_fptr_rva: u32 = 0x21c0;
+    let dispatch_fptr_rva: u32 = 0x21c8;
+    cfg_bytes[lc_raw..lc_raw + 4].copy_from_slice(&0x90u32.to_le_bytes());
+    cfg_bytes[lc_raw + 0x70..lc_raw + 0x78]
+        .copy_from_slice(&(image_base + u64::from(check_fptr_rva)).to_le_bytes());
+    cfg_bytes[lc_raw + 0x78..lc_raw + 0x80]
+        .copy_from_slice(&(image_base + u64::from(dispatch_fptr_rva)).to_le_bytes());
+
+    let fn_rva = manifest_rva(&manifest, "v1", "exports", "dispatch_local_leaf");
+    let make_leaf_rva = manifest_rva(&manifest, "v1", "exports", "make_leaf");
+    let fn_raw = text_raw + (fn_rva - text_rva) as usize;
+    let mut code = Vec::with_capacity(66);
+    code.push(0x56);
+    code.extend_from_slice(&[0x48, 0x83, 0xec, 0x20]);
+    let call_make_rel = (make_leaf_rva as i64 - (fn_rva + code.len() as u32 + 5) as i64) as i32;
+    code.push(0xe8);
+    code.extend_from_slice(&call_make_rel.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x89, 0xc6, 0x48, 0x89, 0xf1, 0x48, 0x8b, 0x11, 0x48, 0x8b, 0x42, 0x10]);
+    let dispatch_disp = (dispatch_fptr_rva as i64 - (fn_rva + code.len() as u32 + 6) as i64) as i32;
+    code.extend_from_slice(&[0xff, 0x15]);
+    code.extend_from_slice(&dispatch_disp.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x8b, 0x16, 0x48, 0x8b, 0x1a, 0x48, 0x89, 0xd9]);
+    let check_disp = (check_fptr_rva as i64 - (fn_rva + code.len() as u32 + 6) as i64) as i32;
+    code.extend_from_slice(&[0xff, 0x15]);
+    code.extend_from_slice(&check_disp.to_le_bytes());
+    code.extend_from_slice(&[0x48, 0x89, 0xf1, 0xff, 0xd3, 0x48, 0x83, 0xc4, 0x20, 0x5e, 0xc3]);
+    code.resize(66, 0x90);
+    cfg_bytes[fn_raw..fn_raw + 66].copy_from_slice(&code);
+
+    let cfg_dll = dir.join("fixture_v1_cfg.dll");
+    fs::write(&cfg_dll, &cfg_bytes).unwrap();
+    let cfg_s = cfg_dll.to_str().unwrap();
+
+    let cfg_info = assert_json_ok(&run_cli(["info", cfg_s, "--json"]), "cfg info json");
+    assert_eq!(cfg_info["pe"]["guard_cf"].as_bool(), Some(true));
+    assert!(
+        cfg_info["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("Control Flow Guard")),
+        "info must emit GuardCF warning when non-vtable indirect calls remain, got: {:?}",
+        cfg_info["warnings"]
+    );
+
+    let cfg_vcall = assert_json_ok(
+        &run_cli(["vcall", cfg_s, "--func", "dispatch_local_leaf", "--json"]),
+        "cfg vcall json",
+    );
+    assert_eq!(cfg_vcall["guard_cf"].as_bool(), Some(true));
+    assert_eq!(cfg_vcall["count"].as_u64(), Some(2));
+    assert!(
+        cfg_vcall["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("Control Flow Guard")),
+        "vcall must emit GuardCF warning"
+    );
+
+    // Sanity check `update-check` on `fixture_v1 -> fixture_v2` with no flags still reports ACTION_REQUIRED.
+    let v1_v2_uc = run_cli(["update-check", v1_s, v2_s, "--json"]);
+    assert_eq!(v1_v2_uc.status.code(), Some(2));
+    let v1_v2_json: Value = serde_json::from_slice(&v1_v2_uc.stdout).unwrap();
+    assert_eq!(v1_v2_json["verdict"].as_str(), Some("ACTION_REQUIRED"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
 
 

@@ -943,6 +943,26 @@ class TestCallmapSqlite(unittest.TestCase):
             self.assertIn("inconsistent callmap.v1 bundle", res.stderr, msg=label)
             self.assertEqual(self.db_path.read_bytes(), before_bytes, msg=f"{label} corrupted existing DB")
 
+        # Also verify missing or null summary counts (even paired with emptied lists) are rejected.
+        for label, mutate in [
+            (
+                "deleted_function_count_and_empty",
+                lambda b: (b.__setitem__("functions", []), b["graph_summary"].pop("function_count", None)),
+            ),
+            (
+                "null_function_count_and_empty",
+                lambda b: (b.__setitem__("functions", []), b["graph_summary"].__setitem__("function_count", None)),
+            ),
+        ]:
+            broken = json.loads(json.dumps(self.bundle))
+            mutate(broken)
+            bad_path = self.tmp_dir / f"{label}.json"
+            bad_path.write_text(json.dumps(broken), encoding="utf-8")
+            res = run_cli("callmap_sqlite.py", ["ingest", str(bad_path), "--db", str(self.db_path)])
+            self.assertNotEqual(res.returncode, 0, msg=f"{label} unexpectedly succeeded")
+            self.assertIn("missing required summary count", res.stderr, msg=label)
+            self.assertEqual(self.db_path.read_bytes(), before_bytes, msg=f"{label} corrupted existing DB")
+
     def test_multi_root_hierarchy_and_pure_stub_exclusion_in_sqlite(self) -> None:
         bundle = json.loads(json.dumps(self.bundle))
         # Add a pure-virtual stub slot at slot_index=3 targeting a new function 0x1600 (`pure_trap_stub`)

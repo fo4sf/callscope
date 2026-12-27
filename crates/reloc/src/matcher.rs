@@ -14,14 +14,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use graph::{CallGraph, CallKind, ThunkTarget};
 use indexmap::IndexMap;
-use pe64::Pe64;
+use pe64::{MemoryGuard, MemoryLimitExceeded, Pe64};
 use rayon::prelude::*;
 use rtti::RttiIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::features::{
-    exact_masked_equal, has_hard_semantic_conflict, new_u32_map, structural_similarity,
-    BinaryFeatures, FastU32Map, FunctionFeatures, IdfTable,
+    exact_masked_equal, has_hard_semantic_conflict, new_u32_map, slice_map_contains_key,
+    slice_map_get, slice_set_contains, structural_similarity, BinaryFeatures, FastU32Map,
+    FunctionFeatures, IdfTable,
 };
 use crate::vtable::{align_all_vtables, match_rtti_classes, VtableDiff, VtableSlotStatus};
 
@@ -65,8 +66,8 @@ pub struct RelocOptions {
     /// If `true`, emit concise wave-level progress lines to `stderr` (never `stdout`).
     #[serde(default)]
     pub progress: bool,
-    /// If `true`, run feature extraction and scoring passes sequentially to minimize transient
-    /// multi-thread memory spikes on low-RAM machines (identical results).
+    /// If `true`, use smaller extraction batch sizes to minimize transient memory spikes
+    /// while preserving parallel matching on the configured thread pool.
     #[serde(default)]
     pub low_ram: bool,
 }
@@ -91,8 +92,8 @@ impl Default for RelocOptions {
 /// Which matching wave established a function relocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum MatchWave {
-    /// Wave 1: exact high-confidence anchors (RTTI vtable/ctor, unique string, unique masked sig,
-    /// PE entry point, or optional symbol/export hints).
+    /// Wave 1: exact high-confidence anchors (identical binary, RTTI vtable/ctor, unique string,
+    /// unique masked sig, PE entry point, or optional symbol/export hints).
     ExactAnchor,
     /// Wave 2: structural mnemonic/CFG, `.xdata` unwind, import, and IDF-constant fingerprint.
     StructuralFingerprint,
@@ -103,6 +104,8 @@ pub enum MatchWave {
 /// Specific Wave 1 anchor source when `wave == MatchWave::ExactAnchor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AnchorKind {
+    /// Matched 1:1 because both PE images are byte-identical.
+    IdenticalBinary,
     /// Matched via caller-supplied symbol hint map.
     SymbolHint,
     /// Matched via unique PE export name (`use_export_names == true`).
@@ -359,6 +362,7 @@ impl MatchState {
 pub struct PreparedRelocBinary {
     image_base: u64,
     entry_point_rva: u32,
+    pe_content_digest: (u64, [u64; 4]),
     exports: Vec<(u32, String)>,
     thunks: FastU32Map<ThunkTarget>,
     features: BinaryFeatures,
@@ -371,20 +375,36 @@ impl PreparedRelocBinary {
     ///
     /// Takes ownership of `rtti` to avoid cloning it; `pe` and `graph` can be dropped
     /// immediately after this call returns.
-    pub fn extract(pe: &Pe64, graph: &CallGraph, rtti: RttiIndex, sequential: bool) -> Self {
+    pub fn extract(pe: &Pe64, graph: &CallGraph, rtti: RttiIndex, low_ram: bool) -> Self {
+        let batch_size = if low_ram { 1024 } else { 4096 };
+        Self::extract_checked(pe, graph, rtti, batch_size, None)
+            .expect("unchecked PreparedRelocBinary::extract cannot fail memory limit")
+    }
+
+    /// Extract a compact relocation snapshot in bounded parallel batches, cooperatively checking
+    /// `guard` after each feature batch when provided.
+    pub fn extract_checked(
+        pe: &Pe64,
+        graph: &CallGraph,
+        rtti: RttiIndex,
+        batch_size: usize,
+        guard: Option<&MemoryGuard>,
+    ) -> Result<Self, MemoryLimitExceeded> {
+        let pe_content_digest = pe.content_digest();
         let exports = collect_valid_exports(pe, graph);
         let thunks = collect_thunks(graph);
-        let features = BinaryFeatures::extract_with_options(pe, graph, sequential);
+        let features = BinaryFeatures::extract_checked(pe, graph, batch_size, guard)?;
         let relational = RelationalIndex::build(graph, &rtti);
-        Self {
+        Ok(Self {
             image_base: pe.image_base,
             entry_point_rva: pe.entry_point_rva,
+            pe_content_digest,
             exports,
             thunks,
             features,
             relational,
             rtti,
-        }
+        })
     }
 
     /// Borrow the retained [`RttiIndex`] (e.g. for staged [`crate::relocate_hooks_with_precomputed_old`]).
@@ -397,10 +417,16 @@ impl PreparedRelocBinary {
         self.features.ordered_rvas.len()
     }
 
+    /// Raw PE `(byte_len, 256-bit digest)` used to detect byte-identical inputs.
+    pub fn pe_content_digest(&self) -> (u64, [u64; 4]) {
+        self.pe_content_digest
+    }
+
     fn as_view(&self) -> PreparedRelocView<'_> {
         PreparedRelocView {
             image_base: self.image_base,
             entry_point_rva: self.entry_point_rva,
+            pe_content_digest: self.pe_content_digest,
             exports: &self.exports,
             thunks: &self.thunks,
             features: &self.features,
@@ -413,6 +439,7 @@ impl PreparedRelocBinary {
 struct PreparedRelocView<'a> {
     image_base: u64,
     entry_point_rva: u32,
+    pe_content_digest: (u64, [u64; 4]),
     exports: &'a [(u32, String)],
     thunks: &'a FastU32Map<ThunkTarget>,
     features: &'a BinaryFeatures,
@@ -474,27 +501,17 @@ pub fn relocate_binaries(
         );
     }
 
-    let (old_feats, new_feats, old_rel, new_rel) = if opts.low_ram {
-        let of = BinaryFeatures::extract_with_options(old_pe, old_graph, true);
-        let nf = BinaryFeatures::extract_with_options(new_pe, new_graph, true);
+    let batch_size = if opts.low_ram { 1024 } else { 4096 };
+    let old_digest = old_pe.content_digest();
+    let new_digest = new_pe.content_digest();
+
+    let (old_feats, new_feats, old_rel, new_rel) = {
+        let of = BinaryFeatures::extract_checked(old_pe, old_graph, batch_size, None)
+            .expect("unchecked feature extraction");
+        let nf = BinaryFeatures::extract_checked(new_pe, new_graph, batch_size, None)
+            .expect("unchecked feature extraction");
         let or = RelationalIndex::build(old_graph, old_rtti);
         let nr = RelationalIndex::build(new_graph, new_rtti);
-        (of, nf, or, nr)
-    } else {
-        let ((of, or), (nf, nr)) = rayon::join(
-            || {
-                (
-                    BinaryFeatures::extract(old_pe, old_graph),
-                    RelationalIndex::build(old_graph, old_rtti),
-                )
-            },
-            || {
-                (
-                    BinaryFeatures::extract(new_pe, new_graph),
-                    RelationalIndex::build(new_graph, new_rtti),
-                )
-            },
-        );
         (of, nf, or, nr)
     };
     let old_exports = collect_valid_exports(old_pe, old_graph);
@@ -512,6 +529,7 @@ pub fn relocate_binaries(
     let old_view = PreparedRelocView {
         image_base: old_pe.image_base,
         entry_point_rva: old_pe.entry_point_rva,
+        pe_content_digest: old_digest,
         exports: &old_exports,
         thunks: &old_thunks,
         features: &old_feats,
@@ -521,6 +539,7 @@ pub fn relocate_binaries(
     let new_view = PreparedRelocView {
         image_base: new_pe.image_base,
         entry_point_rva: new_pe.entry_point_rva,
+        pe_content_digest: new_digest,
         exports: &new_exports,
         thunks: &new_thunks,
         features: &new_feats,
@@ -529,6 +548,107 @@ pub fn relocate_binaries(
     };
 
     relocate_views(&old_view, &new_view, opts)
+}
+
+fn relocate_identical_views(
+    old: &PreparedRelocView<'_>,
+    new: &PreparedRelocView<'_>,
+    opts: &RelocOptions,
+) -> RelocReport {
+    let old_feats = old.features;
+    let mut matches = Vec::with_capacity(old_feats.ordered_rvas.len());
+    for &rva in &old_feats.ordered_rvas {
+        let sz = old_feats.get(rva).map_or(0, |f| f.size_bytes);
+        matches.push(FunctionMatch {
+            old_rva: rva,
+            new_rva: Some(rva),
+            status: RelocStatus::Matched {
+                new_rva: rva,
+                wave: MatchWave::ExactAnchor,
+                anchor: Some(AnchorKind::IdenticalBinary),
+            },
+            wave: Some(MatchWave::ExactAnchor),
+            confidence: 1.0,
+            old_size_bytes: sz,
+            new_size_bytes: Some(sz),
+            evidence: vec!["byte-identical PE image (exact 1:1 RVA match)".to_string()],
+        });
+    }
+
+    let mut vtable_diffs = Vec::new();
+    for old_vt in &old.rtti.vtables {
+        if let Some(new_vt) = new
+            .rtti
+            .vtables
+            .iter()
+            .find(|v| v.vtable_rva == old_vt.vtable_rva)
+        {
+            let slots = old_vt
+                .slots
+                .iter()
+                .enumerate()
+                .map(|(i, s)| crate::vtable::VtableSlotDiff {
+                    old_index: Some(i),
+                    new_index: Some(i),
+                    old_byte_offset: Some((i as u32).saturating_mul(8)),
+                    new_byte_offset: Some((i as u32).saturating_mul(8)),
+                    old_func_rva: Some(s.func_rva),
+                    new_func_rva: Some(s.func_rva),
+                    old_resolved_target_rva: Some(s.resolved_target_rva),
+                    new_resolved_target_rva: Some(s.resolved_target_rva),
+                    old_adjustor_delta: s.adjustor_delta,
+                    new_adjustor_delta: s.adjustor_delta,
+                    is_pure_stub: s.is_pure_stub,
+                    similarity: 1.0,
+                    status: VtableSlotStatus::Unchanged,
+                })
+                .collect();
+            vtable_diffs.push(VtableDiff {
+                class_name: old_vt.class_name.clone(),
+                mangled_class_name: old_vt.mangled_class_name.clone(),
+                subobject_offset: old_vt.subobject_offset,
+                new_subobject_offset: new_vt.subobject_offset,
+                is_primary: old_vt.is_primary,
+                base_subobject: old_vt.base_subobject.clone(),
+                old_vtable_rva: old_vt.vtable_rva,
+                new_vtable_rva: new_vt.vtable_rva,
+                old_col_rva: old_vt.col_rva,
+                new_col_rva: new_vt.col_rva,
+                old_slot_count: old_vt.slots.len(),
+                new_slot_count: new_vt.slots.len(),
+                slots,
+            });
+        }
+    }
+
+    let count = matches.len();
+    let summary = RelocSummary {
+        old_function_count: count,
+        new_function_count: count,
+        matched_count: count,
+        wave1_exact_count: count,
+        wave2_structural_count: 0,
+        wave3_propagation_count: 0,
+        inlined_count: 0,
+        ambiguous_count: 0,
+        unmatched_old_count: 0,
+        unmatched_new_count: 0,
+        vtable_diff_count: vtable_diffs.len(),
+        vtable_shifted_slot_count: 0,
+        vtable_inserted_slot_count: 0,
+        vtable_removed_slot_count: 0,
+        vtable_target_changed_count: 0,
+    };
+
+    RelocReport {
+        old_image_base: old.image_base,
+        new_image_base: new.image_base,
+        use_export_names: opts.use_export_names,
+        summary,
+        matches,
+        unmatched_new_functions: Vec::new(),
+        vtable_diffs,
+    }
 }
 
 fn relocate_views(
@@ -541,6 +661,22 @@ fn relocate_views(
     let new_feats = new.features;
     let old_rtti = old.rtti;
     let new_rtti = new.rtti;
+
+    // Fast path for byte-identical PE images (unless caller-supplied symbol hints differ):
+    // 100% 1:1 match with zero spurious ambiguities or vtable diffs.
+    if opts.old_symbol_hints == opts.new_symbol_hints
+        && old.pe_content_digest == new.pe_content_digest
+        && old_feats.ordered_rvas == new_feats.ordered_rvas
+    {
+        if opts.progress {
+            eprintln!(
+                "[reloc] byte-identical PE images detected ({} functions); matched 100% in {:.2}s",
+                old_feats.ordered_rvas.len(),
+                t_total.elapsed().as_secs_f64()
+            );
+        }
+        return relocate_identical_views(old, new, opts);
+    }
 
     let idf = IdfTable::build(old_feats, new_feats);
 
@@ -749,11 +885,10 @@ fn relocate_views(
             }
         };
 
-        let scored_unmatched: Vec<(u32, Vec<AmbiguousCandidate>)> = if opts.low_ram {
-            unmatched_old.iter().map(score_unmatched_one).collect()
-        } else {
-            unmatched_old.par_iter().map(score_unmatched_one).collect()
-        };
+        let scored_unmatched: Vec<(u32, Vec<AmbiguousCandidate>)> = unmatched_old
+            .par_iter()
+            .map(score_unmatched_one)
+            .collect();
 
         for (old_rva, cands) in scored_unmatched {
             for c in &cands {
@@ -1445,12 +1580,11 @@ fn wave2_structural_matching(
             }
         };
 
-        // Score candidates per unmatched old function (sequential in low-RAM mode).
-        let per_old: Vec<Wave2OldScore> = if opts.low_ram {
-            old_unmatched.iter().map(score_wave2_one).collect()
-        } else {
-            old_unmatched.par_iter().map(score_wave2_one).collect()
-        };
+        // Score candidates per unmatched old function across the active Rayon thread pool.
+        let per_old: Vec<Wave2OldScore> = old_unmatched
+            .par_iter()
+            .map(score_wave2_one)
+            .collect();
 
         // Compute reverse best & second-best per `new_rva`.
         let mut best_for_new: FastU32Map<(u32, f64, f64)> = new_u32_map(new_unmatched.len());
@@ -1539,10 +1673,10 @@ impl LargeBinaryCandidateIndex {
             if f.masked_len > 0 {
                 by_masked_hash.entry(f.masked_hash).or_default().push(rva);
             }
-            for &c in f.constants.keys() {
+            for &(c, _) in &f.constants {
                 by_constant.entry(c).or_default().push(rva);
             }
-            for imp in f.imports.keys() {
+            for (imp, _) in &f.imports {
                 by_import.entry(imp.clone()).or_default().push(rva);
             }
             for s in &f.strings {
@@ -1584,7 +1718,7 @@ impl LargeBinaryCandidateIndex {
             }
         }
 
-        for &c in of.constants.keys() {
+        for &(c, _) in &of.constants {
             if let Some(list) = self.by_constant.get(&c) {
                 if list.len() <= 64 {
                     for &rva in list {
@@ -1593,7 +1727,7 @@ impl LargeBinaryCandidateIndex {
                 }
             }
         }
-        for imp in of.imports.keys() {
+        for (imp, _) in &of.imports {
             if let Some(list) = self.by_import.get(imp) {
                 if list.len() <= 64 {
                     for &rva in list {
@@ -1698,6 +1832,15 @@ impl RelationalIndex {
                     .entry(edge.callee_rva)
                     .or_default()
                     .push((edge.caller_rva, edge.kind));
+                if edge.via_thunk
+                    && edge.raw_target_rva != edge.callee_rva
+                    && edge.caller_rva != edge.raw_target_rva
+                {
+                    callers
+                        .entry(edge.raw_target_rva)
+                        .or_default()
+                        .push((edge.caller_rva, edge.kind));
+                }
             }
         }
         for list in callees.values_mut() {
@@ -2015,11 +2158,8 @@ fn wave3_callgraph_propagation(
                 },
             )
         };
-        let new_neighbor_pairs: Vec<(u32, NeighborVecs)> = if opts.low_ram {
-            new_unmatched.iter().map(build_new_nv).collect()
-        } else {
-            new_unmatched.par_iter().map(build_new_nv).collect()
-        };
+        let new_neighbor_pairs: Vec<(u32, NeighborVecs)> =
+            new_unmatched.par_iter().map(build_new_nv).collect();
         let mut new_neighbors: FastU32Map<NeighborVecs> = new_u32_map(new_neighbor_pairs.len());
         for (rva, nv) in new_neighbor_pairs {
             new_neighbors.insert(rva, nv);
@@ -2314,11 +2454,10 @@ fn wave3_callgraph_propagation(
         };
 
         // Candidate generation & scoring across all unmatched old functions.
-        let per_old: Vec<Wave3OldScore> = if opts.low_ram {
-            old_unmatched.iter().filter_map(score_one_old).collect()
-        } else {
-            old_unmatched.par_iter().filter_map(score_one_old).collect()
-        };
+        let per_old: Vec<Wave3OldScore> = old_unmatched
+            .par_iter()
+            .filter_map(score_one_old)
+            .collect();
 
         // Aggregate reverse best & second-best per `new_rva`.
         let mut best_for_new: FastU32Map<(u32, f64, f64)> = new_u32_map(per_old.len());
@@ -2681,23 +2820,33 @@ fn detect_inlined_into_callers(
         // 2. Absorbed import calls.
         let absorbed_imports: Vec<&String> = of
             .imports
-            .keys()
-            .filter(|imp| !cf_old.imports.contains_key(*imp) && cf_new.imports.contains_key(*imp))
+            .iter()
+            .map(|(imp, _)| imp)
+            .filter(|imp| {
+                !slice_map_contains_key(&cf_old.imports, *imp)
+                    && slice_map_contains_key(&cf_new.imports, *imp)
+            })
             .collect();
 
         // 3. Absorbed string literals.
         let absorbed_strings: Vec<&(bool, String)> = of
             .strings
             .iter()
-            .filter(|s| !cf_old.strings.contains(*s) && cf_new.strings.contains(*s))
+            .filter(|s| {
+                !slice_set_contains(&cf_old.strings, *s) && slice_set_contains(&cf_new.strings, *s)
+            })
             .collect();
 
         // 4. Absorbed rare constants (IDF weighted).
         let absorbed_constants: Vec<(u64, f64)> = of
             .constants
-            .keys()
-            .filter(|c| !cf_old.constants.contains_key(*c) && cf_new.constants.contains_key(*c))
-            .map(|&c| (c, idf.weight(c)))
+            .iter()
+            .map(|&(c, _)| c)
+            .filter(|c| {
+                !slice_map_contains_key(&cf_old.constants, c)
+                    && slice_map_contains_key(&cf_new.constants, c)
+            })
+            .map(|c| (c, idf.weight(c)))
             .collect();
 
         // 5. Absorbed `CodeAddrTaken` targets.
@@ -2774,13 +2923,15 @@ fn detect_inlined_into_callers(
 
         // Fallback for pure small arithmetic leaf helpers with no callees/strings/rare constants:
         // check whether the caller grew AND absorbed most of `old_rva`'s non-prologue mnemonics.
-        if !has_semantic_absorption && size_grew && !of.mnemonic_hist.is_empty() {
+        // Skip transparent 1-instruction thunks (`is_thunk`) so adding an unrelated `jmp` to a
+        // caller does not falsely mark a jump stub as inlined.
+        if !has_semantic_absorption && size_grew && !of.is_thunk && !of.mnemonic_hist.is_empty() {
             let mut total_m = 0u32;
             let mut absorbed_m = 0u32;
-            for (&m, &cnt) in &of.mnemonic_hist {
+            for &(m, cnt) in &of.mnemonic_hist {
                 total_m += cnt;
-                let old_c = cf_old.mnemonic_hist.get(&m).copied().unwrap_or(0);
-                let new_c = cf_new.mnemonic_hist.get(&m).copied().unwrap_or(0);
+                let old_c = slice_map_get(&cf_old.mnemonic_hist, &m).unwrap_or(0);
+                let new_c = slice_map_get(&cf_new.mnemonic_hist, &m).unwrap_or(0);
                 let delta = new_c.saturating_sub(old_c);
                 absorbed_m += cnt.min(delta);
             }
@@ -2833,8 +2984,8 @@ mod large_index_tests {
             masked_len: size_bytes as usize,
             masked_hash,
             masked_digest: [masked_hash, masked_hash, masked_hash, masked_hash],
-            mnemonic_hist: BTreeMap::new(),
-            mnemonic_bigrams: BTreeMap::new(),
+            mnemonic_hist: Box::new([]),
+            mnemonic_bigrams: Box::new([]),
             intra_branch_count: 0,
             cond_branch_count: 0,
             basic_block_count: 1,
@@ -2844,9 +2995,9 @@ mod large_index_tests {
             vtable_call_count: 0,
             other_indirect_call_count: 0,
             unwind: UnwindSignature::default(),
-            imports: BTreeMap::new(),
-            strings: BTreeSet::new(),
-            constants: BTreeMap::new(),
+            imports: Box::new([]),
+            strings: Box::new([]),
+            constants: Box::new([]),
         }
     }
 
@@ -2903,7 +3054,7 @@ mod large_index_tests {
             let mut feat = dummy_feature(rva, 20 + (i % 40), 32, hash);
             // Bucket 50 functions per constant across 16 constants -> raw union would be 800.
             let bucket = u64::from(i / 50);
-            feat.constants.insert(0xA000 + bucket, 1);
+            feat.constants = Box::new([(0xA000 + bucket, 1)]);
             by_rva.insert(rva, feat);
             ordered_rvas.push(rva);
         }
@@ -2914,9 +3065,7 @@ mod large_index_tests {
         let index = LargeBinaryCandidateIndex::build(&ordered_rvas, &new_feats);
 
         let mut query = dummy_feature(0x9000, 20, 32, 0xDEAD_BEEF_CAFE_0001);
-        for bucket in 0..16u64 {
-            query.constants.insert(0xA000 + bucket, 1);
-        }
+        query.constants = (0..16u64).map(|b| (0xA000 + b, 1)).collect::<Vec<_>>().into_boxed_slice();
         let cands = index.candidates_for(&query);
         assert!(
             cands.len() <= LARGE_BINARY_MAX_CANDIDATES + 16,

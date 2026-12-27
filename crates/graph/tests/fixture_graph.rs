@@ -520,14 +520,14 @@ fn chunked_low_ram_callgraph_matches_fast_build_bit_for_bit() {
         let balanced = CallGraph::build_with_options(
             &pe,
             &graph::GraphBuildOptions {
-                batch_size: Some(4),
+                batch_size: 4,
                 sequential: false,
             },
         );
         let low_ram = CallGraph::build_with_options(
             &pe,
             &graph::GraphBuildOptions {
-                batch_size: Some(3),
+                batch_size: 3,
                 sequential: true,
             },
         );
@@ -555,6 +555,17 @@ fn chunked_low_ram_callgraph_matches_fast_build_bit_for_bit() {
             );
             assert_eq!(fast.summary(), other.summary(), "{key}/{label}: summary differs");
         }
+
+        // Verify in-batch cooperative memory check trips immediately on tiny explicit cap.
+        let tiny_guard = pe64::MemoryGuard::from_options(
+            pe64::MemoryLimitSpec::Bytes(1),
+            pe64::StorageLimitSpec::Unlimited,
+            None,
+            false,
+        );
+        let err = CallGraph::build_checked(&pe, &graph::GraphBuildOptions::default(), Some(&tiny_guard))
+            .unwrap_err();
+        assert_eq!(err.kind, pe64::ResourceKind::Memory);
     }
 }
 

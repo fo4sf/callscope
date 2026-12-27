@@ -26,7 +26,7 @@ use hookaudit::{
 };
 use pe64::{
     format_bytes, EhKind, MemoryBudgetSnapshot, MemoryGuard, MemoryLimitExceeded, MemoryProfile,
-    Pe64, PeSummary, SectionInfo, SymbolTable, UnwindInfo,
+    Pe64, PeSummary, ResourceWriteError, SectionInfo, SymbolTable, UnwindInfo,
 };
 use reloc::{
     precompute_old_hooks, relocate_binaries, relocate_hooks, relocate_hooks_with_precomputed_old,
@@ -103,7 +103,6 @@ pub struct AnalysisContext {
     pub rtti: RttiIndex,
     pub symbols: SymbolTable,
     pub addrlib: Option<AddrLib>,
-    pub profile: MemoryProfile,
 }
 
 impl AnalysisContext {
@@ -139,15 +138,11 @@ impl AnalysisContext {
         guard: &MemoryGuard,
         profile_override: Option<MemoryProfile>,
     ) -> Result<Self, CommandError> {
-        let detected_profile = guard.check_pe_file(
-            &format!("before loading PE `{}`", pe_path.display()),
-            pe_path,
-            2,
-        )?;
-        let profile = profile_override.unwrap_or(detected_profile);
-        if profile_override.is_none() && profile != MemoryProfile::Fast {
+        let profile = profile_override.unwrap_or_else(|| guard.select_profile());
+        guard.check(&format!("before loading PE `{}`", pe_path.display()))?;
+        if profile_override.is_none() && profile == MemoryProfile::LowRam {
             eprintln!(
-                "[memory] using `{profile}` profile for `{}` (chunked decode; trading speed for lower peak RAM)",
+                "[memory] using `low-ram` profile for `{}` (1024-fn sequential decode batches)",
                 pe_path.display()
             );
         }
@@ -156,7 +151,8 @@ impl AnalysisContext {
             .map_err(|e| format!("failed to load PE `{}`: {e}", pe_path.display()))?;
         guard.check(&format!("after loading PE `{}`", pe_path.display()))?;
 
-        let graph = CallGraph::build_with_options(&pe, &GraphBuildOptions::for_profile(profile));
+        let graph =
+            CallGraph::build_checked(&pe, &GraphBuildOptions::for_profile(profile), Some(guard))?;
         guard.check(&format!(
             "after building call graph for `{}`",
             pe_path.display()
@@ -191,7 +187,6 @@ impl AnalysisContext {
             rtti,
             symbols,
             addrlib,
-            profile,
         })
     }
 
@@ -563,44 +558,45 @@ fn to_pretty_json<T: Serialize>(value: &T) -> Result<String, String> {
         .map_err(|e| format!("failed to serialize JSON output: {e}"))
 }
 
-fn write_artifact_file(path: &Path, content: &str) -> Result<usize, String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!("failed to create directory `{}`: {e}", parent.display())
-            })?;
+fn map_write_err(err: ResourceWriteError) -> CommandError {
+    match err {
+        ResourceWriteError::Limit(lim) => CommandError::MemoryLimit(lim),
+        ResourceWriteError::Io { path, source } => {
+            CommandError::Message(format!("failed to write `{}`: {source}", path.display()))
         }
     }
-    fs::write(path, content)
-        .map_err(|e| format!("failed to write `{}`: {e}", path.display()))?;
+}
+
+fn write_artifact_file(
+    guard: &MemoryGuard,
+    path: &Path,
+    content: &str,
+) -> Result<usize, CommandError> {
+    guard
+        .write_file_checked(path, content.as_bytes())
+        .map_err(map_write_err)?;
     Ok(content.len())
 }
 
-fn write_bundle_json_streaming(path: &Path, bundle: &CallMapBundle) -> Result<usize, String> {
-    use std::io::{BufWriter, Write as _};
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!("failed to create directory `{}`: {e}", parent.display())
-            })?;
+fn write_bundle_json_streaming(
+    guard: &MemoryGuard,
+    path: &Path,
+    bundle: &CallMapBundle,
+) -> Result<usize, CommandError> {
+    let before = guard.disk_bytes_written();
+    let mut writer = guard.create_limited_writer(path).map_err(map_write_err)?;
+    if let Err(e) = bundle.write_json_pretty(&mut writer) {
+        if let Some(lim) = writer.take_limit_error() {
+            return Err(CommandError::MemoryLimit(lim));
         }
+        return Err(CommandError::Message(format!(
+            "failed to serialize callmap.v1 bundle to `{}`: {e}",
+            path.display()
+        )));
     }
-    let file = fs::File::create(path)
-        .map_err(|e| format!("failed to create `{}`: {e}", path.display()))?;
-    let mut writer = BufWriter::with_capacity(64 * 1024, file);
-    bundle
-        .write_json_pretty(&mut writer)
-        .map_err(|e| format!("failed to serialize callmap.v1 bundle to `{}`: {e}", path.display()))?;
-    writer
-        .flush()
-        .map_err(|e| format!("failed to flush `{}`: {e}", path.display()))?;
-    let bytes = fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+    writer.commit().map_err(map_write_err)?;
+    let bytes = guard.disk_bytes_written().saturating_sub(before) as usize;
     Ok(bytes)
-}
-
-fn pe_file_size(path: &Path) -> u64 {
-    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
 // ============================================================================
@@ -757,6 +753,22 @@ struct SysinfoOutput {
     memory: MemoryBudgetSnapshot,
 }
 
+fn guard_cf_vcall_warning(pe: &Pe64, graph_sum: &CallGraphSummary) -> Option<String> {
+    if !pe.has_guard_cf() {
+        return None;
+    }
+    let non_vtable = graph_sum
+        .indirect_call_count
+        .saturating_sub(graph_sum.vtable_slot_call_count);
+    if non_vtable == 0 {
+        return None;
+    }
+    Some(format!(
+        "Control Flow Guard (IMAGE_DLLCHARACTERISTICS_GUARD_CF) is enabled: {} indirect call(s) remain non-vtable ({} vtable slot call(s) recovered); CFG dispatch indirections beyond intra-block slot loads may undercount virtual calls",
+        non_vtable, graph_sum.vtable_slot_call_count
+    ))
+}
+
 fn render_memory_budget_section(out: &mut String, snap: &MemoryBudgetSnapshot) {
     write_section(out, "Memory & Hardware Budget");
     match (snap.system_total_bytes, snap.system_available_bytes) {
@@ -772,6 +784,16 @@ fn render_memory_budget_section(out: &mut String, snap: &MemoryBudgetSnapshot) {
     if let Some(cg) = snap.cgroup_limit_bytes {
         write_kv(out, "Container Limit", format_bytes(cg));
     }
+    match (snap.storage_total_bytes, snap.storage_available_bytes) {
+        (Some(tot), Some(avail)) => {
+            write_kv(
+                out,
+                "Disk Storage",
+                format!("{} free / {} total", format_bytes(avail), format_bytes(tot)),
+            );
+        }
+        _ => write_kv(out, "Disk Storage", "unavailable on this platform"),
+    }
     write_kv(
         out,
         "Active --max-ram",
@@ -779,15 +801,21 @@ fn render_memory_budget_section(out: &mut String, snap: &MemoryBudgetSnapshot) {
             "{} (mode: {}, enforcement: {})",
             snap.effective_limit_human,
             snap.mode,
-            if snap.strict {
-                "strict"
-            } else if snap.mode == "auto" {
-                "adaptive (auto-scales to low-ram instead of refusing)"
+            if snap.mode == "auto" {
+                "adaptive (auto-scales without refusing)"
             } else if snap.mode == "unlimited" {
                 "off"
             } else {
-                "live-rss cap"
+                "cooperative live-rss cap (exit 3)"
             }
+        ),
+    );
+    write_kv(
+        out,
+        "Active --max-disk",
+        format!(
+            "{} (mode: {})",
+            snap.effective_storage_limit_human, snap.storage_mode
         ),
     );
     write_kv(out, "Execution Profile", snap.profile.to_string());
@@ -810,15 +838,16 @@ fn render_memory_budget_section(out: &mut String, snap: &MemoryBudgetSnapshot) {
     }
 }
 
-fn format_guard_progress_line(
-    prefix: &str,
-    guard: &MemoryGuard,
-    profile: MemoryProfile,
-) -> String {
-    let snap = guard.snapshot_for_profile(profile);
+fn format_guard_progress_line(prefix: &str, guard: &MemoryGuard) -> String {
+    let snap = guard.snapshot();
+    let disk_note = if snap.storage_mode == "unlimited" {
+        String::new()
+    } else {
+        format!(", max-disk: {}", snap.effective_storage_limit_human)
+    };
     match (snap.system_total_bytes, snap.system_available_bytes) {
         (Some(tot), Some(avail)) => format!(
-            "[{prefix}] memory budget: {} (mode: {}, profile: {}, system {} total / {} avail, {} threads)",
+            "[{prefix}] budget: RAM {} (mode: {}, profile: {}, system {} total / {} avail, {} threads{disk_note})",
             snap.effective_limit_human,
             snap.mode,
             snap.profile,
@@ -827,7 +856,7 @@ fn format_guard_progress_line(
             snap.effective_threads
         ),
         _ => format!(
-            "[{prefix}] memory budget: {} (mode: {}, profile: {}, {} threads)",
+            "[{prefix}] budget: RAM {} (mode: {}, profile: {}, {} threads{disk_note})",
             snap.effective_limit_human, snap.mode, snap.profile, snap.effective_threads
         ),
     }
@@ -837,27 +866,43 @@ fn cmd_sysinfo(
     global: &GlobalOpts,
     guard: &MemoryGuard,
 ) -> Result<CommandOutcome, CommandError> {
-    let snap = guard.snapshot();
+    let probe_path = global
+        .out
+        .as_deref()
+        .unwrap_or_else(|| Path::new("."));
+    let snap = guard.snapshot_for_path(probe_path);
+    let disk_clause = match (snap.storage_available_bytes, snap.storage_total_bytes) {
+        (Some(avail), Some(tot)) => format!(
+            ", {} free / {} total disk storage",
+            format_bytes(avail),
+            format_bytes(tot)
+        ),
+        _ => String::new(),
+    };
     let plain_english_summary = match (snap.system_total_bytes, snap.system_available_bytes) {
         (Some(tot), Some(avail)) => format!(
-            "Detected {} of system RAM ({} available) and {} logical CPU thread(s). \
-             Active callscope memory target is {} (mode: {}, profile: {}), using {} worker thread(s). \
-             Large executables automatically step down to balanced/low-ram chunked & staged execution on tighter systems instead of being refused.",
+            "Detected {} of system RAM ({} available){disk_clause}, and {} logical CPU thread(s). \
+             Active limits: --max-ram {} (mode: {}, profile: {}), --max-disk {} (mode: {}), {} worker thread(s). \
+             Agents and users can override limits directly via --max-ram, --max-disk/--max-storage, --threads, and --low-ram.",
             format_bytes(tot),
             format_bytes(avail),
             snap.cpu_threads,
             snap.effective_limit_human,
             snap.mode,
             snap.profile,
+            snap.effective_storage_limit_human,
+            snap.storage_mode,
             snap.effective_threads,
         ),
         _ => format!(
-            "Detected {} logical CPU thread(s) (OS memory query unavailable). \
-             Active callscope memory target is {} (mode: {}, profile: {}), using {} worker thread(s).",
+            "Detected {} logical CPU thread(s){disk_clause} (OS memory query unavailable). \
+             Active limits: --max-ram {} (mode: {}, profile: {}), --max-disk {} (mode: {}), {} worker thread(s).",
             snap.cpu_threads,
             snap.effective_limit_human,
             snap.mode,
             snap.profile,
+            snap.effective_storage_limit_human,
+            snap.storage_mode,
             snap.effective_threads,
         ),
     };
@@ -882,7 +927,7 @@ fn cmd_sysinfo(
     write_kv(
         &mut out,
         "Override Flags",
-        "--max-ram auto|16G|4096M|75%|unlimited, --low-ram, --strict-max-ram, --threads N (or CALLSCOPE_MAX_RAM / CALLSCOPE_LOW_RAM / CALLSCOPE_THREADS)",
+        "--max-ram auto|16G|4096M|75%|unlimited, --max-disk/--max-storage unlimited|500M|2G|50%, --low-ram, --threads N (or CALLSCOPE_MAX_RAM / CALLSCOPE_MAX_DISK / CALLSCOPE_MAX_STORAGE / CALLSCOPE_LOW_RAM / CALLSCOPE_THREADS)",
     );
     Ok(CommandOutcome::ok(out))
 }
@@ -922,6 +967,9 @@ fn cmd_info(
 
     let max_exec_entropy = ctx.pe.max_exec_entropy();
     let mut warnings = ctx.pe.detect_packing_warnings();
+    if let Some(cfg_warn) = guard_cf_vcall_warning(&ctx.pe, &graph_sum) {
+        warnings.push(cfg_warn);
+    }
     let total_call_sites = graph_sum
         .call_edge_count
         .saturating_add(graph_sum.indirect_call_count);
@@ -937,7 +985,7 @@ fn cmd_info(
         eprintln!("warning: {w}");
     }
 
-    let memory = guard.snapshot_for_profile(ctx.profile);
+    let memory = guard.snapshot_for_path(global.out.as_deref().unwrap_or_else(|| Path::new(".")));
     let payload = InfoOutput {
         binary: args.pe.display().to_string(),
         pe: pe_sum.clone(),
@@ -971,6 +1019,9 @@ fn cmd_info(
     write_kv(&mut out, "Exports / Imports", format!("{} / {}", pe_sum.export_count, pe_sum.import_count));
     write_kv(&mut out, "DIR64 Relocs", pe_sum.reloc_dir64_count);
     write_kv(&mut out, "Strings", pe_sum.string_count);
+    if pe_sum.guard_cf {
+        write_kv(&mut out, "Control Flow Guard", "enabled (IMAGE_DLLCHARACTERISTICS_GUARD_CF)");
+    }
     write_kv(
         &mut out,
         ".pdata / Functions",
@@ -2585,6 +2636,9 @@ struct VcallOutput {
     slot_offset_filter: Option<u32>,
     func_filter: Option<u32>,
     class_filter: Option<String>,
+    guard_cf: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     vcalls: Vec<VcallResolution>,
 }
 
@@ -2723,11 +2777,19 @@ fn cmd_vcall(
         })
         .collect();
 
+    let mut warnings = Vec::new();
+    if let Some(w) = guard_cf_vcall_warning(&ctx.pe, &ctx.graph.summary()) {
+        eprintln!("warning: {w}");
+        warnings.push(w);
+    }
+
     let payload = VcallOutput {
         count: vcalls.len(),
         slot_offset_filter,
         func_filter,
         class_filter: args.class_pat.clone(),
+        guard_cf: ctx.pe.has_guard_cf(),
+        warnings,
         vcalls,
     };
 
@@ -2736,6 +2798,12 @@ fn cmd_vcall(
     }
 
     let mut out = String::new();
+    if !payload.warnings.is_empty() {
+        write_section(&mut out, &format!("Warnings ({})", payload.warnings.len()));
+        for w in &payload.warnings {
+            let _ = writeln!(out, "  ! {w}");
+        }
+    }
     write_section(
         &mut out,
         &format!("Resolved Virtual Call Sites ({})", payload.count),
@@ -3442,9 +3510,8 @@ fn cmd_reloc(
     global: &GlobalOpts,
     guard: &MemoryGuard,
 ) -> Result<CommandOutcome, CommandError> {
-    let combined_pe_bytes = pe_file_size(&args.old_pe).saturating_add(pe_file_size(&args.new_pe));
-    let profile = guard.select_profile(combined_pe_bytes);
-    eprintln!("{}", format_guard_progress_line("reloc", guard, profile));
+    let profile = guard.select_profile();
+    eprintln!("{}", format_guard_progress_line("reloc", guard));
 
     let mut old_global = global.clone();
     old_global.symbols.extend(args.old_symbols.iter().cloned());
@@ -3474,16 +3541,16 @@ fn cmd_reloc(
         symbols: args.new_symbols.clone(),
         addrlib: None,
         max_ram: global.max_ram,
+        max_disk: global.max_disk,
         low_ram: global.low_ram,
-        strict_max_ram: global.strict_max_ram,
         threads: global.threads,
         json: global.json,
         out: None,
     };
 
     // Precompute human-table labels for old functions only when human text output is requested,
-    // so staged mode can release `old_ctx` completely before loading `new_pe`.
-    let old_labels: BTreeMap<u32, String> = if !global.json && profile.staged_dual_pe() {
+    // so we can always release `old_ctx` completely before loading `new_pe`.
+    let old_labels: BTreeMap<u32, String> = if !global.json {
         old_ctx
             .graph
             .functions
@@ -3494,126 +3561,75 @@ fn cmd_reloc(
         BTreeMap::new()
     };
 
-    let (old_ctx_opt, new_ctx, reloc_report, hook_portfolio) = if profile.staged_dual_pe() {
-        let pre_hooks = match &hook_specs {
-            Some(specs) => precompute_old_hooks(&old_ctx.pe, &old_ctx.graph, &old_ctx.rtti, specs),
-            None => Vec::new(),
-        };
-        let t_prep = std::time::Instant::now();
-        let old_prepared = PreparedRelocBinary::extract(
-            &old_ctx.pe,
-            &old_ctx.graph,
-            old_ctx.rtti,
-            profile.sequential_passes(),
-        );
-        drop(old_ctx.pe);
-        drop(old_ctx.graph);
-        drop(old_ctx.symbols);
-        drop(old_ctx.addrlib);
-        eprintln!(
-            "[reloc] staged old PE snapshot ({} funcs) in {:.2}s; released old PE before loading new PE",
-            old_prepared.function_count(),
-            t_prep.elapsed().as_secs_f64()
-        );
-        guard.check("after staging old PE for reloc")?;
+    let pre_hooks = match &hook_specs {
+        Some(specs) => precompute_old_hooks(&old_ctx.pe, &old_ctx.graph, &old_ctx.rtti, specs),
+        None => Vec::new(),
+    };
+    let t_prep = std::time::Instant::now();
+    let old_prepared = PreparedRelocBinary::extract_checked(
+        &old_ctx.pe,
+        &old_ctx.graph,
+        old_ctx.rtti,
+        profile.decode_batch_size(),
+        Some(guard),
+    )?;
+    drop(old_ctx.pe);
+    drop(old_ctx.graph);
+    drop(old_ctx.symbols);
+    drop(old_ctx.addrlib);
+    eprintln!(
+        "[reloc] staged old PE snapshot ({} funcs) in {:.2}s; released old PE before loading new PE",
+        old_prepared.function_count(),
+        t_prep.elapsed().as_secs_f64()
+    );
+    guard.check("after staging old PE for reloc")?;
 
-        let t_new = std::time::Instant::now();
-        eprintln!("[reloc] loading new PE: {}...", args.new_pe.display());
-        let new_ctx = AnalysisContext::load_with_profile(
-            &args.new_pe,
-            &new_global,
-            false,
-            guard,
-            Some(profile),
-        )?;
-        eprintln!(
-            "[reloc] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
-            new_ctx.graph.functions.len(),
-            new_ctx.rtti.classes.len(),
-            t_new.elapsed().as_secs_f64()
-        );
+    let t_new = std::time::Instant::now();
+    eprintln!("[reloc] loading new PE: {}...", args.new_pe.display());
+    let new_ctx = AnalysisContext::load_with_profile(
+        &args.new_pe,
+        &new_global,
+        false,
+        guard,
+        Some(profile),
+    )?;
+    eprintln!(
+        "[reloc] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
+        new_ctx.graph.functions.len(),
+        new_ctx.rtti.classes.len(),
+        t_new.elapsed().as_secs_f64()
+    );
 
-        let new_prepared = PreparedRelocBinary::extract(
-            &new_ctx.pe,
-            &new_ctx.graph,
-            new_ctx.rtti.clone(),
-            profile.sequential_passes(),
-        );
-        let opts = RelocOptions {
-            use_export_names: args.use_exports,
-            old_symbol_hints,
-            new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
-            progress: true,
-            low_ram: profile.sequential_passes(),
-            ..RelocOptions::default()
-        };
-        let reloc_report = relocate_prepared(&old_prepared, &new_prepared, &opts);
-        drop(new_prepared);
-        guard.check("after staged relocation")?;
+    let new_prepared = PreparedRelocBinary::extract_checked(
+        &new_ctx.pe,
+        &new_ctx.graph,
+        new_ctx.rtti.clone(),
+        profile.decode_batch_size(),
+        Some(guard),
+    )?;
+    let opts = RelocOptions {
+        use_export_names: args.use_exports,
+        old_symbol_hints,
+        new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
+        progress: true,
+        low_ram: profile == MemoryProfile::LowRam,
+        ..RelocOptions::default()
+    };
+    let reloc_report = relocate_prepared(&old_prepared, &new_prepared, &opts);
+    drop(new_prepared);
+    guard.check("after relocation")?;
 
-        let hook_portfolio = hook_specs.as_ref().map(|specs| {
-            relocate_hooks_with_precomputed_old(
-                old_prepared.rtti(),
-                &pre_hooks,
-                &new_ctx.pe,
-                &new_ctx.graph,
-                &new_ctx.rtti,
-                &reloc_report,
-                specs,
-            )
-        });
-        (None, new_ctx, reloc_report, hook_portfolio)
-    } else {
-        let t_new = std::time::Instant::now();
-        eprintln!("[reloc] loading new PE: {}...", args.new_pe.display());
-        let new_ctx = AnalysisContext::load_with_profile(
-            &args.new_pe,
-            &new_global,
-            false,
-            guard,
-            Some(profile),
-        )?;
-        eprintln!(
-            "[reloc] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
-            new_ctx.graph.functions.len(),
-            new_ctx.rtti.classes.len(),
-            t_new.elapsed().as_secs_f64()
-        );
-
-        let opts = RelocOptions {
-            use_export_names: args.use_exports,
-            old_symbol_hints,
-            new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
-            progress: true,
-            low_ram: false,
-            ..RelocOptions::default()
-        };
-
-        let reloc_report = relocate_binaries(
-            &old_ctx.pe,
-            &old_ctx.graph,
-            &old_ctx.rtti,
+    let hook_portfolio = hook_specs.as_ref().map(|specs| {
+        relocate_hooks_with_precomputed_old(
+            old_prepared.rtti(),
+            &pre_hooks,
             &new_ctx.pe,
             &new_ctx.graph,
             &new_ctx.rtti,
-            &opts,
-        );
-        guard.check("after relocation")?;
-
-        let hook_portfolio = hook_specs.as_ref().map(|specs| {
-            relocate_hooks(
-                &old_ctx.pe,
-                &old_ctx.graph,
-                &old_ctx.rtti,
-                &new_ctx.pe,
-                &new_ctx.graph,
-                &new_ctx.rtti,
-                &reloc_report,
-                specs,
-            )
-        });
-        (Some(old_ctx), new_ctx, reloc_report, hook_portfolio)
-    };
+            &reloc_report,
+            specs,
+        )
+    });
 
     let payload = RelocCommandOutput {
         reloc: reloc_report,
@@ -3718,13 +3734,10 @@ fn cmd_reloc(
             Some(ns) => format!("{}->{}", m.old_size_bytes, ns),
             None => format!("{}->-", m.old_size_bytes),
         };
-        let old_label = match &old_ctx_opt {
-            Some(octx) => octx.label(m.old_rva),
-            None => old_labels
-                .get(&m.old_rva)
-                .cloned()
-                .unwrap_or_else(|| format!("sub_{:x}", m.old_rva)),
-        };
+        let old_label = old_labels
+            .get(&m.old_rva)
+            .cloned()
+            .unwrap_or_else(|| format!("sub_{:x}", m.old_rva));
         ftbl.push_row([
             fmt_rva(m.old_rva),
             old_label,
@@ -4390,11 +4403,10 @@ fn cmd_addrlib_check(
 
     let diff = match &args.diff {
         Some((new_pe_path, new_lib_path)) => {
-            guard.check_pe_file(
-                &format!("before loading diff PE `{}`", new_pe_path.display()),
-                new_pe_path,
-                2,
-            )?;
+            guard.check(&format!(
+                "before loading diff PE `{}`",
+                new_pe_path.display()
+            ))?;
             let new_pe = Pe64::open(new_pe_path).map_err(|e| {
                 format!("failed to load new PE `{}`: {e}", new_pe_path.display())
             })?;
@@ -4428,7 +4440,7 @@ fn cmd_addrlib_check(
                     .as_deref()
                     .unwrap_or("callscope::contracts");
                 let header = generate_cpp_guard_header(&manifest, &report, ns);
-                write_artifact_file(cpp_path, &header)?;
+                write_artifact_file(guard, cpp_path, &header)?;
                 cpp_out_written = Some(cpp_path.display().to_string());
             }
             Some(report)
@@ -4763,14 +4775,14 @@ fn cmd_scan_contracts(
             .manifest
             .to_json_pretty()
             .map_err(|e| format!("failed to serialize contract manifest: {e}"))?;
-        write_artifact_file(path, &json)?;
+        write_artifact_file(guard, path, &json)?;
         contracts_out_written = Some(path.display().to_string());
     }
 
     let mut hooks_out_written = None;
     if let Some(path) = &args.hooks_out {
         let json = to_pretty_json(&report.hook_portfolio)?;
-        write_artifact_file(path, &json)?;
+        write_artifact_file(guard, path, &json)?;
         hooks_out_written = Some(path.display().to_string());
     }
 
@@ -5029,14 +5041,13 @@ fn cmd_update_check(
         .unwrap_or("new.exe")
         .to_string();
 
-    let combined_pe_bytes = pe_file_size(&args.old_pe).saturating_add(pe_file_size(&args.new_pe));
-    let profile = guard.select_profile(combined_pe_bytes);
+    let profile = guard.select_profile();
     eprintln!(
         "{}",
-        format_guard_progress_line("update-check", guard, profile)
+        format_guard_progress_line("update-check", guard)
     );
 
-    // Load/scan plugin contracts first (lightweight source/JSON only) so staged mode can resolve
+    // Load/scan plugin contracts first (lightweight source/JSON only) so we can resolve
     // old contract RVAs and hook specs before dropping the old PE + CallGraph.
     let (manifest_opt, scan_report) = load_and_merge_contracts(
         args.contracts.as_deref(),
@@ -5076,7 +5087,7 @@ fn cmd_update_check(
         .as_ref()
         .map(|lib| OldAddrLibSnapshot::capture(&old_ctx.pe, lib));
 
-    // Resolve old contract RVAs and ICF flags before potentially dropping old_ctx.
+    // Resolve old contract RVAs and ICF flags before dropping old_ctx.
     let mut contract_old_rvas: Vec<Option<u32>> = Vec::new();
     let mut contract_old_is_icf: Vec<bool> = Vec::new();
     if let Some(manifest) = &manifest_opt {
@@ -5125,140 +5136,86 @@ fn cmd_update_check(
         symbols: args.new_symbols.clone(),
         addrlib: args.new_addrlib.clone(),
         max_ram: global.max_ram,
+        max_disk: global.max_disk,
         low_ram: global.low_ram,
-        strict_max_ram: global.strict_max_ram,
         threads: global.threads,
         json: global.json,
         out: None,
     };
 
-    let (new_ctx, reloc_report, hook_portfolio) = if profile.staged_dual_pe() {
-        // Staged Balanced / LowRam path: precompute old hook audits & compact relocation snapshot,
-        // then DROP `old_ctx` (`old_pe` + `old_graph`) completely before opening `new_pe`!
-        let pre_hooks = if hook_specs.is_empty() {
-            Vec::new()
-        } else {
-            precompute_old_hooks(&old_ctx.pe, &old_ctx.graph, &old_ctx.rtti, &hook_specs)
-        };
-        let t_prep = std::time::Instant::now();
-        let old_prepared = PreparedRelocBinary::extract(
-            &old_ctx.pe,
-            &old_ctx.graph,
-            old_ctx.rtti,
-            profile.sequential_passes(),
-        );
-        drop(old_ctx.pe);
-        drop(old_ctx.graph);
-        drop(old_ctx.symbols);
-        drop(old_ctx.addrlib);
-        eprintln!(
-            "[update-check] staged old PE snapshot ({} funcs) in {:.2}s; released old PE before loading new PE",
-            old_prepared.function_count(),
-            t_prep.elapsed().as_secs_f64()
-        );
-        guard.check("after staging old PE for update-check")?;
-
-        let t_new = std::time::Instant::now();
-        eprintln!("[update-check] loading new PE: {}...", args.new_pe.display());
-        let new_ctx = AnalysisContext::load_with_profile(
-            &args.new_pe,
-            &new_global,
-            false,
-            guard,
-            Some(profile),
-        )?;
-        eprintln!(
-            "[update-check] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
-            new_ctx.graph.functions.len(),
-            new_ctx.rtti.classes.len(),
-            t_new.elapsed().as_secs_f64()
-        );
-
-        let new_prepared = PreparedRelocBinary::extract(
-            &new_ctx.pe,
-            &new_ctx.graph,
-            new_ctx.rtti.clone(),
-            profile.sequential_passes(),
-        );
-        let reloc_opts = RelocOptions {
-            use_export_names: args.use_exports,
-            old_symbol_hints,
-            new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
-            progress: true,
-            low_ram: profile.sequential_passes(),
-            ..RelocOptions::default()
-        };
-        let reloc_report = relocate_prepared(&old_prepared, &new_prepared, &reloc_opts);
-        drop(new_prepared);
-        guard.check("after staged relocation in update-check")?;
-
-        let hook_portfolio = if !hook_specs.is_empty() {
-            Some(relocate_hooks_with_precomputed_old(
-                old_prepared.rtti(),
-                &pre_hooks,
-                &new_ctx.pe,
-                &new_ctx.graph,
-                &new_ctx.rtti,
-                &reloc_report,
-                &hook_specs,
-            ))
-        } else {
-            None
-        };
-        (new_ctx, reloc_report, hook_portfolio)
+    // Always stage compact old-PE relocation features and release old_pe + old_graph before
+    // opening new_pe from disk (parallel feature extraction, lower peak RAM in all modes).
+    let pre_hooks = if hook_specs.is_empty() {
+        Vec::new()
     } else {
-        // Fast path: full parallel feature extraction with both PEs resident.
-        let t_new = std::time::Instant::now();
-        eprintln!("[update-check] loading new PE: {}...", args.new_pe.display());
-        let new_ctx = AnalysisContext::load_with_profile(
-            &args.new_pe,
-            &new_global,
-            false,
-            guard,
-            Some(profile),
-        )?;
-        eprintln!(
-            "[update-check] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
-            new_ctx.graph.functions.len(),
-            new_ctx.rtti.classes.len(),
-            t_new.elapsed().as_secs_f64()
-        );
+        precompute_old_hooks(&old_ctx.pe, &old_ctx.graph, &old_ctx.rtti, &hook_specs)
+    };
+    let t_prep = std::time::Instant::now();
+    let old_prepared = PreparedRelocBinary::extract_checked(
+        &old_ctx.pe,
+        &old_ctx.graph,
+        old_ctx.rtti,
+        profile.decode_batch_size(),
+        Some(guard),
+    )?;
+    drop(old_ctx.pe);
+    drop(old_ctx.graph);
+    drop(old_ctx.symbols);
+    drop(old_ctx.addrlib);
+    eprintln!(
+        "[update-check] staged old PE snapshot ({} funcs) in {:.2}s; released old PE before loading new PE",
+        old_prepared.function_count(),
+        t_prep.elapsed().as_secs_f64()
+    );
+    guard.check("after staging old PE for update-check")?;
 
-        let reloc_opts = RelocOptions {
-            use_export_names: args.use_exports,
-            old_symbol_hints,
-            new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
-            progress: true,
-            low_ram: false,
-            ..RelocOptions::default()
-        };
-        let reloc_report = relocate_binaries(
-            &old_ctx.pe,
-            &old_ctx.graph,
-            &old_ctx.rtti,
+    let t_new = std::time::Instant::now();
+    eprintln!("[update-check] loading new PE: {}...", args.new_pe.display());
+    let new_ctx = AnalysisContext::load_with_profile(
+        &args.new_pe,
+        &new_global,
+        false,
+        guard,
+        Some(profile),
+    )?;
+    eprintln!(
+        "[update-check] new PE ready ({} funcs, {} RTTI classes) in {:.2}s",
+        new_ctx.graph.functions.len(),
+        new_ctx.rtti.classes.len(),
+        t_new.elapsed().as_secs_f64()
+    );
+
+    let new_prepared = PreparedRelocBinary::extract_checked(
+        &new_ctx.pe,
+        &new_ctx.graph,
+        new_ctx.rtti.clone(),
+        profile.decode_batch_size(),
+        Some(guard),
+    )?;
+    let reloc_opts = RelocOptions {
+        use_export_names: args.use_exports,
+        old_symbol_hints,
+        new_symbol_hints: collect_overlay_hints(&new_ctx.symbols),
+        progress: true,
+        low_ram: profile == MemoryProfile::LowRam,
+        ..RelocOptions::default()
+    };
+    let reloc_report = relocate_prepared(&old_prepared, &new_prepared, &reloc_opts);
+    drop(new_prepared);
+    guard.check("after relocation in update-check")?;
+
+    let hook_portfolio = if !hook_specs.is_empty() {
+        Some(relocate_hooks_with_precomputed_old(
+            old_prepared.rtti(),
+            &pre_hooks,
             &new_ctx.pe,
             &new_ctx.graph,
             &new_ctx.rtti,
-            &reloc_opts,
-        );
-        guard.check("after relocation in update-check")?;
-
-        let hook_portfolio = if !hook_specs.is_empty() {
-            Some(relocate_hooks(
-                &old_ctx.pe,
-                &old_ctx.graph,
-                &old_ctx.rtti,
-                &new_ctx.pe,
-                &new_ctx.graph,
-                &new_ctx.rtti,
-                &reloc_report,
-                &hook_specs,
-            ))
-        } else {
-            None
-        };
-        drop(old_ctx);
-        (new_ctx, reloc_report, hook_portfolio)
+            &reloc_report,
+            &hook_specs,
+        ))
+    } else {
+        None
     };
 
     // New-side Address Library validation, diff, version pins, and contracts.
@@ -5611,11 +5568,22 @@ fn cmd_update_check(
         }
     }
 
-    // 10. If NO plugin scan, contract manifest, or hooks were passed (whole-binary check,
-    //     with or without Address Library files for symbol enrichment/diffing), fail on
-    //     detected inlined functions or shifted/removed vtable slots so the verdict stays accurate.
-    let whole_binary_check = manifest_opt.is_none() && hook_portfolio.is_none();
-    if whole_binary_check {
+    // 10. Clean 3-state verdict: SAFE / INCONCLUSIVE / ACTION_REQUIRED.
+    let hook_count = hook_portfolio.as_ref().map(|h| h.summary.total).unwrap_or(0);
+    let version_pins_checked = if new_ctx.addrlib.is_some() {
+        scan_report
+            .as_ref()
+            .map(|sr| sr.version_pins.len())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let checked_contracts =
+        function_impacts.len() + class_impacts.len() + hook_count + version_pins_checked;
+    let scoped = manifest_opt.is_some() || args.hooks.is_some();
+
+    if !scoped {
+        // Whole-binary check: fail on detected inlined functions or shifted/removed vtable slots.
         if reloc_report.summary.inlined_count > 0 {
             breaking_reasons.push(format!(
                 "{} function(s) were inlined into callers on the new build",
@@ -5634,6 +5602,34 @@ fn cmd_update_check(
         }
     }
 
+    let mut inconclusive = false;
+    if breaking_reasons.is_empty() {
+        if scoped && checked_contracts == 0 {
+            inconclusive = true;
+            breaking_reasons.push(
+                "0 plugin contracts, hooks, or runtime version pins were found to check; cannot certify update safe"
+                    .to_string(),
+            );
+        } else if !scoped
+            && reloc_report.summary.old_function_count > 0
+            && reloc_report
+                .summary
+                .matched_count
+                .saturating_mul(100)
+                / reloc_report.summary.old_function_count
+                < 25
+        {
+            inconclusive = true;
+            let pct = (reloc_report.summary.matched_count as f64
+                / reloc_report.summary.old_function_count as f64)
+                * 100.0;
+            breaking_reasons.push(format!(
+                "only {}/{} old functions ({pct:.1}%) matched; binaries appear unrelated or too diverged to certify safe",
+                reloc_report.summary.matched_count, reloc_report.summary.old_function_count
+            ));
+        }
+    }
+
     let changed_vtable_diffs: Vec<VtableDiff> = reloc_report
         .vtable_diffs
         .iter()
@@ -5642,11 +5638,17 @@ fn cmd_update_check(
         .collect();
 
     let passed = breaking_reasons.is_empty();
-    let verdict = if passed { "SAFE" } else { "ACTION_REQUIRED" };
+    let verdict = if passed {
+        "SAFE"
+    } else if inconclusive {
+        "INCONCLUSIVE"
+    } else {
+        "ACTION_REQUIRED"
+    };
     let exit_code = if passed { 0 } else { 2 };
 
     let plain_english_summary = build_update_plain_english(
-        passed,
+        verdict,
         &old_name,
         &new_name,
         &reloc_report.summary,
@@ -5686,17 +5688,16 @@ fn cmd_update_check(
     }
 
     let mut out = String::new();
+    let banner = match payload.verdict {
+        "SAFE" => "SAFE TO SHIP",
+        "INCONCLUSIVE" => "INCONCLUSIVE",
+        _ => "ACTION REQUIRED",
+    };
     write_section(
         &mut out,
         &format!(
             "Update Check Verdict: {} ({} -> {})",
-            if payload.passed {
-                "SAFE TO SHIP"
-            } else {
-                "ACTION REQUIRED"
-            },
-            payload.old_binary,
-            payload.new_binary
+            banner, payload.old_binary, payload.new_binary
         ),
     );
     let _ = writeln!(out, "  {}", payload.plain_english_summary);
@@ -6055,7 +6056,7 @@ fn format_hook_verdict_short(v: &HookRelocVerdict) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn build_update_plain_english(
-    passed: bool,
+    verdict: &str,
     old_name: &str,
     new_name: &str,
     reloc_sum: &reloc::RelocSummary,
@@ -6065,29 +6066,64 @@ fn build_update_plain_english(
     hook_portfolio: Option<&HookPortfolioReport>,
     breaking_reasons: &[String],
 ) -> String {
-    if passed {
+    let hook_cnt = hook_portfolio.map(|h| h.summary.total).unwrap_or(0);
+    let pct = if reloc_sum.old_function_count > 0 {
+        (reloc_sum.matched_count as f64 / reloc_sum.old_function_count as f64) * 100.0
+    } else {
+        100.0
+    };
+    let bg_changes = if reloc_sum.inlined_count > 0
+        || reloc_sum.vtable_shifted_slot_count > 0
+        || reloc_sum.vtable_removed_slot_count > 0
+    {
+        format!(
+            " Whole-binary relocation also saw {} inlined function(s), {} shifted and {} removed vtable slot(s) outside checked contracts.",
+            reloc_sum.inlined_count,
+            reloc_sum.vtable_shifted_slot_count,
+            reloc_sum.vtable_removed_slot_count
+        )
+    } else {
+        String::new()
+    };
+
+    if verdict == "SAFE" {
         if !plugin_impacts.is_empty() {
             format!(
-                "SAFE TO SHIP: All {} scanned plugin(s), {} function/data contract(s), and {} RTTI vtable contract(s) passed cleanly from {old_name} to {new_name} (relocated {}/{} functions).",
+                "SAFE TO SHIP: Checked {} plugin(s), {} function/data contract(s), {} RTTI vtable contract(s), and {hook_cnt} hook(s) from {old_name} to {new_name} — all checked items passed (relocated {}/{} functions, {pct:.1}%).{bg_changes}",
                 plugin_impacts.len(),
                 fn_impacts.len(),
                 cls_impacts.len(),
                 reloc_sum.matched_count,
                 reloc_sum.old_function_count,
             )
-        } else if !fn_impacts.is_empty() || !cls_impacts.is_empty() || hook_portfolio.is_some() {
-            let hook_cnt = hook_portfolio.map(|h| h.summary.total).unwrap_or(0);
+        } else if !fn_impacts.is_empty() || !cls_impacts.is_empty() || hook_cnt > 0 {
             format!(
-                "SAFE TO SHIP: All {} function/data contract(s), {} RTTI vtable contract(s), and {hook_cnt} hook(s) verified cleanly from {old_name} to {new_name}.",
+                "SAFE TO SHIP: All {} function/data contract(s), {} RTTI vtable contract(s), and {hook_cnt} hook(s) verified cleanly from {old_name} to {new_name} (relocated {}/{} functions, {pct:.1}%).{bg_changes}",
                 fn_impacts.len(),
                 cls_impacts.len(),
+                reloc_sum.matched_count,
+                reloc_sum.old_function_count,
             )
         } else {
             format!(
-                "SAFE TO SHIP: Relocated {}/{} functions from {old_name} to {new_name} with zero inlined functions and zero shifted or removed RTTI vtable slots.",
-                reloc_sum.matched_count, reloc_sum.old_function_count,
+                "SAFE TO SHIP: Relocated {}/{} functions ({pct:.1}%) from {old_name} to {new_name} with {} inlined, {} shifted, and {} removed RTTI vtable slot(s).",
+                reloc_sum.matched_count,
+                reloc_sum.old_function_count,
+                reloc_sum.inlined_count,
+                reloc_sum.vtable_shifted_slot_count,
+                reloc_sum.vtable_removed_slot_count,
             )
         }
+    } else if verdict == "INCONCLUSIVE" {
+        let preview: Vec<&str> = breaking_reasons.iter().take(3).map(String::as_str).collect();
+        format!(
+            "INCONCLUSIVE: Cannot certify {old_name} -> {new_name} safe (relocated {}/{} functions, {pct:.1}%; {} inlined, {} shifted vtable slots). Reason(s): {}.",
+            reloc_sum.matched_count,
+            reloc_sum.old_function_count,
+            reloc_sum.inlined_count,
+            reloc_sum.vtable_shifted_slot_count,
+            preview.join("; "),
+        )
     } else {
         let broken_plugins: Vec<&str> = plugin_impacts
             .iter()
@@ -6190,21 +6226,24 @@ fn cmd_export(
 
     // Optional cross-build relocation (+ hook portfolio).
     if let Some(new_pe_path) = &args.reloc_with {
-        let reloc_profile = guard.check_pe_file(
-            &format!("before loading new PE `{}` for export reloc", new_pe_path.display()),
-            new_pe_path,
-            2,
-        )?;
+        let reloc_profile = guard.select_profile();
+        guard.check(&format!(
+            "before loading new PE `{}` for export reloc",
+            new_pe_path.display()
+        ))?;
         let new_pe = Pe64::open(new_pe_path)
             .map_err(|e| format!("failed to load new PE `{}`: {e}", new_pe_path.display()))?;
-        let new_graph =
-            CallGraph::build_with_options(&new_pe, &GraphBuildOptions::for_profile(reloc_profile));
+        let new_graph = CallGraph::build_checked(
+            &new_pe,
+            &GraphBuildOptions::for_profile(reloc_profile),
+            Some(guard),
+        )?;
         let new_rtti = RttiIndex::scan_without_vcalls(&new_pe, &new_graph);
         guard.check("after loading new PE for export reloc")?;
         let reloc_opts = RelocOptions {
             use_export_names: args.use_exports,
             old_symbol_hints: collect_overlay_hints(&ctx.symbols),
-            low_ram: reloc_profile.sequential_passes(),
+            low_ram: reloc_profile == MemoryProfile::LowRam,
             ..RelocOptions::default()
         };
         let reloc_report = relocate_binaries(
@@ -6313,7 +6352,7 @@ fn cmd_export(
     let mut artifacts = Vec::new();
 
     if let Some(path) = &args.bundle {
-        let bytes = write_bundle_json_streaming(path, &bundle)?;
+        let bytes = write_bundle_json_streaming(guard, path, &bundle)?;
         artifacts.push(ExportedArtifact {
             kind: "bundle (callmap.v1)".to_string(),
             path: path.display().to_string(),
@@ -6324,7 +6363,7 @@ fn cmd_export(
 
     if let Some(path) = &args.html {
         let text = export_html(&bundle);
-        let bytes = write_artifact_file(path, &text)?;
+        let bytes = write_artifact_file(guard, path, &text)?;
         artifacts.push(ExportedArtifact {
             kind: "html (standalone explorer)".to_string(),
             path: path.display().to_string(),
@@ -6335,7 +6374,7 @@ fn cmd_export(
 
     if let Some(path) = &args.dot {
         let text = export_dot(&bundle, &diag_opts);
-        let bytes = write_artifact_file(path, &text)?;
+        let bytes = write_artifact_file(guard, path, &text)?;
         artifacts.push(ExportedArtifact {
             kind: "dot (Graphviz)".to_string(),
             path: path.display().to_string(),
@@ -6346,7 +6385,7 @@ fn cmd_export(
 
     if let Some(path) = &args.mermaid_calls {
         let text = export_mermaid_calls(&bundle, &diag_opts);
-        let bytes = write_artifact_file(path, &text)?;
+        let bytes = write_artifact_file(guard, path, &text)?;
         artifacts.push(ExportedArtifact {
             kind: "mermaid-calls".to_string(),
             path: path.display().to_string(),
@@ -6357,7 +6396,7 @@ fn cmd_export(
 
     if let Some(path) = &args.mermaid_rtti {
         let text = export_mermaid_rtti(&rtti_for_mermaid, args.class_filter.as_deref());
-        let bytes = write_artifact_file(path, &text)?;
+        let bytes = write_artifact_file(guard, path, &text)?;
         artifacts.push(ExportedArtifact {
             kind: "mermaid-rtti".to_string(),
             path: path.display().to_string(),
@@ -6375,7 +6414,7 @@ fn cmd_export(
                 leaks.join("; ")
             )));
         }
-        let bytes = write_artifact_file(path, &text)?;
+        let bytes = write_artifact_file(guard, path, &text)?;
         artifacts.push(ExportedArtifact {
             kind: "safe-summary-md".to_string(),
             path: path.display().to_string(),
@@ -6393,7 +6432,7 @@ fn cmd_export(
                 leaks.join("; ")
             )));
         }
-        let bytes = write_artifact_file(path, &text)?;
+        let bytes = write_artifact_file(guard, path, &text)?;
         artifacts.push(ExportedArtifact {
             kind: "safe-summary-json".to_string(),
             path: path.display().to_string(),

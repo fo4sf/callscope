@@ -753,3 +753,31 @@ fn staged_low_ram_reloc_and_hook_portfolio_match_standard_identically() {
     assert_eq!(fast_hooks, staged_hooks, "staged low-RAM HookPortfolioReport must match fast path identically");
 }
 
+#[test]
+fn identical_binary_relocation_matches_100_percent_with_zero_vtable_changes() {
+    let (old_pe, old_graph, old_rtti, _, _, _, _) = load_fixtures();
+    let report = relocate_binaries(
+        &old_pe,
+        &old_graph,
+        &old_rtti,
+        &old_pe,
+        &old_graph,
+        &old_rtti,
+        &RelocOptions::default(),
+    );
+    assert_eq!(report.summary.matched_count, report.summary.old_function_count);
+    assert_eq!(report.summary.ambiguous_count, 0);
+    assert_eq!(report.summary.unmatched_old_count, 0);
+    assert_eq!(report.summary.inlined_count, 0);
+    assert_eq!(report.summary.vtable_shifted_slot_count, 0);
+    assert_eq!(report.summary.vtable_removed_slot_count, 0);
+    assert_eq!(report.summary.vtable_target_changed_count, 0);
+    assert!(report.vtable_diffs.iter().all(|vd| !vd.has_changes()));
+
+    // Verify staged PreparedRelocBinary fast path matches identically too.
+    let p1 = PreparedRelocBinary::extract(&old_pe, &old_graph, old_rtti.clone(), false);
+    let p2 = PreparedRelocBinary::extract(&old_pe, &old_graph, old_rtti, true);
+    let staged = relocate_prepared(&p1, &p2, &RelocOptions::default());
+    assert_eq!(report, staged);
+}
+

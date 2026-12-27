@@ -474,3 +474,136 @@ fn scans_non_rtti_c_dll_cleanly_without_false_positives() {
     assert!(rtti.vtables.is_empty());
     assert_eq!(rtti.summary().class_count, 0);
 }
+
+#[test]
+fn recovers_control_flow_guard_vtable_calls_with_exact_local_narrowing() {
+    let manifest = load_manifest();
+    let entry = &manifest["v1"];
+    let dll_path = workspace_root().join(entry["dll_path"].as_str().unwrap());
+    let mut bytes = std::fs::read(&dll_path).expect("read fixture_v1.dll");
+
+    // Patch in-memory PE headers to enable IMAGE_DLLCHARACTERISTICS_GUARD_CF (0x4000) and
+    // attach an IMAGE_LOAD_CONFIG_DIRECTORY64 in `.data` padding (RVA 0x2100, raw 0xd00).
+    let e_lfanew = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    let opt = e_lfanew + 24;
+    let dll_chars_off = opt + 70;
+    let orig_chars = u16::from_le_bytes(bytes[dll_chars_off..dll_chars_off + 2].try_into().unwrap());
+    bytes[dll_chars_off..dll_chars_off + 2].copy_from_slice(&(orig_chars | 0x4000).to_le_bytes());
+
+    let image_base = u64::from_le_bytes(bytes[opt + 24..opt + 32].try_into().unwrap());
+
+    // Expand `.data` VirtualSize to 0x200 so RVAs 0x2100..0x21ff are mapped in-section.
+    let num_sections = u16::from_le_bytes(bytes[e_lfanew + 6..e_lfanew + 8].try_into().unwrap()) as usize;
+    let opt_size = u16::from_le_bytes(bytes[e_lfanew + 20..e_lfanew + 22].try_into().unwrap()) as usize;
+    let sec_base = opt + opt_size;
+    let mut data_raw = None;
+    let mut text_raw = None;
+    let mut text_rva = None;
+    for i in 0..num_sections {
+        let off = sec_base + i * 40;
+        let name = std::str::from_utf8(&bytes[off..off + 8])
+            .unwrap_or("")
+            .trim_end_matches('\0');
+        if name == ".data" {
+            bytes[off + 8..off + 12].copy_from_slice(&0x200u32.to_le_bytes());
+            data_raw = Some(u32::from_le_bytes(bytes[off + 20..off + 24].try_into().unwrap()) as usize);
+        } else if name == ".text" {
+            text_rva = Some(u32::from_le_bytes(bytes[off + 12..off + 16].try_into().unwrap()));
+            text_raw = Some(u32::from_le_bytes(bytes[off + 20..off + 24].try_into().unwrap()) as usize);
+        }
+    }
+    let data_raw = data_raw.expect(".data section");
+    let text_raw = text_raw.expect(".text section");
+    let text_rva = text_rva.expect(".text rva");
+
+    // DataDirectory[10] = IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG (rva = 0x2100, size = 0x90).
+    let load_cfg_dir_off = opt + 112 + 10 * 8;
+    bytes[load_cfg_dir_off..load_cfg_dir_off + 4].copy_from_slice(&0x2100u32.to_le_bytes());
+    bytes[load_cfg_dir_off + 4..load_cfg_dir_off + 8].copy_from_slice(&0x90u32.to_le_bytes());
+
+    let lc_raw = data_raw + 0x100;
+    let check_fptr_rva: u32 = 0x21c0;
+    let dispatch_fptr_rva: u32 = 0x21c8;
+    bytes[lc_raw..lc_raw + 4].copy_from_slice(&0x90u32.to_le_bytes()); // Size
+    bytes[lc_raw + 0x70..lc_raw + 0x78]
+        .copy_from_slice(&(image_base + u64::from(check_fptr_rva)).to_le_bytes());
+    bytes[lc_raw + 0x78..lc_raw + 0x80]
+        .copy_from_slice(&(image_base + u64::from(dispatch_fptr_rva)).to_le_bytes());
+
+    // Rewrite `dispatch_local_leaf` (66 bytes) to call `make_leaf` and perform both CFG idioms:
+    //   1) `mov rax, [rdx + 0x10]; call [rip + __guard_dispatch_icall_fptr]` (LeafDerived::compute)
+    //   2) `mov rbx, [rdx]; mov rcx, rbx; call [rip + __guard_check_icall_fptr]; mov rcx, rsi; call rbx` (Derived::tick)
+    let fn_rva = export_rva(entry, "dispatch_local_leaf");
+    let make_leaf_rva = export_rva(entry, "make_leaf");
+    let fn_raw = text_raw + (fn_rva - text_rva) as usize;
+    let mut code = Vec::with_capacity(66);
+    code.push(0x56); // push rsi
+    code.extend_from_slice(&[0x48, 0x83, 0xec, 0x20]); // sub rsp, 0x20
+    let call_make_next = fn_rva + code.len() as u32 + 5;
+    let call_make_rel = (make_leaf_rva as i64 - call_make_next as i64) as i32;
+    code.push(0xe8);
+    code.extend_from_slice(&call_make_rel.to_le_bytes()); // call make_leaf
+    code.extend_from_slice(&[0x48, 0x89, 0xc6]); // mov rsi, rax
+    code.extend_from_slice(&[0x48, 0x89, 0xf1]); // mov rcx, rsi
+    code.extend_from_slice(&[0x48, 0x8b, 0x11]); // mov rdx, [rcx]
+    code.extend_from_slice(&[0x48, 0x8b, 0x42, 0x10]); // mov rax, [rdx + 0x10]
+    let dispatch_site_rva = fn_rva + code.len() as u32;
+    let dispatch_disp = (dispatch_fptr_rva as i64 - (dispatch_site_rva + 6) as i64) as i32;
+    code.extend_from_slice(&[0xff, 0x15]);
+    code.extend_from_slice(&dispatch_disp.to_le_bytes()); // call [rip + __guard_dispatch_icall_fptr]
+    code.extend_from_slice(&[0x48, 0x8b, 0x16]); // mov rdx, [rsi]
+    code.extend_from_slice(&[0x48, 0x8b, 0x1a]); // mov rbx, [rdx]
+    code.extend_from_slice(&[0x48, 0x89, 0xd9]); // mov rcx, rbx
+    let check_site_rva = fn_rva + code.len() as u32;
+    let check_disp = (check_fptr_rva as i64 - (check_site_rva + 6) as i64) as i32;
+    code.extend_from_slice(&[0xff, 0x15]);
+    code.extend_from_slice(&check_disp.to_le_bytes()); // call [rip + __guard_check_icall_fptr]
+    code.extend_from_slice(&[0x48, 0x89, 0xf1]); // mov rcx, rsi
+    let checked_call_site_rva = fn_rva + code.len() as u32;
+    code.extend_from_slice(&[0xff, 0xd3]); // call rbx
+    code.extend_from_slice(&[0x48, 0x83, 0xc4, 0x20]); // add rsp, 0x20
+    code.push(0x5e); // pop rsi
+    code.push(0xc3); // ret
+    assert!(code.len() <= 66, "synthetic CFG body must fit within dispatch_local_leaf");
+    code.resize(66, 0x90);
+    bytes[fn_raw..fn_raw + 66].copy_from_slice(&code);
+
+    let pe = Pe64::from_bytes(bytes).expect("parse CFG-patched PE64");
+    assert!(pe.has_guard_cf());
+    assert_eq!(pe.guard_cf_check_fptr_rva, Some(check_fptr_rva));
+    assert_eq!(pe.guard_cf_dispatch_fptr_rva, Some(dispatch_fptr_rva));
+
+    let cg = CallGraph::build(&pe);
+    let rtti = RttiIndex::scan(&pe, &cg);
+    let leaf_vcalls = rtti.vcalls_in_func(fn_rva);
+    assert_eq!(
+        leaf_vcalls.len(),
+        2,
+        "expected both CFG dispatch and CFG check+call vcalls to be recovered, got: {leaf_vcalls:?}"
+    );
+
+    let dispatch_vc = leaf_vcalls
+        .iter()
+        .find(|vc| vc.site_rva == dispatch_site_rva)
+        .expect("CFG __guard_dispatch_icall_fptr vcall");
+    assert_eq!(dispatch_vc.slot_offset, 0x10);
+    assert_eq!(dispatch_vc.confidence, VcallConfidence::ExactLocal);
+    assert_eq!(dispatch_vc.narrowed_class.as_deref(), Some("LeafDerived"));
+    assert_eq!(
+        dispatch_vc.candidates[0].resolved_target_rva,
+        internal_rva(entry, "LeafDerived::compute")
+    );
+
+    let checked_vc = leaf_vcalls
+        .iter()
+        .find(|vc| vc.site_rva == checked_call_site_rva)
+        .expect("CFG __guard_check_icall_fptr + call rbx vcall");
+    assert_eq!(checked_vc.slot_offset, 0);
+    assert_eq!(checked_vc.confidence, VcallConfidence::ExactLocal);
+    assert_eq!(checked_vc.narrowed_class.as_deref(), Some("LeafDerived"));
+    assert_eq!(
+        checked_vc.candidates[0].resolved_target_rva,
+        internal_rva(entry, "Derived::tick")
+    );
+}
+

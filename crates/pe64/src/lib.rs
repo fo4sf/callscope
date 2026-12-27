@@ -14,9 +14,11 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub use memory::{
-    compute_auto_budget_bytes, current_process_memory_bytes, detect_system_memory,
-    detected_cpu_threads, format_bytes, MemoryBudgetSnapshot, MemoryGuard, MemoryLimitExceeded,
-    MemoryLimitSpec, MemoryProfile, SystemMemoryInfo, GIB, KIB, MIB,
+    compute_auto_budget_bytes, current_process_memory_bytes, detect_storage_space,
+    detect_system_memory, detected_cpu_threads, format_bytes, LimitedFileWriter,
+    MemoryBudgetSnapshot, MemoryGuard, MemoryLimitExceeded, MemoryLimitSpec, MemoryProfile,
+    ResourceKind, ResourceWriteError, StorageLimitSpec, StorageSpaceInfo, SystemMemoryInfo, GIB,
+    KIB, MIB,
 };
 pub use strings::StringLiteral;
 pub use symbols::SymbolTable;
@@ -34,6 +36,8 @@ pub const PE_SIGNATURE: u32 = 0x0000_4550;
 pub const PE32PLUS_MAGIC: u16 = 0x020B;
 /// COFF machine type for AMD64 / x86-64 (`0x8664`).
 pub const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
+/// Optional header `DllCharacteristics` flag indicating Control Flow Guard (`0x4000`).
+pub const IMAGE_DLLCHARACTERISTICS_GUARD_CF: u16 = 0x4000;
 
 /// Section characteristic flags (Microsoft PE/COFF specification).
 pub const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
@@ -247,6 +251,9 @@ pub struct PeSummary {
     pub function_count: usize,
     pub chained_chunk_count: usize,
     pub string_count: usize,
+    /// True if `DllCharacteristics` advertises `IMAGE_DLLCHARACTERISTICS_GUARD_CF` (`0x4000`).
+    #[serde(default)]
+    pub guard_cf: bool,
 }
 
 /// Parsed Win64 PE32+ image with pre-indexed sections, imports, exports, `DIR64` relocations,
@@ -273,6 +280,10 @@ pub struct Pe64 {
     pub functions: Vec<FunctionRecord>,
     pub strings: Vec<StringLiteral>,
     pub strings_by_rva: HashMap<u32, usize>,
+    /// RVA of `IMAGE_LOAD_CONFIG_DIRECTORY64.GuardCFCheckFunctionPointer` (when present).
+    pub guard_cf_check_fptr_rva: Option<u32>,
+    /// RVA of `IMAGE_LOAD_CONFIG_DIRECTORY64.GuardCFDispatchFunctionPointer` (when present).
+    pub guard_cf_dispatch_fptr_rva: Option<u32>,
     rf_prefix_max_end: Vec<u32>,
     chunk_index: Vec<(AddrRange, usize)>,
     chunk_prefix_max_end: Vec<u32>,
@@ -430,6 +441,8 @@ impl Pe64 {
             functions: Vec::new(),
             strings: Vec::new(),
             strings_by_rva: HashMap::new(),
+            guard_cf_check_fptr_rva: None,
+            guard_cf_dispatch_fptr_rva: None,
             rf_prefix_max_end: Vec::new(),
             chunk_index: Vec::new(),
             chunk_prefix_max_end: Vec::new(),
@@ -440,8 +453,9 @@ impl Pe64 {
         pe.parse_imports();
         pe.parse_delay_imports();
         pe.parse_exports();
-        // 2. Base relocations (DIR64).
+        // 2. Base relocations (DIR64) & Load Config (Control Flow Guard pointers).
         pe.parse_relocs();
+        pe.parse_load_config();
         // 3. .pdata + .xdata unwind metadata & global UNW_FLAG_CHAININFO inversion.
         pe.parse_pdata_and_functions();
         // 4. Read-only ASCII & UTF-16LE string literal scan.
@@ -455,6 +469,78 @@ impl Pe64 {
     /// Raw on-disk PE file bytes.
     pub fn raw_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// True if `DllCharacteristics` sets `IMAGE_DLLCHARACTERISTICS_GUARD_CF` (`0x4000`) or
+    /// `IMAGE_LOAD_CONFIG_DIRECTORY64` defines a CFG check/dispatch function pointer.
+    pub const fn has_guard_cf(&self) -> bool {
+        (self.dll_characteristics & IMAGE_DLLCHARACTERISTICS_GUARD_CF) != 0
+            || self.guard_cf_check_fptr_rva.is_some()
+            || self.guard_cf_dispatch_fptr_rva.is_some()
+    }
+
+    /// Compute `(byte_len, 256-bit four-lane content digest)` over the raw PE image bytes so
+    /// two-build tools can detect byte-identical binaries even after unloading the old `Pe64`.
+    pub fn content_digest(&self) -> (u64, [u64; 4]) {
+        const SEEDS: [u64; 4] = [
+            0xcbf2_9ce4_8422_2325,
+            0x8422_2325_cbf2_9ce4,
+            0x9e37_79b9_7f4a_7c15,
+            0xd1b5_4a32_d192_ed03,
+        ];
+        const PRIMES: [u64; 4] = [
+            0x0000_0100_0000_01b3,
+            0x0000_0100_0000_01d5,
+            0x94d0_49bb_1331_11eb,
+            0xbf58_476d_1ce4_e5b9,
+        ];
+        let mut h = SEEDS;
+        let bytes = &self.bytes;
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            let word = u64::from_le_bytes(chunk);
+            for i in 0..4 {
+                h[i] ^= word.rotate_left((i as u32) * 13);
+                h[i] = h[i].wrapping_mul(PRIMES[i]);
+            }
+        }
+        for &b in remainder {
+            for i in 0..4 {
+                h[i] ^= u64::from(b);
+                h[i] = h[i].wrapping_mul(PRIMES[i]);
+            }
+        }
+        (bytes.len() as u64, h)
+    }
+
+    fn parse_load_config(&mut self) {
+        let Some(dir) = self.data_directory(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) else {
+            return;
+        };
+        if !dir.is_present() {
+            return;
+        }
+        let Some(cfg_size) = self.read_u32(dir.rva) else {
+            return;
+        };
+        let eff_size = cfg_size.min(dir.size.max(cfg_size));
+        // IMAGE_LOAD_CONFIG_DIRECTORY64:
+        //   0x70: GuardCFCheckFunctionPointer (u64 VA)
+        //   0x78: GuardCFDispatchFunctionPointer (u64 VA)
+        if eff_size >= 0x78 {
+            if let Some(va) = self.read_u64(dir.rva.saturating_add(0x70)) {
+                if va != 0 {
+                    self.guard_cf_check_fptr_rva = self.va_to_rva(va);
+                }
+            }
+        }
+        if eff_size >= 0x80 {
+            if let Some(va) = self.read_u64(dir.rva.saturating_add(0x78)) {
+                if va != 0 {
+                    self.guard_cf_dispatch_fptr_rva = self.va_to_rva(va);
+                }
+            }
+        }
     }
 }
 
@@ -563,6 +649,7 @@ impl Pe64 {
             function_count: self.functions.len(),
             chained_chunk_count,
             string_count: self.strings.len(),
+            guard_cf: self.has_guard_cf(),
         }
     }
 

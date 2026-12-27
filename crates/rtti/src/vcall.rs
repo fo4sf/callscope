@@ -710,7 +710,13 @@ impl<'a> ResolveCtx<'a> {
             for &(rva, ref insn) in &insns[lo..hi] {
                 // Record abstract value at any queried `VtableSlot` site BEFORE stepping the call.
                 if target_sites.contains(&rva) {
-                    let base = insn.memory_base().full_register();
+                    let base = if insn.op_kind(0) == OpKind::Register {
+                        insn.op_register(0).full_register()
+                    } else if insn.is_ip_rel_memory_operand() {
+                        Register::RAX
+                    } else {
+                        insn.memory_base().full_register()
+                    };
                     let val = state.regs.get(&base).cloned();
                     observed_at_site
                         .entry(rva)
@@ -840,6 +846,13 @@ impl<'a> ResolveCtx<'a> {
                 return;
             }
             FlowControl::IndirectCall => {
+                // `__guard_check_icall_fptr` preserves all registers under the x64 CFG ABI.
+                if insn.op_kind(0) == OpKind::Memory && insn.is_ip_rel_memory_operand() {
+                    let target = self.pe.va_to_rva(insn.ip_rel_memory_address());
+                    if target.is_some() && target == self.pe.guard_cf_check_fptr_rva {
+                        return;
+                    }
+                }
                 state.clobber_win64_volatile();
                 return;
             }
@@ -1098,6 +1111,27 @@ impl<'a> ResolveCtx<'a> {
                                 }
                             }
                             Some(AbsVal::MultiInstance(list)) if disp == 0 => {
+                                state.regs.insert(dst, AbsVal::MultiVptr(list));
+                                return;
+                            }
+                            Some(AbsVal::Vptr {
+                                class_idx,
+                                subobject_offset,
+                                exact,
+                            }) if self.pe.has_guard_cf() && disp >= 0 && disp % 8 == 0 => {
+                                state.regs.insert(
+                                    dst,
+                                    AbsVal::Vptr {
+                                        class_idx,
+                                        subobject_offset,
+                                        exact,
+                                    },
+                                );
+                                return;
+                            }
+                            Some(AbsVal::MultiVptr(list))
+                                if self.pe.has_guard_cf() && disp >= 0 && disp % 8 == 0 =>
+                            {
                                 state.regs.insert(dst, AbsVal::MultiVptr(list));
                                 return;
                             }
