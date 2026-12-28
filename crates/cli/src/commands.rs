@@ -18,8 +18,9 @@ use db::{
     append_progress_event, decode_utf8_no_bom, import_c2scope_json_detailed, ingest_bundle_json,
     parse_u64_addr, read_all_progress_events, summarize_progress, write_cache_db_direct,
     AddNoteRequest, CacheDb, CacheEdgeBrief, CacheFunctionCatalogRow, CarryOverRequest,
-    CarryOverSummary, DbError, FinishStatus, MapConfidence, MapDb, MapEntityKind, ProgressEvent,
-    ProgressLogWriter, RosettaSeedRequest, RosettaSeedSummary, SetNameRequest,
+    CarryOverSummary, DbError, FinishStatus, ImportSymbolsRequest, MapConfidence, MapDb,
+    MapEntityKind, ProgressEvent, ProgressLogWriter, RosettaSeedRequest, RosettaSeedSummary,
+    SetNameRequest,
 };
 use decomp::{
     check_target_unpacked, disassemble_function, filter_discovered_functions, locate_worker,
@@ -7810,6 +7811,124 @@ fn cmd_map(
                 outcome.build_id,
                 batch
             )))
+        }
+        MapArgs::ImportSymbols {
+            map,
+            pe,
+            symbols_file,
+            kind,
+            confidence,
+            agent,
+            batch,
+            evidence,
+            label,
+            force,
+            dry_run,
+        } => {
+            let kind = MapEntityKind::parse(kind)?;
+            let confidence = MapConfidence::parse(confidence)?;
+            guard.check("map import-symbols (before PE header read)")?;
+            let meta = read_pe_build_meta(pe, label.as_deref())?;
+            let mut symtab = SymbolTable::new(meta.image_base);
+            symtab.load_file(symbols_file).map_err(|e| {
+                format!(
+                    "failed to load symbols from `{}`: {e}",
+                    symbols_file.display()
+                )
+            })?;
+            let entries: Vec<(u32, String)> = symtab
+                .overlay_symbols()
+                .into_iter()
+                .map(|(rva, name)| (rva, name.to_string()))
+                .collect();
+            guard.check("map import-symbols")?;
+            let req = ImportSymbolsRequest {
+                pe_sha256: meta.sha256,
+                build_label: Some(meta.label),
+                image_base: meta.image_base,
+                timestamp: meta.timestamp,
+                size_of_image: meta.size_of_image,
+                kind,
+                confidence,
+                agent_id: agent.clone(),
+                batch_id: batch.clone(),
+                evidence_ref: evidence.clone(),
+                force: *force,
+                dry_run: *dry_run,
+            };
+            let summary = if *dry_run && !map.exists() {
+                static DRY_RUN_SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let seq = DRY_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp_path = std::env::temp_dir().join(format!(
+                    "callscope_map_import_dryrun_{}_{}_{}.sqlite3",
+                    std::process::id(),
+                    seq,
+                    nanos
+                ));
+                let res = MapDb::open_or_create(&tmp_path)
+                    .and_then(|mut db| db.import_symbols(&req, &entries));
+                let _ = fs::remove_file(&tmp_path);
+                for suffix in ["-wal", "-shm"] {
+                    let mut sidecar = tmp_path.as_os_str().to_os_string();
+                    sidecar.push(suffix);
+                    let _ = fs::remove_file(PathBuf::from(sidecar));
+                }
+                res?
+            } else {
+                let mut db = MapDb::open_or_create(map)?;
+                db.import_symbols(&req, &entries)?
+            };
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&summary)?));
+            }
+            let mut out = String::new();
+            write_section(
+                &mut out,
+                if summary.dry_run {
+                    "Symbol Import (Dry Run)"
+                } else {
+                    "Symbol Import"
+                },
+            );
+            write_kv(&mut out, "Build ID", &summary.build_id);
+            write_kv(&mut out, "Batch ID", &summary.batch_id);
+            if summary.dry_run {
+                write_kv(&mut out, "Dry Run", "true (no changes written)");
+            }
+            write_kv(&mut out, "Total Input", summary.total_input);
+            write_kv(&mut out, "Inserted", summary.inserted);
+            write_kv(&mut out, "Updated", summary.updated);
+            write_kv(&mut out, "Unchanged", summary.unchanged);
+            write_kv(
+                &mut out,
+                "Skipped Placeholders",
+                summary.skipped_placeholders,
+            );
+            write_kv(
+                &mut out,
+                "Skipped Higher Conf",
+                summary.skipped_higher_confidence,
+            );
+            write_kv(
+                &mut out,
+                "Skipped Out of Range",
+                summary.skipped_out_of_range,
+            );
+            write_kv(&mut out, "Skipped Duplicates", summary.skipped_duplicates);
+            if !summary.dry_run && (summary.inserted + summary.updated) > 0 {
+                let _ = writeln!(
+                    out,
+                    "Rollback with: callscope map rollback --map {} --batch {}",
+                    map.display(),
+                    summary.batch_id
+                );
+            }
+            Ok(CommandOutcome::ok(out))
         }
         MapArgs::Note {
             map,

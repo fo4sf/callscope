@@ -374,6 +374,7 @@ Actions:
 - `init [--game <id>]` — Create/initialize a WAL-mode map database
 - `register-build <pe> [--label <label>]` — Register a PE build by SHA-256
 - `set-name <pe> <target> <name> [flags]` — Record or upgrade a name claim & anchor
+- `import-symbols <pe> <file> [flags]` — Bulk-import a symbol file (`JSON`, `c2builds`, `JSONL`, `CSV`/`TSV`; strips UTF-8 BOM, rejects UTF-16 BOM) in a single atomic transaction with header-only PE loading (zero disassembly), automatically skipping placeholder names (`FUN_*`, `sub_*`, `nullsub_*`) and out-of-range RVAs (`--confidence`, `--batch`, `--agent`, `--evidence`, `--kind`, `--label`, `--force`, `--dry-run`)
 - `note (<pe> <target> | --entity <id>) <body>` — Attach a clean-room note
 - `list [--pe <pe>] [--min-confidence <c>] [--limit N]` — List active named entities
 - `show (<pe> <target> | --entity <id>)` — Show claim, anchors, notes, and history
@@ -385,6 +386,9 @@ Actions:
 ```bash
 callscope map init --map out/game.map.sqlite3 --game fixture
 callscope map set-name fixtures/build/fixture_v1.dll entry_alpha AlphaEntry --map out/game.map.sqlite3 --confidence confirmed --agent dev --batch seed-1
+callscope map import-symbols fixtures/build/fixture_v1.dll symbols.json --map out/game.map.sqlite3 --confidence carried_over --batch bulk-1 --dry-run
+callscope map import-symbols fixtures/build/fixture_v1.dll symbols.json --map out/game.map.sqlite3 --confidence carried_over --batch bulk-1
+callscope map rollback --map out/game.map.sqlite3 --batch bulk-1
 callscope map export-jsonl --map out/game.map.sqlite3 --clean-room
 ```
 

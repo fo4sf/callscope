@@ -325,6 +325,19 @@ pub enum MapArgs {
         label: Option<String>,
         force: bool,
     },
+    ImportSymbols {
+        map: PathBuf,
+        pe: PathBuf,
+        symbols_file: PathBuf,
+        kind: String,
+        confidence: String,
+        agent: String,
+        batch: String,
+        evidence: String,
+        label: Option<String>,
+        force: bool,
+        dry_run: bool,
+    },
     Note {
         map: PathBuf,
         pe: Option<PathBuf>,
@@ -1947,7 +1960,7 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
         break;
     }
     let action = action.ok_or_else(|| {
-        "usage: callscope map <init|register-build|set-name|note|list|show|history|rollback|export-symbols|export-jsonl> --map <path> [options]"
+        "usage: callscope map <init|register-build|set-name|import-symbols|note|list|show|history|rollback|export-symbols|export-jsonl> --map <path> [options]"
             .to_string()
     })?;
 
@@ -1960,8 +1973,9 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
     let mut confidence = "ai_guess".to_string();
     let mut agent = "cli".to_string();
     let mut batch: Option<String> = None;
-    let mut evidence = "manual".to_string();
+    let mut evidence: Option<String> = None;
     let mut force = false;
+    let mut dry_run = false;
     let mut entity: Option<i64> = None;
     let mut min_confidence: Option<String> = None;
     let mut limit = 100usize;
@@ -1985,34 +1999,57 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
                 "--pe" if matches!(action.as_str(), "list" | "show" | "note") => {
                     pe_flag = Some(PathBuf::from(cur.take_value("--pe", inline)?));
                 }
-                "--label" if matches!(action.as_str(), "register-build" | "set-name" | "note") => {
+                "--label"
+                    if matches!(
+                        action.as_str(),
+                        "register-build" | "set-name" | "import-symbols" | "note"
+                    ) =>
+                {
                     label = Some(cur.take_value("--label", inline)?);
                 }
-                "--kind" if matches!(action.as_str(), "set-name" | "note") => {
+                "--kind" if matches!(action.as_str(), "set-name" | "import-symbols" | "note") => {
                     kind = cur.take_value("--kind", inline)?;
                 }
                 "--signature" if action == "set-name" => {
                     signature = Some(cur.take_value("--signature", inline)?);
                 }
-                "--confidence" if matches!(action.as_str(), "set-name" | "note") => {
+                "--confidence"
+                    if matches!(action.as_str(), "set-name" | "import-symbols" | "note") =>
+                {
                     confidence = cur.take_value("--confidence", inline)?;
                 }
-                "--agent" if matches!(action.as_str(), "set-name" | "note" | "rollback") => {
+                "--agent"
+                    if matches!(
+                        action.as_str(),
+                        "set-name" | "import-symbols" | "note" | "rollback"
+                    ) =>
+                {
                     agent = cur.take_value("--agent", inline)?;
                 }
                 "--batch"
-                    if matches!(action.as_str(), "set-name" | "note" | "history" | "rollback") =>
+                    if matches!(
+                        action.as_str(),
+                        "set-name" | "import-symbols" | "note" | "history" | "rollback"
+                    ) =>
                 {
                     batch = Some(cur.take_value("--batch", inline)?);
                 }
-                "--evidence" if matches!(action.as_str(), "set-name" | "note") => {
-                    evidence = cur.take_value("--evidence", inline)?;
+                "--evidence"
+                    if matches!(action.as_str(), "set-name" | "import-symbols" | "note") =>
+                {
+                    evidence = Some(cur.take_value("--evidence", inline)?);
                 }
-                "--force" if action == "set-name" => {
+                "--force" if matches!(action.as_str(), "set-name" | "import-symbols") => {
                     if inline.is_some() {
                         return Err("`--force` does not accept a value".to_string());
                     }
                     force = true;
+                }
+                "--dry-run" if action == "import-symbols" => {
+                    if inline.is_some() {
+                        return Err("`--dry-run` does not accept a value".to_string());
+                    }
+                    dry_run = true;
                 }
                 "--entity" if matches!(action.as_str(), "note" | "show" | "history") => {
                     let v = cur.take_value("--entity", inline)?;
@@ -2081,12 +2118,35 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
                 confidence,
                 agent,
                 batch: batch.unwrap_or_else(|| "manual".to_string()),
-                evidence,
+                evidence: evidence.unwrap_or_else(|| "manual".to_string()),
                 label,
                 force,
             }
         }
+        "import-symbols" => {
+            require_no_extra_positionals("map import-symbols", &pos, 2)?;
+            if pos.len() < 2 {
+                return Err(
+                    "usage: callscope map import-symbols <pe> <file> --map <path> [--kind <function|class|vtable|global>] [--confidence <ai_guess|carried_over|confirmed>] [--agent <id>] [--batch <id>] [--evidence <ref>] [--label <label>] [--force] [--dry-run]"
+                        .to_string(),
+                );
+            }
+            MapArgs::ImportSymbols {
+                map: map_path,
+                pe: PathBuf::from(&pos[0]),
+                symbols_file: PathBuf::from(&pos[1]),
+                kind,
+                confidence,
+                agent,
+                batch: batch.unwrap_or_else(|| "import-symbols".to_string()),
+                evidence: evidence.unwrap_or_else(|| "symbol-import".to_string()),
+                label,
+                force,
+                dry_run,
+            }
+        }
         "note" => {
+            let note_evidence = evidence.unwrap_or_else(|| "manual".to_string());
             if let Some(eid) = entity {
                 require_no_extra_positionals("map note", &pos, 1)?;
                 let body = pos.into_iter().next().ok_or_else(|| {
@@ -2102,7 +2162,7 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
                     confidence,
                     agent,
                     batch: batch.unwrap_or_else(|| "manual".to_string()),
-                    evidence,
+                    evidence: note_evidence,
                     label,
                 }
             } else {
@@ -2123,7 +2183,7 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
                     confidence,
                     agent,
                     batch: batch.unwrap_or_else(|| "manual".to_string()),
-                    evidence,
+                    evidence: note_evidence,
                     label,
                 }
             }
@@ -2207,7 +2267,7 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
         }
         other => {
             return Err(format!(
-                "unknown `map` subcommand `{other}` (expected: init, register-build, set-name, note, list, show, history, rollback, export-symbols, export-jsonl)"
+                "unknown `map` subcommand `{other}` (expected: init, register-build, set-name, import-symbols, note, list, show, history, rollback, export-symbols, export-jsonl)"
             ));
         }
     };
@@ -3141,6 +3201,8 @@ Actions:
   init [--game <id>]                                 Create/initialize a map database
   register-build <pe> [--label <label>]              Register a PE build by SHA-256
   set-name <pe> <target> <name> [flags]              Record/upgrade a name claim & anchor
+  import-symbols <pe> <file> [flags]                 Bulk-import JSON/c2builds/JSONL/CSV symbols in one transaction
+                                                     (--confidence, --batch, --agent, --evidence, --kind, --label, --force, --dry-run)
   note (<pe> <target> | --entity <id>) <body>        Attach a clean-room note
   list [--pe <pe>] [--min-confidence <c>] [--limit N]
                                                      List active named entities
@@ -3933,5 +3995,210 @@ mod tests {
             },
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_map_import_symbols_defaults_flags_and_errors() {
+        // Default values for `map import-symbols`.
+        match parse_args([
+            "map",
+            "import-symbols",
+            "game.exe",
+            "syms.json",
+            "--map",
+            "game.map.sqlite3",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::Map(MapArgs::ImportSymbols {
+                    map,
+                    pe,
+                    symbols_file,
+                    kind,
+                    confidence,
+                    agent,
+                    batch,
+                    evidence,
+                    label,
+                    force,
+                    dry_run,
+                }) => {
+                    assert_eq!(map, PathBuf::from("game.map.sqlite3"));
+                    assert_eq!(pe, PathBuf::from("game.exe"));
+                    assert_eq!(symbols_file, PathBuf::from("syms.json"));
+                    assert_eq!(kind, "function");
+                    assert_eq!(confidence, "ai_guess");
+                    assert_eq!(agent, "cli");
+                    assert_eq!(batch, "import-symbols");
+                    assert_eq!(evidence, "symbol-import");
+                    assert_eq!(label, None);
+                    assert!(!force);
+                    assert!(!dry_run);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // `set-name` retains default evidence "manual" and batch "manual".
+        match parse_args([
+            "map",
+            "set-name",
+            "game.exe",
+            "0x1000",
+            "Foo::Bar",
+            "--map",
+            "game.map.sqlite3",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::Map(MapArgs::SetName {
+                    batch, evidence, ..
+                }) => {
+                    assert_eq!(batch, "manual");
+                    assert_eq!(evidence, "manual");
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // All explicit flags for `map import-symbols`.
+        match parse_args([
+            "map",
+            "import-symbols",
+            "game.exe",
+            "syms.csv",
+            "--map",
+            "game.map.sqlite3",
+            "--kind",
+            "class",
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "importer",
+            "--batch",
+            "b1",
+            "--evidence",
+            "pdb-public",
+            "--label",
+            "v1",
+            "--force",
+            "--dry-run",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::Map(MapArgs::ImportSymbols {
+                    map,
+                    pe,
+                    symbols_file,
+                    kind,
+                    confidence,
+                    agent,
+                    batch,
+                    evidence,
+                    label,
+                    force,
+                    dry_run,
+                }) => {
+                    assert_eq!(map, PathBuf::from("game.map.sqlite3"));
+                    assert_eq!(pe, PathBuf::from("game.exe"));
+                    assert_eq!(symbols_file, PathBuf::from("syms.csv"));
+                    assert_eq!(kind, "class");
+                    assert_eq!(confidence, "confirmed");
+                    assert_eq!(agent, "importer");
+                    assert_eq!(batch, "b1");
+                    assert_eq!(evidence, "pdb-public");
+                    assert_eq!(label.as_deref(), Some("v1"));
+                    assert!(force);
+                    assert!(dry_run);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Pre-subcommand `--map` (both before `map` and between `map` and `import-symbols`).
+        match parse_args([
+            "--map",
+            "pre.map.sqlite3",
+            "map",
+            "import-symbols",
+            "game.exe",
+            "syms.json",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::Map(MapArgs::ImportSymbols { map, .. }) => {
+                    assert_eq!(map, PathBuf::from("pre.map.sqlite3"));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_args([
+            "map",
+            "--map",
+            "mid.map.sqlite3",
+            "import-symbols",
+            "game.exe",
+            "syms.json",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::Map(MapArgs::ImportSymbols { map, .. }) => {
+                    assert_eq!(map, PathBuf::from("mid.map.sqlite3"));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Missing positional arguments, extra positional, missing --map, invalid flag values.
+        assert!(parse_args(["map", "import-symbols", "game.exe", "--map", "m.sqlite3"]).is_err());
+        assert!(parse_args(["map", "import-symbols", "--map", "m.sqlite3"]).is_err());
+        assert!(parse_args([
+            "map",
+            "import-symbols",
+            "game.exe",
+            "a.json",
+            "b.json",
+            "--map",
+            "m.sqlite3",
+        ])
+        .is_err());
+        assert!(parse_args(["map", "import-symbols", "game.exe", "a.json"]).is_err());
+        assert!(parse_args([
+            "map",
+            "import-symbols",
+            "game.exe",
+            "a.json",
+            "--map",
+            "m.sqlite3",
+            "--dry-run=1",
+        ])
+        .is_err());
+        assert!(parse_args([
+            "map",
+            "set-name",
+            "game.exe",
+            "0x1000",
+            "Foo",
+            "--map",
+            "m.sqlite3",
+            "--dry-run",
+        ])
+        .is_err());
+
+        let help = format_help(Some("map"));
+        assert!(
+            help.contains("import-symbols <pe> <file>"),
+            "map --help missing import-symbols:\n{help}"
+        );
     }
 }
