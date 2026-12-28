@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use graph::CallGraph;
 use pe64::Pe64;
-use rtti::{decode_this_adjustor, RttiIndex, VcallConfidence};
+use rtti::{decode_this_adjustor, extract_papyrus_natives, RttiIndex, VcallConfidence};
 use serde_json::Value;
 
 fn workspace_root() -> PathBuf {
@@ -822,5 +822,22 @@ fn non_cfg_register_loaded_vtable_call_resolves_leaf_derived() {
         vc.candidates[0].resolved_target_rva,
         internal_rva(entry, "LeafDerived::compute")
     );
+}
+
+#[test]
+fn negative_fixture_v1_has_no_papyrus_rtti() {
+    let path = workspace_root().join("fixtures/build/fixture_v1.dll");
+    let pe = Pe64::open(&path).expect("load fixture_v1.dll");
+    let cg = CallGraph::build(&pe);
+    let rtti = RttiIndex::scan_without_vcalls(&pe, &cg);
+    let report = extract_papyrus_natives(&pe, &cg, &rtti);
+
+    assert_eq!(report.summary.extracted_count, 0);
+    assert!(!report.summary.reliable);
+    assert_eq!(
+        report.summary.reliability_note,
+        "no BSScript NativeFunctionBase/NativeFunction RTTI classes found"
+    );
+    assert!(report.functions.is_empty());
 }
 

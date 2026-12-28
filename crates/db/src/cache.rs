@@ -18,7 +18,7 @@ use rtti::{
 };
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
-use rusqlite::{params, Connection, OpenFlags, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension as _, Transaction};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1000,6 +1000,8 @@ pub fn write_cache_db_direct(
     let rtti_summary_json = canonical_json_string(&serde_json::to_value(&rtti_summary)?);
     let image_base = pe.image_base;
     let image_base_hex = format!("0x{image_base:x}");
+    // Lets `view --map` pick the names that belong to this exact program.
+    let pe_sha256 = pe.sha256_hex();
 
     let mut counts = CacheTableCounts::default();
     let mut rows_since_check = 0usize;
@@ -1017,6 +1019,7 @@ pub fn write_cache_db_direct(
                 ("image_base", &image_base.to_string()),
                 ("image_base_hex", &image_base_hex),
                 ("source_bundle", "direct"),
+                ("pe_sha256", &pe_sha256),
                 ("pe_summary_json", &pe_summary_json),
                 ("graph_summary_json", &graph_summary_json),
                 ("rtti_summary_json", &rtti_summary_json),
@@ -1473,6 +1476,7 @@ struct IngestState<'tx, 'conn, 'g> {
     schema: Option<String>,
     binary_name: Option<String>,
     image_base: Option<u64>,
+    pe_sha256: Option<String>,
     declared_functions: Option<u64>,
     declared_call_edges: Option<u64>,
     declared_indirect_calls: Option<u64>,
@@ -1504,6 +1508,7 @@ impl<'tx, 'conn, 'g> IngestState<'tx, 'conn, 'g> {
             schema: None,
             binary_name: None,
             image_base: None,
+            pe_sha256: None,
             declared_functions: None,
             declared_call_edges: None,
             declared_indirect_calls: None,
@@ -2387,6 +2392,21 @@ impl<'de> Visitor<'de> for BundleStreamSeed<'_, '_, '_, '_> {
                     })?;
                     self.state.image_base = Some(base);
                 }
+                "pe_sha256" => {
+                    let val: Value = map.next_value()?;
+                    if !val.is_null() {
+                        let sha = val.as_str().ok_or_else(|| {
+                            self.state.fail(DbError::Message(
+                                "invalid callmap.v1 bundle: field `pe_sha256` must be a string"
+                                    .to_string(),
+                            ))
+                        })?;
+                        let trimmed = sha.trim();
+                        if !trimmed.is_empty() {
+                            self.state.pe_sha256 = Some(trimmed.to_ascii_lowercase());
+                        }
+                    }
+                }
                 "pe_summary" => {
                     let val: Value = map.next_value()?;
                     if !val.is_object() {
@@ -2762,6 +2782,9 @@ pub fn ingest_bundle_json(
         ] {
             state.insert_meta(k, v)?;
         }
+        if let Some(sha) = state.pe_sha256.clone() {
+            state.insert_meta("pe_sha256", &sha)?;
+        }
 
         if !state.pending_hook_va.is_empty() {
             let mut upd = state
@@ -2907,7 +2930,7 @@ impl CacheDb {
             db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
-        conn.execute_batch("PRAGMA query_only = ON;")?;
+        conn.execute_batch("PRAGMA busy_timeout = 2000; PRAGMA query_only = ON;")?;
         Ok(Self { conn })
     }
 
@@ -4064,4 +4087,214 @@ impl CacheDb {
             rows,
         })
     }
+
+    /// Fetch the compact function catalog joined with primary vtable class ownership for live views.
+    pub fn live_catalog(&self) -> Result<CacheLiveCatalog, DbError> {
+        let meta = self.get_meta()?;
+        let binary_name = meta.get("binary_name").cloned().unwrap_or_default();
+        let image_base = meta
+            .get("image_base")
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let pe_sha256 = meta.get("pe_sha256").cloned();
+
+        let mut stmt = self.conn.prepare(
+            "SELECT f.primary_rva, f.name, f.display_name, f.size_bytes, f.insn_count,
+                    f.is_thunk, f.has_cold_chunks, f.callers_count, f.callees_count,
+                    f.provenance,
+                    (SELECT vs.class_name FROM vtable_slots vs
+                     WHERE vs.resolved_target_rva = f.primary_rva
+                     ORDER BY vs.is_primary DESC, vs.subobject_offset ASC, vs.slot_index ASC,
+                              vs.class_name ASC, vs.vtable_rva ASC
+                     LIMIT 1) AS class_name
+             FROM functions f
+             ORDER BY f.primary_rva",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut functions = Vec::new();
+        let mut total_code_bytes = 0u64;
+        while let Some(r) = rows.next()? {
+            let size_bytes = r.get::<_, i64>(3)?.max(0) as u32;
+            total_code_bytes += u64::from(size_bytes);
+            functions.push(CacheFunctionCatalogRow {
+                primary_rva: r.get::<_, i64>(0)? as u32,
+                name: r.get(1)?,
+                display_name: r.get(2)?,
+                size_bytes,
+                insn_count: r.get::<_, i64>(4)?.max(0) as u32,
+                is_thunk: r.get::<_, i64>(5)? != 0,
+                has_cold_chunks: r.get::<_, i64>(6)? != 0,
+                callers_count: r.get::<_, i64>(7)?.max(0) as u32,
+                callees_count: r.get::<_, i64>(8)?.max(0) as u32,
+                provenance: r.get(9)?,
+                class_name: r.get(10)?,
+            });
+        }
+
+        Ok(CacheLiveCatalog {
+            binary_name,
+            image_base,
+            pe_sha256,
+            total_code_bytes,
+            functions,
+        })
+    }
+
+    /// Fetch callers, callees, and vtable slots for a single function RVA on demand.
+    pub fn function_detail(
+        &self,
+        rva: u32,
+        edge_limit: usize,
+    ) -> Result<Option<CacheFunctionDetail>, DbError> {
+        let rva_i = rva as i64;
+        let lim_i = i64::try_from(edge_limit).unwrap_or(i64::MAX);
+        let row_opt = self
+            .conn
+            .query_row(
+                "SELECT f.primary_rva, f.name, f.display_name, f.size_bytes, f.insn_count,
+                        f.is_thunk, f.has_cold_chunks, f.callers_count, f.callees_count,
+                        f.provenance,
+                        (SELECT vs.class_name FROM vtable_slots vs
+                         WHERE vs.resolved_target_rva = f.primary_rva
+                         ORDER BY vs.is_primary DESC, vs.subobject_offset ASC, vs.slot_index ASC,
+                                  vs.class_name ASC, vs.vtable_rva ASC
+                         LIMIT 1) AS class_name
+                 FROM functions f
+                 WHERE f.primary_rva = ?",
+                [rva_i],
+                |r| {
+                    Ok(CacheFunctionCatalogRow {
+                        primary_rva: r.get::<_, i64>(0)? as u32,
+                        name: r.get(1)?,
+                        display_name: r.get(2)?,
+                        size_bytes: r.get::<_, i64>(3)?.max(0) as u32,
+                        insn_count: r.get::<_, i64>(4)?.max(0) as u32,
+                        is_thunk: r.get::<_, i64>(5)? != 0,
+                        has_cold_chunks: r.get::<_, i64>(6)? != 0,
+                        callers_count: r.get::<_, i64>(7)?.max(0) as u32,
+                        callees_count: r.get::<_, i64>(8)?.max(0) as u32,
+                        provenance: r.get(9)?,
+                        class_name: r.get(10)?,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(row) = row_opt else {
+            return Ok(None);
+        };
+
+        let mut callers_stmt = self.conn.prepare(
+            "SELECT DISTINCT e.caller_rva, COALESCE(f.display_name, printf('sub_%x', e.caller_rva)), e.kind
+             FROM call_edges e
+             LEFT JOIN functions f ON f.primary_rva = e.caller_rva
+             WHERE e.callee_rva = ?
+             ORDER BY e.caller_rva, e.kind
+             LIMIT ?",
+        )?;
+        let mut callers = Vec::new();
+        let mut crows = callers_stmt.query(params![rva_i, lim_i])?;
+        while let Some(r) = crows.next()? {
+            let crva = r.get::<_, i64>(0)? as u32;
+            callers.push(CacheEdgeBrief {
+                rva: crva,
+                rva_hex: format!("0x{crva:x}"),
+                display_name: r.get(1)?,
+                kind: r.get(2)?,
+            });
+        }
+
+        let mut callees_stmt = self.conn.prepare(
+            "SELECT DISTINCT e.callee_rva,
+                    COALESCE(e.import_display, f.display_name, printf('sub_%x', e.callee_rva)),
+                    e.kind
+             FROM call_edges e
+             LEFT JOIN functions f ON f.primary_rva = e.callee_rva
+             WHERE e.caller_rva = ?
+             ORDER BY e.callee_rva, e.kind
+             LIMIT ?",
+        )?;
+        let mut callees = Vec::new();
+        let mut erows = callees_stmt.query(params![rva_i, lim_i])?;
+        while let Some(r) = erows.next()? {
+            let erva = r.get::<_, i64>(0)? as u32;
+            callees.push(CacheEdgeBrief {
+                rva: erva,
+                rva_hex: format!("0x{erva:x}"),
+                display_name: r.get(1)?,
+                kind: r.get(2)?,
+            });
+        }
+
+        let mut vt_stmt = self.conn.prepare(
+            "SELECT class_name, slot_index, subobject_offset
+             FROM vtable_slots
+             WHERE resolved_target_rva = ?
+             ORDER BY is_primary DESC, class_name, slot_index
+             LIMIT 32",
+        )?;
+        let mut vtable_slots = Vec::new();
+        let mut vrows = vt_stmt.query([rva_i])?;
+        while let Some(r) = vrows.next()? {
+            let cls: String = r.get(0)?;
+            let slot: i64 = r.get(1)?;
+            let off: i64 = r.get(2)?;
+            if off == 0 {
+                vtable_slots.push(format!("{cls}::slot_{slot}"));
+            } else {
+                vtable_slots.push(format!("{cls}+0x{off:x}::slot_{slot}"));
+            }
+        }
+
+        Ok(Some(CacheFunctionDetail {
+            row,
+            callers,
+            callees,
+            vtable_slots,
+        }))
+    }
 }
+
+/// Compact per-function metadata row returned by [`CacheDb::live_catalog`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheFunctionCatalogRow {
+    pub primary_rva: u32,
+    pub name: Option<String>,
+    pub display_name: String,
+    pub size_bytes: u32,
+    pub insn_count: u32,
+    pub is_thunk: bool,
+    pub has_cold_chunks: bool,
+    pub callers_count: u32,
+    pub callees_count: u32,
+    pub provenance: String,
+    pub class_name: Option<String>,
+}
+
+/// Full binary catalog loaded from a `callmap.sqlite.v1` cache for the live progress view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheLiveCatalog {
+    pub binary_name: String,
+    pub image_base: u64,
+    pub pe_sha256: Option<String>,
+    pub total_code_bytes: u64,
+    pub functions: Vec<CacheFunctionCatalogRow>,
+}
+
+/// Compact caller/callee edge record for the live-view function inspector drawer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheEdgeBrief {
+    pub rva: u32,
+    pub rva_hex: String,
+    pub display_name: String,
+    pub kind: String,
+}
+
+/// Detailed on-demand record for a single function in `callmap.sqlite.v1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheFunctionDetail {
+    pub row: CacheFunctionCatalogRow,
+    pub callers: Vec<CacheEdgeBrief>,
+    pub callees: Vec<CacheEdgeBrief>,
+    pub vtable_slots: Vec<String>,
+}
+

@@ -5,6 +5,7 @@
 mod args;
 mod commands;
 mod format;
+mod server;
 
 use std::env;
 use std::io::{self, Write as _};

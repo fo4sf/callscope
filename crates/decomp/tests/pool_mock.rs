@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -391,6 +392,101 @@ fn main() {
     );
     println!("test pool_mock::adaptive_timeout_scales_with_size ... ok");
 
+    // 7. on_function_done callback fires for success, failure/timeout, and ICF twin of a failed
+    //    canonical function (which propagates TimedOut rather than DedupedIcf).
+    std::env::set_var("CALLSCOPE_MOCK_MODE", "timeout_once");
+    for gf in &mut graph.functions {
+        if gf.primary_rva == dispatch {
+            gf.insn_count = 4;
+        }
+    }
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let observed_cb = Arc::clone(&observed);
+    let mut cfg_cb = DecompPoolConfig::new(wb.clone());
+    cfg_cb.workers = Some(1);
+    cfg_cb.timeout_ms = 200;
+    cfg_cb.adaptive_timeout = false;
+    cfg_cb.on_function_done = Some(Arc::new(move |df| {
+        observed_cb.lock().unwrap().push((
+            df.primary_rva,
+            df.status.clone(),
+            df.deduped_from_rva,
+            df.error.clone(),
+        ));
+    }));
+    let (res_cb, sum_cb) = DecompPool::decompile_batch(
+        &pe,
+        &pe_path,
+        &graph,
+        &rtti,
+        &symbols,
+        &[twin, canon, dispatch],
+        &cfg_cb,
+        None,
+    )
+    .expect("failed ICF twin callback batch");
+    assert_eq!(sum_cb.succeeded, 1, "expected dispatch to succeed: {sum_cb:?}");
+    assert_eq!(
+        sum_cb.timed_out, 2,
+        "expected both canonical and ICF twin to count as timed_out: {sum_cb:?}"
+    );
+    assert_eq!(
+        sum_cb.deduped_icf, 0,
+        "failed ICF twin must not increment deduped_icf: {sum_cb:?}"
+    );
+    assert_eq!(res_cb[0].primary_rva, twin);
+    assert_eq!(res_cb[0].status, DecompStatus::TimedOut);
+    assert!(res_cb[0].c_code.is_none());
+    assert_eq!(res_cb[0].deduped_from_rva, Some(canon));
+    assert!(
+        res_cb[0]
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains(&format!("0x{canon:x}")) && e.contains("timed out")),
+        "expected failed ICF twin error to include canonical RVA and cause, got {:?}",
+        res_cb[0].error
+    );
+    assert_eq!(res_cb[1].primary_rva, canon);
+    assert_eq!(res_cb[1].status, DecompStatus::TimedOut);
+    assert_eq!(res_cb[2].primary_rva, dispatch);
+    assert_eq!(res_cb[2].status, DecompStatus::Ok);
+
+    let events = observed.lock().unwrap();
+    assert_eq!(events.len(), 3, "expected on_function_done for all 3 targets: {events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|(rva, st, from, _)| *rva == canon && *st == DecompStatus::TimedOut && from.is_none()),
+        "expected canonical TimedOut callback: {events:?}"
+    );
+    assert!(
+        events.iter().any(|(rva, st, from, err)| *rva == twin
+            && *st == DecompStatus::TimedOut
+            && *from == Some(canon)
+            && err.as_deref().is_some_and(|e| e.contains("timed out"))),
+        "expected ICF twin TimedOut callback: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|(rva, st, from, _)| *rva == dispatch && *st == DecompStatus::Ok && from.is_none()),
+        "expected dispatch Ok callback: {events:?}"
+    );
+    println!("test pool_mock::on_function_done_and_failed_icf_twin ... ok");
+
+    // 8. Duplicate RVA in target_rvas does not self-dedup as an ICF twin of itself.
+    std::env::set_var("CALLSCOPE_MOCK_MODE", "normal");
+    let (res_dup, sum_dup) =
+        DecompPool::decompile_batch(&pe, &pe_path, &graph, &rtti, &symbols, &[clean, clean], &cfg, None)
+            .expect("duplicate RVA batch");
+    assert_eq!(sum_dup.succeeded, 2);
+    assert_eq!(sum_dup.deduped_icf, 0);
+    assert_eq!(res_dup.len(), 2);
+    assert!(res_dup
+        .iter()
+        .all(|r| r.primary_rva == clean && r.status == DecompStatus::Ok && r.deduped_from_rva.is_none()));
+    println!("test pool_mock::duplicate_rva_no_self_dedup ... ok");
+
     let _ = std::fs::remove_dir_all(&tmp);
-    println!("test result: ok. 6 passed; 0 failed; 0 ignored");
+    println!("test result: ok. 8 passed; 0 failed; 0 ignored");
 }

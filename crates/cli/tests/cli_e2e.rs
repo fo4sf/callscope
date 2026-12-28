@@ -2927,8 +2927,8 @@ fn milestone_1b_map_carry_over_overlay_and_dump() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn milestone_2a_native_dump_c_and_both() {
+/// Whether the native decompiler worker was built. Panics when it is required but missing.
+fn native_worker_is_built() -> bool {
     let required = std::env::var("CALLSCOPE_REQUIRE_NATIVE_DECOMP").as_deref() == Ok("1");
     let worker_exe = if cfg!(windows) {
         "callscope-decomp.exe"
@@ -2954,7 +2954,15 @@ fn milestone_2a_native_dump_c_and_both() {
                 wb_dir.display()
             );
         }
-        eprintln!("[cli_e2e] skipping milestone_2a native dump test (worker not built)");
+        eprintln!("[cli_e2e] skipping native dump test (worker not built)");
+        return false;
+    }
+    true
+}
+
+#[test]
+fn milestone_2a_native_dump_c_and_both() {
+    if !native_worker_is_built() {
         return;
     }
 
@@ -4134,6 +4142,468 @@ fn step3_papyrus_synthetic_pe_extract_join_and_rosetta_eval() {
     // 5. Reject --out-pairs without --join.
     let bad = run_cli(["papyrus", src_s, "--out-pairs", pairs_s]);
     assert!(!bad.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Subcommand 25 & 26: progress & view (Live Interactive Progress View)
+// ============================================================================
+
+#[test]
+fn live_view_progress_dump_and_snapshot_e2e() {
+    let dir = temp_dir("live_view_snapshot");
+    let v1 = fixture("fixture_v1.dll");
+    let v1_s = v1.to_str().unwrap();
+    let map_path = dir.join("live.map.sqlite3");
+    let map_s = map_path.to_str().unwrap();
+    let prog_path = dir.join("progress.jsonl");
+    let prog_s = prog_path.to_str().unwrap();
+    let snap_path = dir.join("snapshot.html");
+    let snap_s = snap_path.to_str().unwrap();
+
+    // Verify help advertises view, progress, and dump --progress-log.
+    let gh = assert_ok(&run_cli(["--help"]), "global --help");
+    assert!(gh.contains("view"));
+    assert!(gh.contains("progress"));
+    let dh = assert_ok(&run_cli(["dump", "--help"]), "dump --help");
+    assert!(dh.contains("--progress-log"));
+    let vh = assert_ok(&run_cli(["view", "--help"]), "view --help");
+    assert!(vh.contains("127.0.0.1"));
+    assert!(vh.contains("--snapshot-html"));
+
+    // 1. dump --mode asm --progress-log emits callscope.progress.v1 JSONL rows.
+    assert_ok(
+        &run_cli([
+            "dump",
+            v1_s,
+            "--all",
+            "--mode",
+            "asm",
+            "--limit",
+            "3",
+            "--progress-log",
+            prog_s,
+        ]),
+        "dump --mode asm --progress-log",
+    );
+    let dump_log = fs::read_to_string(&prog_path).expect("dump must create progress log");
+    let dump_rows: Vec<Value> = dump_log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid progress JSONL row"))
+        .collect();
+    assert_eq!(
+        dump_rows.len(),
+        3,
+        "expected 3 rows from dump --limit 3 --progress-log, got {}: {dump_log}",
+        dump_rows.len()
+    );
+    assert!(
+        dump_rows
+            .iter()
+            .all(|r| r["status"].as_str() == Some("decompiled")
+                && r["schema"].as_str() == Some("callscope.progress.v1")),
+        "unexpected dump progress rows: {dump_rows:?}"
+    );
+
+    // 2. progress log adds explicit byte_exact, near_miss, and build_error events.
+    let log_j = assert_json_ok(
+        &run_cli([
+            "progress",
+            "log",
+            prog_s,
+            "0x1000",
+            "byte_exact",
+            "--name",
+            "Fixture::Alpha",
+            "--class",
+            "Fixture",
+            "--size",
+            "64",
+            "--diff-insns",
+            "0",
+            "--agent",
+            "test-agent",
+            "--json",
+        ]),
+        "progress log byte_exact",
+    );
+    assert_eq!(log_j["byte_match"].as_bool(), Some(true));
+
+    // 3. progress import-c2 handles all 3 c2scope JSON shapes.
+    let x64_path = dir.join("x64check.json");
+    let lb_path = dir.join("lbench64.json");
+    let lp_path = dir.join("now.json");
+    fs::write(
+        &x64_path,
+        r#"{"va":"0x140001050","status":"no match","differing_instructions":2,"errors":["8 bytes differ"]}"#,
+    )
+    .unwrap();
+    fs::write(
+        &lb_path,
+        r#"{"140001060":{"size":48,"status":"match","edits":0},"140001070":{"size":96,"status":"does not build","why":"error C2065: missing"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &lp_path,
+        r#"{"rows":[{"va":"0x140001080","size":80,"cpp":"DIFF","verdict":"agrees","why":"scheduling order"}]}"#,
+    )
+    .unwrap();
+
+    for p in [&x64_path, &lb_path, &lp_path] {
+        let imp = assert_json_ok(
+            &run_cli([
+                "progress",
+                "import-c2",
+                p.to_str().unwrap(),
+                "--out",
+                prog_s,
+                "--image-base",
+                "0x140000000",
+                "--compiler",
+                "19.29",
+                "--json",
+            ]),
+            "progress import-c2",
+        );
+        assert!(imp["imported"].as_u64().unwrap_or(0) >= 1);
+    }
+
+    // 4. progress summary --json reflects latest status per RVA.
+    let sum = assert_json_ok(
+        &run_cli(["progress", "summary", prog_s, "--json"]),
+        "progress summary --json",
+    );
+    assert!(sum["byte_exact"].as_u64().unwrap_or(0) >= 2);
+    assert!(sum["near_miss"].as_u64().unwrap_or(0) >= 1);
+    assert!(sum["equiv_nonmatching"].as_u64().unwrap_or(0) >= 1);
+    assert!(sum["build_error"].as_u64().unwrap_or(0) >= 1);
+
+    // 5. Initialize map DB with one confirmed name and emit offline snapshot HTML.
+    assert_ok(&run_cli(["map", "init", "--map", map_s]), "map init");
+    assert_ok(
+        &run_cli([
+            "map",
+            "set-name",
+            v1_s,
+            "0x1000",
+            "Fixture::Alpha",
+            "--map",
+            map_s,
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "tester",
+            "--batch",
+            "b1",
+            "--evidence",
+            "fixture",
+        ]),
+        "map set-name",
+    );
+    assert_ok(
+        &run_cli([
+            "view",
+            "--pe",
+            v1_s,
+            "--map",
+            map_s,
+            "--progress",
+            prog_s,
+            "--snapshot-html",
+            snap_s,
+        ]),
+        "view --snapshot-html",
+    );
+    let html = fs::read_to_string(&snap_path).expect("read snapshot.html");
+    assert!(html.contains("OFFLINE SNAPSHOT"));
+    assert!(!html.contains("[LOCAL-ONLY"));
+    assert!(html.contains("callscope-snapshot"));
+    assert!(html.contains("Fixture::Alpha"));
+    assert!(!html.contains("https://"));
+    assert!(!html.contains("http://"));
+    let (_, after_tag) = html
+        .split_once("id=\"callscope-snapshot\" type=\"application/json\">")
+        .expect("snapshot script tag");
+    let snap_json = after_tag.split_once("</script>").expect("closing script").0;
+    let snap_val: Value = serde_json::from_str(snap_json).expect("valid snapshot JSON");
+    let safe_md = snap_val["safe_summary_md"]
+        .as_str()
+        .expect("embedded safe_summary_md");
+    assert!(!safe_md.is_empty());
+    assert_eq!(
+        check_clean_room_leaks(safe_md),
+        Vec::<String>::new(),
+        "snapshot safe_summary_md leaked: {safe_md}"
+    );
+    assert_eq!(snap_val["overview"]["map_loaded"].as_bool(), Some(true));
+    assert_eq!(snap_val["overview"]["map_configured"].as_bool(), Some(true));
+
+    // Missing progress file must fail `progress summary` with non-zero status.
+    let missing_prog = dir.join("does_not_exist.jsonl");
+    assert!(
+        !run_cli(["progress", "summary", missing_prog.to_str().unwrap()])
+            .status
+            .success(),
+        "progress summary on missing file must fail"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn live_view_server_streams_live_updates_e2e() {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::TcpStream;
+    use std::process::{Child, Command as ProcCommand, Stdio};
+    use std::time::Duration;
+
+    struct ChildGuard(Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let dir = temp_dir("live_view_server");
+    let v1 = fixture("fixture_v1.dll");
+    let v1_s = v1.to_str().unwrap();
+    let map_path = dir.join("live.map.sqlite3");
+    let map_s = map_path.to_str().unwrap();
+    let prog_path = dir.join("progress.jsonl");
+    let prog_s = prog_path.to_str().unwrap();
+
+    assert_ok(&run_cli(["map", "init", "--map", map_s]), "map init");
+    let funcs_j = assert_json_ok(&run_cli(["funcs", v1_s, "--json"]), "funcs json");
+    let first_rva = format!(
+        "0x{:x}",
+        funcs_j["functions"][0]["primary_rva"]
+            .as_u64()
+            .expect("first primary_rva")
+    );
+
+    let mut child = ProcCommand::new(bin_path())
+        .args([
+            "view",
+            "--pe",
+            v1_s,
+            "--map",
+            map_s,
+            "--progress",
+            prog_s,
+            "--port",
+            "0",
+            "--poll-ms",
+            "40",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn callscope view");
+    let stdout = child.stdout.take().expect("stdout pipe");
+    let _guard = ChildGuard(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut url_line = String::new();
+    reader.read_line(&mut url_line).expect("read bound url line");
+    // Keep draining stdout so the child never hits BrokenPipe if it logs more lines.
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        while matches!(reader.read_line(&mut sink), Ok(n) if n > 0) {
+            sink.clear();
+        }
+    });
+    let url = url_line
+        .split_whitespace()
+        .find(|t| t.starts_with("http://127.0.0.1:"))
+        .unwrap_or_else(|| panic!("missing loopback URL in `{url_line}`"))
+        .to_string();
+    let addr = url.strip_prefix("http://").unwrap().to_string();
+
+    let http_get = |path: &str| -> (String, String) {
+        let mut s = TcpStream::connect(&addr).expect("connect to live view");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        s.flush().unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        let (h, b) = resp.split_once("\r\n\r\n").expect("http split");
+        (h.to_string(), b.to_string())
+    };
+
+    let (root_h, root_b) = http_get("/");
+    assert!(root_h.starts_with("HTTP/1.1 200 OK"));
+    assert!(root_b.contains("LOCAL-ONLY"));
+
+    let (_, ov0_b) = http_get("/api/overview");
+    let ov0: Value = serde_json::from_str(&ov0_b).unwrap();
+    let rev0 = ov0["revision"].as_u64().unwrap_or(0);
+    assert_eq!(ov0["status_counts"]["byte_exact"].as_u64(), Some(0));
+
+    let read_sse_event = |stream: &mut TcpStream, mut carry: String| -> (String, String) {
+        let mut buf = [0u8; 1024];
+        loop {
+            if let Some(pos) = carry.find("event: update") {
+                if let Some(end) = carry[pos..].find("\n\n") {
+                    let frame = carry[pos..pos + end + 2].to_string();
+                    let rest = carry[pos + end + 2..].to_string();
+                    return (frame, rest);
+                }
+            }
+            let n = stream.read(&mut buf).expect("read SSE bytes");
+            assert!(n > 0, "SSE stream closed before event: update (buffer: {carry:?})");
+            carry.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    };
+
+    // Open SSE stream before triggering updates.
+    let mut sse = TcpStream::connect(&addr).expect("connect SSE");
+    sse.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(
+        sse,
+        "GET /api/events HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n"
+    )
+    .unwrap();
+    sse.flush().unwrap();
+    let (init_frame, sse_carry) = read_sse_event(&mut sse, String::new());
+    assert!(init_frame.contains("event: update"));
+
+    // Mutate both progress ledger and WAL map via the CLI while server runs.
+    assert_ok(
+        &run_cli([
+            "progress",
+            "log",
+            prog_s,
+            &first_rva,
+            "byte_exact",
+            "--name",
+            "LiveTest::ExactFn",
+            "--diff-insns",
+            "0",
+        ]),
+        "live progress log",
+    );
+    assert_ok(
+        &run_cli([
+            "map",
+            "set-name",
+            v1_s,
+            &first_rva,
+            "LiveTest::ExactFn",
+            "--map",
+            map_s,
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "e2e",
+            "--batch",
+            "b1",
+            "--evidence",
+            "e2e",
+        ]),
+        "live map set-name",
+    );
+
+    let (upd_frame, _sse_carry) = read_sse_event(&mut sse, sse_carry);
+    assert!(upd_frame.contains("event: update"));
+    drop(sse);
+
+    // Poll until both progress and WAL map changes are reflected.
+    let mut matched = false;
+    for _ in 0..30 {
+        let (_, ov_b) = http_get("/api/overview");
+        let ov: Value = serde_json::from_str(&ov_b).unwrap();
+        if ov["revision"].as_u64().unwrap_or(0) > rev0
+            && ov["status_counts"]["byte_exact"].as_u64() == Some(1)
+            && ov["map_counts"]["confirmed"].as_u64() == Some(1)
+        {
+            matched = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(matched, "expected live view overview to reflect byte_exact + confirmed map");
+
+    let (_, det_b) = http_get(&format!("/api/function/{first_rva}"));
+    let det: Value = serde_json::from_str(&det_b).unwrap();
+    assert_eq!(det["byte_match"].as_bool(), Some(true));
+    assert_eq!(det["timeline"].as_array().unwrap().len(), 1);
+
+    let (ss_h, ss_b) = http_get("/api/safe-summary");
+    assert!(ss_h.starts_with("HTTP/1.1 200 OK"));
+    let ss: Value = serde_json::from_str(&ss_b).unwrap();
+    assert_eq!(ss["byte_exact"].as_u64(), Some(1));
+    assert_eq!(ss["mapped_confirmed"].as_u64(), Some(1));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dump_c_reports_an_unwritable_progress_log() {
+    if !native_worker_is_built() {
+        return;
+    }
+    let dir = temp_dir("dump_log_error");
+    let v1 = fixture("fixture_v1.dll");
+    let v1_s = v1.to_str().unwrap();
+    let dump = |log: &str| {
+        run_cli(["dump", v1_s, "entry_alpha", "--mode", "c", "--progress-log", log])
+    };
+
+    let good = dir.join("log.jsonl");
+    assert_ok(&dump(good.to_str().unwrap()), "dump with a good log");
+    let row: Value = serde_json::from_str(fs::read_to_string(&good).unwrap().trim()).unwrap();
+    assert_eq!(row["status"].as_str(), Some("decompiled"));
+
+    // A folder cannot be opened as a log: stop before any work.
+    let out = dump(dir.to_str().unwrap());
+    assert!(!out.status.success(), "an unwritable log must fail the run");
+    assert!(out.stdout.is_empty());
+
+    // The disk fills up during the run: keep the output, but fail.
+    if cfg!(target_os = "linux") {
+        let out = dump("/dev/full");
+        assert!(!out.status.success(), "a lost log row must fail the run");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("entry_alpha"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("progress log"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn view_uses_names_of_the_program_the_database_was_made_from() {
+    let dir = temp_dir("view_builds");
+    let (v1, v2) = (fixture("fixture_v1.dll"), fixture("fixture_v2.dll"));
+    let (v1_s, v2_s) = (v1.to_str().unwrap(), v2.to_str().unwrap());
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (db, map, snap) = (path("v1.sqlite3"), path("m.sqlite3"), path("s.html"));
+
+    assert_ok(&run_cli(["export", v1_s, "--sqlite", &db]), "export v1");
+    assert_ok(&run_cli(["map", "init", "--map", &map]), "map init");
+    for (pe, name) in [(v1_s, "OldBuildName"), (v2_s, "NewBuildName")] {
+        let args = [
+            "map", "set-name", pe, "0x1000", name, "--map", &map, "--confidence", "confirmed",
+            "--agent", "t", "--batch", "b", "--evidence", "t",
+        ];
+        assert_ok(&run_cli(args), "map set-name");
+    }
+
+    // The newest build in the map is v2, but the database was made from v1.
+    let view = ["view", "--db", &db, "--map", &map, "--snapshot-html", &snap];
+    assert_ok(&run_cli(view), "view --db --map");
+    let html = fs::read_to_string(&snap).unwrap();
+    assert!(html.contains("OldBuildName") && !html.contains("NewBuildName"));
+
+    // A program that does not belong to the database is refused.
+    assert!(!run_cli(view.iter().copied().chain(["--pe", v2_s])).status.success());
+    assert_ok(&run_cli(view.iter().copied().chain(["--pe", v1_s])), "view --db --pe");
 
     let _ = fs::remove_dir_all(&dir);
 }

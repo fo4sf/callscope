@@ -2217,23 +2217,6 @@ mod tests {
     }
 
     #[test]
-    fn negative_fixture_v1_has_no_papyrus_rtti() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/build/fixture_v1.dll");
-        let pe = Pe64::open(path).expect("load fixture_v1.dll");
-        let cg = CallGraph::build(&pe);
-        let rtti = RttiIndex::scan_without_vcalls(&pe, &cg);
-        let report = extract_papyrus_natives(&pe, &cg, &rtti);
-
-        assert_eq!(report.summary.extracted_count, 0);
-        assert!(!report.summary.reliable);
-        assert_eq!(
-            report.summary.reliability_note,
-            "no BSScript NativeFunctionBase/NativeFunction RTTI classes found"
-        );
-        assert!(report.functions.is_empty());
-    }
-
-    #[test]
     fn join_csv_and_symbols_json_handle_case_duplicates_and_collisions() {
         let mk = |class: &str, func: &str, rva: u32, kind: PapyrusCallbackKind| {
             PapyrusNativeFunction {

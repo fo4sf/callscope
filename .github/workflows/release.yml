@@ -35,6 +35,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $tag = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_TAG } else { $env:REF_NAME }
           if ($tag -notmatch '^v[0-9A-Za-z._-]+$') { throw "Invalid release tag: $tag" }
           "tag=$tag" >> $env:GITHUB_OUTPUT
@@ -53,13 +54,18 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run Windows unit tests & Clippy gate
+        shell: pwsh
         run: |
-          cargo test --workspace --lib
-          cargo clippy --workspace --all-targets -- -D warnings
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --workspace --lib --bins
+          cargo test --locked -p decomp --test pool_mock
+          cargo test --locked -p callscope --test live_view_e2e
+          cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run Python companion script tests
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $env:PYTHONDONTWRITEBYTECODE = "1"
           python -m unittest scripts/test_scripts.py -v
 
@@ -71,9 +77,12 @@ jobs:
           cmake --build target/worker-build --config Release --parallel
 
       - name: Build release binary (static CRT — no VCRUNTIME140.dll dependency)
+        shell: pwsh
         env:
           RUSTFLAGS: -C target-feature=+crt-static
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin callscope
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --locked --target x86_64-pc-windows-msvc --bin callscope
 
       - name: Smoke test, verify zero VCRUNTIME imports on BOTH executables & package Windows archive
         shell: pwsh

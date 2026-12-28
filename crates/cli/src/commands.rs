@@ -15,9 +15,11 @@ use addrlib::{
     PluginScanReport, ScanOptions,
 };
 use db::{
-    ingest_bundle_json, write_cache_db_direct, AddNoteRequest, CacheDb, CarryOverRequest,
-    CarryOverSummary, DbError, MapConfidence, MapDb, MapEntityKind, RosettaSeedRequest,
-    RosettaSeedSummary, SetNameRequest,
+    append_progress_event, decode_utf8_no_bom, import_c2scope_json_detailed, ingest_bundle_json,
+    parse_u64_addr, read_all_progress_events, summarize_progress, write_cache_db_direct,
+    AddNoteRequest, CacheDb, CacheEdgeBrief, CacheFunctionCatalogRow, CarryOverRequest,
+    CarryOverSummary, DbError, FinishStatus, MapConfidence, MapDb, MapEntityKind, ProgressEvent,
+    ProgressLogWriter, RosettaSeedRequest, RosettaSeedSummary, SetNameRequest,
 };
 use decomp::{
     check_target_unpacked, disassemble_function, filter_discovered_functions, locate_worker,
@@ -66,14 +68,15 @@ use trace::{
 use crate::args::{
     parse_u32_auto, AddrlibCheckArgs, CalleesArgs, CallersArgs, Command, DbArgs, DumpArgs,
     ExportArgs, FuncsArgs, GlobalOpts, HookArgs, InfoArgs, MapArgs, MergeTraceArgs, PapyrusArgs,
-    PathArgs, RelocArgs, RosettaArgs, RosettaEvalArgs, RttiArgs, ScanContractsArgs, SigArgs,
-    UnwindDumpArgs, UpdateCheckArgs, VcallArgs, XrefsArgs,
+    PathArgs, ProgressArgs, RelocArgs, RosettaArgs, RosettaEvalArgs, RttiArgs, ScanContractsArgs,
+    SigArgs, UnwindDumpArgs, UpdateCheckArgs, VcallArgs, ViewArgs, XrefsArgs,
 };
 use crate::format::{
     display_name, escape_display_string, fmt_eh_kind, fmt_hex_bytes, fmt_opt_rva, fmt_rva,
     fmt_section_perms, fmt_signed_hex, fmt_va, opt_symbol_name, truncate_str, write_kv,
     write_section, Align, Table,
 };
+use crate::server::{build_snapshot_html, run_server_blocking, LiveViewConfig, PeViewSeed};
 
 /// Error returned by CLI command execution, distinguishing memory budget limits (exit code 3)
 /// from general CLI/parse/I/O errors (exit code 1).
@@ -630,6 +633,8 @@ pub fn execute(
         Command::Rosetta(args) => cmd_rosetta(&args, global, guard),
         Command::RosettaEval(args) => cmd_rosetta_eval(&args, global, guard),
         Command::Papyrus(args) => cmd_papyrus(&args, global, guard),
+        Command::View(args) => cmd_view(&args, global, guard),
+        Command::Progress(args) => cmd_progress(&args, global, guard),
     }
 }
 
@@ -8257,7 +8262,12 @@ fn cmd_dump(
 
     if mode == "asm" {
         let mut functions = Vec::with_capacity(target_rvas.len());
+        let mut log = match &args.progress_log {
+            Some(path) => Some(ProgressLogWriter::open(path)?),
+            None => None,
+        };
         for &rva in &target_rvas {
+            let t0 = std::time::Instant::now();
             let mut dis = disassemble_function(
                 &ctx.pe,
                 &ctx.graph,
@@ -8267,7 +8277,17 @@ fn cmd_dump(
                 &dump_opts,
             )
             .map_err(|e: DumpError| CommandError::Message(e.to_string()))?;
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
             dis.notes = collect_notes(dis.primary_rva)?;
+            if let Some(log) = &mut log {
+                let mut ev = ProgressEvent::new(dis.primary_rva, FinishStatus::Decompiled);
+                ev.name = Some(dis.name.clone());
+                ev.size_bytes = ctx.graph.func(dis.primary_rva).map(|gf| gf.size_bytes);
+                ev.tool = Some("callscope-disasm".to_string());
+                ev.elapsed_ms = Some(elapsed_ms);
+                ev.note = Some("disassembled (asm mode)".to_string());
+                log.append(&ev)?;
+            }
             functions.push(dis);
         }
         if global.json {
@@ -8298,6 +8318,28 @@ fn cmd_dump(
     pool_cfg.adaptive_timeout = !args.fixed_timeout;
     pool_cfg.recycle_after = args.recycle_after;
     pool_cfg.force_packed = args.force_packed;
+    // Open the log before any worker starts, so that an unwritable path stops the run at once.
+    let log_sink = match &args.progress_log {
+        Some(path) => Some(std::sync::Arc::new(ProgressLogSink::new(
+            ProgressLogWriter::open(path)?,
+        ))),
+        None => None,
+    };
+    if let Some(sink) = &log_sink {
+        let sink = std::sync::Arc::clone(sink);
+        let sizes: HashMap<u32, u32> = ctx
+            .graph
+            .functions
+            .iter()
+            .map(|gf| (gf.primary_rva, gf.size_bytes))
+            .collect();
+        pool_cfg.on_function_done = Some(std::sync::Arc::new(move |df: &DecompiledFunction| {
+            sink.append(&decomp_progress_event(
+                df,
+                sizes.get(&df.primary_rva).copied(),
+            ));
+        }));
+    }
 
     let (decompiled, summary) = DecompPool::decompile_batch(
         &ctx.pe,
@@ -8310,6 +8352,13 @@ fn cmd_dump(
         Some(guard),
     )
     .map_err(map_decomp_err)?;
+
+    // The decompiled output is still printed when the log could not be written, but the run fails.
+    let log_error = log_sink.as_ref().and_then(|s| s.first_error());
+    if let Some(e) = &log_error {
+        eprintln!("error: some results are missing from the progress log: {e}");
+    }
+    let finish = |output: String| CommandOutcome::with_code(output, u8::from(log_error.is_some()));
 
     let discovered_candidates = if args.discover {
         Some(filter_discovered_functions(
@@ -8331,7 +8380,7 @@ fn cmd_dump(
                 functions: decompiled,
                 discovered_candidates,
             };
-            return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+            return Ok(finish(to_pretty_json(&payload)?));
         }
         let mut out = String::new();
         for (i, f) in decompiled.iter().enumerate() {
@@ -8361,7 +8410,7 @@ fn cmd_dump(
                 let _ = writeln!(out, "//   {} ({})", c.rva_hex, c.first_insn);
             }
         }
-        return Ok(CommandOutcome::ok(out));
+        return Ok(finish(out));
     }
 
     // `mode == "both"`
@@ -8393,7 +8442,7 @@ fn cmd_dump(
             functions: entries,
             discovered_candidates,
         };
-        return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+        return Ok(finish(to_pretty_json(&payload)?));
     }
 
     let mut out = String::new();
@@ -8429,7 +8478,7 @@ fn cmd_dump(
             let _ = writeln!(out, "//   {} ({})", c.rva_hex, c.first_insn);
         }
     }
-    Ok(CommandOutcome::ok(out))
+    Ok(finish(out))
 }
 
 // ============================================================================
@@ -9391,6 +9440,452 @@ fn cmd_papyrus(
     Ok(CommandOutcome::ok(out))
 }
 
+/// Progress log used by `dump --mode c|both`. Workers append from several threads, and cannot
+/// return an error themselves, so the first one is kept for the end of the run.
+struct ProgressLogSink {
+    state: std::sync::Mutex<(ProgressLogWriter, Option<String>)>,
+}
+
+impl ProgressLogSink {
+    fn new(writer: ProgressLogWriter) -> Self {
+        Self {
+            state: std::sync::Mutex::new((writer, None)),
+        }
+    }
+
+    fn append(&self, ev: &ProgressEvent) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (writer, first_error) = &mut *state;
+        if let Err(e) = writer.append(ev) {
+            first_error.get_or_insert_with(|| e.to_string());
+        }
+    }
+
+    fn first_error(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
+    }
+}
+
+/// Describe one finished decompiler job as a progress row.
+fn decomp_progress_event(df: &DecompiledFunction, size_bytes: Option<u32>) -> ProgressEvent {
+    let is_icf_twin = df.deduped_from_rva.is_some();
+    let (status, cause, note) = match df.status {
+        DecompStatus::Ok => (FinishStatus::Decompiled, None, df.signature.clone()),
+        DecompStatus::DedupedIcf { canonical_rva } if df.c_code.is_some() => (
+            FinishStatus::Decompiled,
+            None,
+            Some(format!("ICF twin of 0x{canonical_rva:x}")),
+        ),
+        // Defensive fallback if a caller passes DedupedIcf without code.
+        DecompStatus::DedupedIcf { canonical_rva } => (
+            FinishStatus::Failed,
+            Some("icf_source_failed"),
+            Some(format!(
+                "ICF twin of 0x{canonical_rva:x}, which failed: {}",
+                df.error.as_deref().unwrap_or("no code was produced")
+            )),
+        ),
+        DecompStatus::TimedOut => (
+            FinishStatus::Failed,
+            Some(if is_icf_twin {
+                "icf_source_failed"
+            } else {
+                "timeout"
+            }),
+            df.error.clone(),
+        ),
+        DecompStatus::Crashed => (
+            FinishStatus::Failed,
+            Some(if is_icf_twin {
+                "icf_source_failed"
+            } else {
+                "crashed"
+            }),
+            df.error.clone(),
+        ),
+        DecompStatus::Error => (
+            FinishStatus::Failed,
+            Some(if is_icf_twin {
+                "icf_source_failed"
+            } else {
+                "decomp_error"
+            }),
+            df.error.clone(),
+        ),
+    };
+    let mut ev = ProgressEvent::new(df.primary_rva, status);
+    ev.name = Some(df.name.clone());
+    ev.size_bytes = size_bytes;
+    ev.diff_cause = cause.map(ToOwned::to_owned);
+    ev.tool = Some("callscope-dump".to_string());
+    ev.agent = df.worker_pid.map(|pid| format!("worker-{pid}"));
+    ev.elapsed_ms = Some(df.elapsed_ms);
+    ev.note = note;
+    ev
+}
+
+fn build_pe_view_seed(
+    pe_path: &Path,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<PeViewSeed, CommandError> {
+    // Do not overlay `--map` statically onto PE symbols; `view` loads and watches `--map` live.
+    let mut load_global = global.clone();
+    load_global.map = None;
+    let ctx = AnalysisContext::load_with_profile(pe_path, &load_global, false, guard, None)?;
+    print_packing_warnings(&ctx.pe);
+    let pe_sha256 = Some(ctx.pe.sha256_hex());
+    let binary_name = pe_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| pe_path.display().to_string());
+
+    // Sort vtables deterministically (primary first, lowest subobject offset, class name, RVA)
+    // to match CacheDb::live_catalog's class ownership order.
+    let mut sorted_vtables: Vec<&VtableInfo> = ctx.rtti.vtables.iter().collect();
+    sorted_vtables.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.subobject_offset.cmp(&b.subobject_offset))
+            .then_with(|| a.class_name.cmp(&b.class_name))
+            .then_with(|| a.vtable_rva.cmp(&b.vtable_rva))
+    });
+
+    let mut class_by_rva: HashMap<u32, String> = HashMap::new();
+    let mut vtable_slots: HashMap<u32, Vec<String>> = HashMap::new();
+    for vt in sorted_vtables {
+        for slot in &vt.slots {
+            let target = slot.resolved_target_rva;
+            class_by_rva
+                .entry(target)
+                .or_insert_with(|| vt.class_name.clone());
+            let lbl = if vt.subobject_offset == 0 {
+                format!("{}::slot_{}", vt.class_name, slot.index)
+            } else {
+                format!(
+                    "{}+0x{:x}::slot_{}",
+                    vt.class_name, vt.subobject_offset, slot.index
+                )
+            };
+            let list = vtable_slots.entry(target).or_default();
+            if list.len() < 32 {
+                list.push(lbl);
+            }
+        }
+    }
+
+    let mut functions = Vec::with_capacity(ctx.graph.functions.len());
+    for gf in &ctx.graph.functions {
+        let name = ctx.symbols.name_at(gf.primary_rva).map(ToOwned::to_owned);
+        let disp = name
+            .clone()
+            .unwrap_or_else(|| format!("sub_{:x}", gf.primary_rva));
+        functions.push(CacheFunctionCatalogRow {
+            primary_rva: gf.primary_rva,
+            name,
+            display_name: disp,
+            size_bytes: gf.size_bytes,
+            insn_count: gf.insn_count,
+            is_thunk: gf.is_thunk,
+            has_cold_chunks: gf.chunks.len() > 1,
+            callers_count: ctx.graph.callers(gf.primary_rva).len() as u32,
+            callees_count: ctx.graph.callees(gf.primary_rva, 1).len() as u32,
+            provenance: gf.provenance.as_str().to_string(),
+            class_name: class_by_rva.get(&gf.primary_rva).cloned(),
+        });
+    }
+
+    let mut edges_by_caller: HashMap<u32, Vec<CacheEdgeBrief>> = HashMap::new();
+    let mut edges_by_callee: HashMap<u32, Vec<CacheEdgeBrief>> = HashMap::new();
+    for edge in &ctx.graph.call_edges {
+        let callee_disp = edge
+            .import
+            .as_ref()
+            .map(|imp| imp.display_name())
+            .or_else(|| ctx.symbols.name_at(edge.callee_rva).map(ToOwned::to_owned))
+            .unwrap_or_else(|| format!("sub_{:x}", edge.callee_rva));
+        let caller_disp = ctx
+            .symbols
+            .name_at(edge.caller_rva)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("sub_{:x}", edge.caller_rva));
+        let list_out = edges_by_caller.entry(edge.caller_rva).or_default();
+        if list_out.len() < 40 {
+            list_out.push(CacheEdgeBrief {
+                rva: edge.callee_rva,
+                rva_hex: format!("0x{:x}", edge.callee_rva),
+                display_name: callee_disp,
+                kind: format!("{:?}", edge.kind),
+            });
+        }
+        let list_in = edges_by_callee.entry(edge.callee_rva).or_default();
+        if list_in.len() < 40 {
+            list_in.push(CacheEdgeBrief {
+                rva: edge.caller_rva,
+                rva_hex: format!("0x{:x}", edge.caller_rva),
+                display_name: caller_disp,
+                kind: format!("{:?}", edge.kind),
+            });
+        }
+    }
+
+    Ok(PeViewSeed {
+        binary_name,
+        image_base: ctx.pe.image_base,
+        pe_sha256,
+        functions,
+        edges_by_caller,
+        edges_by_callee,
+        vtable_slots,
+    })
+}
+
+fn cmd_view(
+    args: &ViewArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    // With `--db`, the function list comes from the database and `--pe` only says which program it is.
+    let pe_sha256 = match (&args.db, &args.pe) {
+        (Some(_), Some(pe_path)) => Some(read_pe_build_meta(pe_path, None)?.sha256),
+        _ => None,
+    };
+    let cfg = LiveViewConfig {
+        db: args.db.clone(),
+        map: args.map.clone().or_else(|| global.map.clone()),
+        progress: args.progress.clone(),
+        c2_json: args.c2_json.clone(),
+        pe: args.pe.clone(),
+        pe_sha256,
+        bind: args.bind.clone(),
+        allow_lan: args.allow_lan,
+        port: args.port,
+        poll_ms: args.poll_ms,
+        open_browser: args.open,
+        snapshot_include_unstarted: args.snapshot_include_unstarted,
+    };
+
+    let pe_seed = if cfg.db.is_none() {
+        if let Some(pe_path) = &cfg.pe {
+            Some(build_pe_view_seed(pe_path, global, guard)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(snap_path) = &args.snapshot_html {
+        let html = build_snapshot_html(&cfg, pe_seed).map_err(CommandError::Message)?;
+        if html.len() > 50 * 1024 * 1024 {
+            eprintln!(
+                "warning: offline snapshot HTML is {} ({} bytes), which may be slow to open in a browser; omit --snapshot-include-unstarted or use `callscope view` live mode for very large binaries",
+                format_bytes(html.len() as u64),
+                html.len()
+            );
+        }
+        guard
+            .write_file_checked(snap_path, html.as_bytes())
+            .map_err(map_write_err)?;
+        if global.json {
+            return Ok(CommandOutcome::ok(to_pretty_json(&serde_json::json!({
+                "snapshot_html": snap_path.display().to_string(),
+                "bytes": html.len(),
+            }))?));
+        }
+        return Ok(CommandOutcome::ok(format!(
+            "Wrote offline live-view snapshot to {} ({} bytes)\n",
+            snap_path.display(),
+            html.len()
+        )));
+    }
+
+    run_server_blocking(cfg, pe_seed).map_err(CommandError::Message)?;
+    Ok(CommandOutcome::ok(String::new()))
+}
+
+fn cmd_progress(
+    args: &ProgressArgs,
+    global: &GlobalOpts,
+    _guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    match args {
+        ProgressArgs::Log {
+            file,
+            rva,
+            status,
+            name,
+            class_name,
+            size_bytes,
+            matched_bytes,
+            diff_bytes,
+            diff_insns,
+            cause,
+            tool,
+            agent,
+            compiler,
+            elapsed_ms,
+            note,
+        } => {
+            // Hexadecimal with or without `0x`, like `dump`, the log file and `import-c2`.
+            let parsed_rva = u32::try_from(parse_u64_addr(rva, true)?)
+                .map_err(|_| format!("`<rva>` {rva} does not fit in 32 bits"))?;
+            let parsed_status = FinishStatus::parse(status)?;
+            let mut ev = ProgressEvent::new(parsed_rva, parsed_status);
+            ev.name = name.clone();
+            ev.class_name = class_name.clone();
+            ev.size_bytes = *size_bytes;
+            ev.matched_bytes = *matched_bytes;
+            ev.diff_bytes = *diff_bytes;
+            ev.diff_insns = *diff_insns;
+            ev.diff_cause = cause.clone();
+            ev.tool = tool.clone();
+            ev.agent = agent.clone();
+            ev.compiler = compiler.clone();
+            ev.elapsed_ms = *elapsed_ms;
+            ev.note = note.clone();
+            ev = ev.normalize();
+            append_progress_event(file, &ev)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&ev)?));
+            }
+            Ok(CommandOutcome::ok(format!(
+                "logged {} {} -> {} (byte_match={})\n",
+                ev.rva_hex,
+                ev.name.as_deref().unwrap_or(""),
+                ev.status.as_str(),
+                ev.byte_match
+                    .map(|b| if b { "true" } else { "false" })
+                    .unwrap_or("n/a")
+            )))
+        }
+        ProgressArgs::ImportC2 {
+            input,
+            out_file,
+            image_base,
+            compiler,
+            tool,
+        } => {
+            let bytes = fs::read(input).map_err(|e| {
+                CommandError::Message(format!("failed to read `{}`: {e}", input.display()))
+            })?;
+            let text = decode_utf8_no_bom(&bytes)?;
+            let (events, skipped) = import_c2scope_json_detailed(
+                text,
+                *image_base,
+                compiler.as_deref(),
+                tool.as_deref(),
+            )?;
+            let mut log = ProgressLogWriter::open(out_file)?;
+            let written = log.write_batch(&events)?;
+            let summary = summarize_progress(&events);
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&serde_json::json!({
+                    "imported": written,
+                    "skipped": skipped,
+                    "out_file": out_file.display().to_string(),
+                    "summary": summary,
+                }))?));
+            }
+            let skipped_note = if skipped > 0 {
+                format!(", skipped={skipped}")
+            } else {
+                String::new()
+            };
+            Ok(CommandOutcome::ok(format!(
+                "Imported {} event(s) from {} into {} (byte_exact={} near_miss={} build_error={} failed={}{})\n",
+                written,
+                input.display(),
+                out_file.display(),
+                summary.byte_exact + summary.byte_exact_asm,
+                summary.near_miss,
+                summary.build_error,
+                summary.failed,
+                skipped_note,
+            )))
+        }
+        ProgressArgs::Summary { file } => {
+            if !file.exists() {
+                return Err(CommandError::Message(format!(
+                    "progress log `{}` does not exist",
+                    file.display()
+                )));
+            }
+            let (events, skipped_lines) = read_all_progress_events(file)?;
+            if events.is_empty() && skipped_lines > 0 {
+                return Err(CommandError::Message(format!(
+                    "`{}` is not a readable progress log: none of its {skipped_lines} lines could be used",
+                    file.display()
+                )));
+            }
+            let mut summary = summarize_progress(&events);
+            summary.skipped_lines = skipped_lines;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&summary)?));
+            }
+            let mut out = String::new();
+            write_section(&mut out, "Progress Summary");
+            write_kv(&mut out, "File", file.display().to_string());
+            write_kv(&mut out, "Total Events", summary.total_events.to_string());
+            if skipped_lines > 0 {
+                write_kv(
+                    &mut out,
+                    "Skipped Lines",
+                    format!("{skipped_lines} (unreadable, not counted below)"),
+                );
+            }
+            write_kv(
+                &mut out,
+                "Tracked Functions",
+                summary.tracked_functions.to_string(),
+            );
+            write_kv(
+                &mut out,
+                "Decompiled",
+                format!("{} ({:.1}% of tracked)", summary.with_source, summary.drafted_pct),
+            );
+            write_kv(
+                &mut out,
+                "Compared",
+                format!("{} ({:.1}% of tracked)", summary.match_checked, summary.compared_pct),
+            );
+            write_kv(
+                &mut out,
+                "Byte-Exact",
+                format!(
+                    "{} (asm/goto: {})",
+                    summary.byte_exact + summary.byte_exact_asm,
+                    summary.byte_exact_asm
+                ),
+            );
+            write_kv(
+                &mut out,
+                "Not Byte-Exact",
+                format!(
+                    "{} (near={} equiv={} build={})",
+                    summary.not_byte_exact,
+                    summary.near_miss,
+                    summary.equiv_nonmatching,
+                    summary.build_error
+                ),
+            );
+            write_kv(
+                &mut out,
+                "Exact Rate (compared)",
+                format!("{:.1}%", summary.byte_exact_rate_pct),
+            );
+            write_kv(&mut out, "Drafts Not Compared", summary.decompiled.to_string());
+            write_kv(&mut out, "Tool Failed", summary.failed.to_string());
+            write_kv(&mut out, "In Progress", summary.in_progress.to_string());
+            Ok(CommandOutcome::ok(out))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9408,5 +9903,126 @@ mod tests {
         assert_eq!(parse_strategy_str("inline_14b").unwrap(), StrategyKind::InlineDetour14B);
         assert_eq!(parse_strategy_str("iat").unwrap(), StrategyKind::IatHook);
         assert!(parse_strategy_str("bogus").is_err());
+    }
+
+    fn temp_file(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("callscope_cmd_{}_{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("log.jsonl")
+    }
+
+    fn run_args(args: &[&str]) -> Result<CommandOutcome, CommandError> {
+        let crate::args::CliAction::Run { global, command } =
+            crate::args::parse_args(args.iter().copied()).unwrap()
+        else {
+            panic!("expected a command");
+        };
+        execute(*command, &global, &MemoryGuard::from_spec(pe64::MemoryLimitSpec::Auto, Some(1)))
+    }
+
+    #[test]
+    fn progress_log_reads_bare_addresses_as_hex() {
+        let path = temp_file("hex");
+        let p = path.to_str().unwrap();
+        for rva in ["1180", "0x1180", "1a"] {
+            assert!(run_args(&["progress", "log", p, rva, "byte_exact"]).is_ok());
+        }
+        assert!(run_args(&["progress", "log", p, "0x100000000", "byte_exact"]).is_err());
+        let text = fs::read_to_string(&path).unwrap();
+        let rvas: Vec<u64> = text
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["rva"].as_u64().unwrap())
+            .collect();
+        assert_eq!(rvas, [0x1180, 0x1180, 0x1a]);
+    }
+
+    #[test]
+    fn progress_summary_counts_unreadable_lines_instead_of_stopping() {
+        let path = temp_file("bad");
+        let p = path.to_str().unwrap();
+        fs::write(&path, "{\"rva\":\"0x10\",\"status\":\"byte_exact\"}\n{broken\nnot json\n").unwrap();
+        let json = run_args(&["progress", "summary", p, "--json"]).expect("summary").output;
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!((v["byte_exact"].as_u64(), v["skipped_lines"].as_u64()), (Some(1), Some(2)));
+        let text = run_args(&["progress", "summary", p]).expect("summary").output;
+        assert!(text.contains("Skipped Lines"), "{text}");
+        fs::write(&path, "not a log\nat all\n").unwrap();
+        assert!(run_args(&["progress", "summary", p]).is_err(), "nothing was readable");
+    }
+
+    fn finished(status: DecompStatus, c_code: Option<&str>) -> DecompiledFunction {
+        DecompiledFunction {
+            primary_rva: 0x2000,
+            primary_rva_hex: "0x2000".to_string(),
+            va: 0x1_4000_2000,
+            va_hex: "0x140002000".to_string(),
+            name: "sub_2000".to_string(),
+            status,
+            c_code: c_code.map(ToOwned::to_owned),
+            signature: None,
+            param_count: None,
+            discovered_callees: Vec::new(),
+            switch_tables: Vec::new(),
+            warnings: Vec::new(),
+            elapsed_ms: 1,
+            deduped_from_rva: None,
+            worker_pid: None,
+            error: c_code.is_none().then(|| "timed out after 5 s".to_string()),
+        }
+    }
+
+    #[test]
+    fn copies_of_a_failed_function_are_logged_as_failed() {
+        let twin = DecompStatus::DedupedIcf { canonical_rva: 0x1000 };
+        let ok = decomp_progress_event(&finished(twin.clone(), Some("int f();")), Some(8));
+        assert_eq!(ok.status, FinishStatus::Decompiled);
+        assert_eq!(ok.diff_cause, None);
+        assert!(ok.note.as_deref().unwrap_or("").contains("0x1000"));
+
+        let failed_legacy = decomp_progress_event(&finished(twin, None), Some(8));
+        assert_eq!(failed_legacy.status, FinishStatus::Failed);
+        assert_eq!(failed_legacy.diff_cause.as_deref(), Some("icf_source_failed"));
+        let note = failed_legacy.note.unwrap();
+        assert!(note.contains("0x1000") && note.contains("timed out"), "{note}");
+
+        let mut twin_timeout = finished(DecompStatus::TimedOut, None);
+        twin_timeout.deduped_from_rva = Some(0x1000);
+        let failed_pool = decomp_progress_event(&twin_timeout, Some(8));
+        assert_eq!(failed_pool.status, FinishStatus::Failed);
+        assert_eq!(failed_pool.diff_cause.as_deref(), Some("icf_source_failed"));
+
+        let direct_timeout = decomp_progress_event(&finished(DecompStatus::TimedOut, None), Some(8));
+        assert_eq!(direct_timeout.status, FinishStatus::Failed);
+        assert_eq!(direct_timeout.diff_cause.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn progress_summary_fails_on_missing_file() {
+        let missing = temp_file("missing_summary");
+        let _ = fs::remove_file(&missing);
+        let err = run_args(&["progress", "summary", missing.to_str().unwrap()])
+            .expect_err("missing log must fail");
+        match err {
+            CommandError::Message(msg) => assert!(msg.contains("does not exist"), "{msg}"),
+            other => panic!("expected CommandError::Message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn progress_log_sink_reports_write_errors() {
+        let path = temp_file("sink");
+        let dir = path.parent().unwrap();
+        assert!(ProgressLogWriter::open(dir).is_err(), "a folder is not a log");
+
+        let sink = ProgressLogSink::new(ProgressLogWriter::open(&path).expect("open"));
+        sink.append(&ProgressEvent::new(1, FinishStatus::Decompiled));
+        assert!(sink.first_error().is_none());
+
+        // A file that can only be read stands in for a disk that fills up.
+        let read_only = fs::File::open(&path).unwrap();
+        let sink = ProgressLogSink::new(ProgressLogWriter::from_file(&path, read_only));
+        sink.append(&ProgressEvent::new(2, FinishStatus::Decompiled));
+        assert!(sink.first_error().is_some());
     }
 }

@@ -44,7 +44,7 @@ flowchart LR
     GR --> DEC
     RTTI --> DEC
     DEC --> WRK["worker/\ncallscope-decomp (C++)\npinned Ghidra 12.2, zero Java"]
-    EXP --> CLI["cli\nStandalone callscope binary\n(22 subcommands)"]
+    EXP --> CLI["cli\nStandalone callscope binary\n(26 subcommands)"]
     DB --> CLI
     DEC --> CLI
     EXP --> PY1["scripts/callmap_sqlite.py\nLegacy SQLite helper"]
@@ -60,11 +60,11 @@ flowchart LR
 | **`reloc`** | `crates/reloc` | 3-wave stripped/hinted cross-build binary relocation (`ExactAnchor` -> `StructuralFingerprint` -> `CallgraphPropagation`) with bracketed exact-code disambiguation, `code_changed` detection, compact 256-bit streaming RIP-masked digests and staged `PreparedRelocBinary` low-RAM mode (releasing `old_pe` + `old_graph` before loading `new_pe`), `InlinedIntoCallers` and `Ambiguous` classification, RTTI vtable slot diffing, hook portfolio re-auditing, and the cross-game **`rosetta`** structural matcher (inverted anchor indexes, `--use-rtti` auto-labeling, hub-guarded 1-hop propagation, sequential PE staging). |
 | **`trace`** | `crates/trace` | Native Windows `MDMP` minidump parser (`ThreadListStream`, `ModuleListStream`, `MemoryListStream`, `ExceptionStream`, `Memory64ListStream`), true `.pdata`/`.xdata` virtual stack unwinder with call-graph edge verification and rejected stale-pointer diagnostics, plus `trace.edge.v1` JSONL dynamic trace fusion onto the static call graph with runtime RTTI `rcx_col_rva` annotation. |
 | **`addrlib`** | `crates/addrlib` | Address Library v2 (`HEADER_V2` delta-compressed) and v5 (`HEADER_V5` dense `[u32]`) binary reader/writer, PE/`.pdata`/RTTI/vtable cross-validator catching mid-function, out-of-image, duplicate-RVA, non-code, and ICF-aliased IDs, cross-build diffing (including staged `OldAddrLibSnapshot`), C++/CommonLib plugin contract scanner (`scanner.rs`), fail-closed declarative `callscope.contract.v1` verifier (27 explicit `RefuseStep` codes), and symbolic C++17 `constexpr` guard header emitter. |
-| **`export`** | `crates/export` | Unified `callmap.v1` streaming JSON bundle serializer (`write_json_pretty`), Graphviz DOT and Mermaid (`flowchart LR` + `classDiagram`) exporters, self-contained zero-CDN single-file HTML5 explorer (6 interactive tabs + SVG call neighborhood graph), and zero-address redacted Markdown/JSON exporter (`D-PIP-34` policy) + `check_clean_room_leaks` auditor (including Ghidra-C pseudocode idioms). |
-| **`db`** | `crates/db` | Pure-Rust bundled SQLite (`rusqlite`) backing both `callmap.sqlite.v1` direct cache ingest/queries (`export --sqlite` + `db`, no Python required) and version-portable WAL `callscope.map.v1` maps (confidence tiers `confirmed > carried_over > ai_guess`, claim/anchor audit history, atomic batch rollback, `reloc --carry-over`, `rosetta --seed-map`, and D-PIP-34-checked `--clean-room` JSONL export). |
+| **`export`** | `crates/export` | Unified `callmap.v1` streaming JSON bundle serializer (`write_json_pretty`), Graphviz DOT and Mermaid (`flowchart LR` + `classDiagram`) exporters, self-contained zero-CDN single-file HTML5 explorer (6 interactive tabs + SVG call neighborhood graph), zero-CDN live/snapshot progress dashboard (`view` / `--snapshot-html`), and zero-address redacted Markdown/JSON exporter (`D-PIP-34` policy) + `check_clean_room_leaks` auditor (including Ghidra-C pseudocode idioms). |
+| **`db`** | `crates/db` | Pure-Rust bundled SQLite (`rusqlite`) backing `callmap.sqlite.v1` direct cache ingest/queries (`export --sqlite` + `db`, no Python required) and version-portable WAL `callscope.map.v1` maps (confidence tiers `confirmed > carried_over > ai_guess`, claim/anchor audit history, atomic batch rollback, `reloc --carry-over`, `rosetta --seed-map`, and D-PIP-34-checked `--clean-room` JSONL export), plus append-only `callscope.progress.v1` JSONL ledgers and `c2scope` result importers. |
 | **`decomp`** | `crates/decomp` | Labeled Intel-syntax `iced-x86` disassembly (`dump --mode asm`) with cold-chunk/import/vcall/string/vtable/`--map` overlays, plus multi-process native decompiler pool (`dump --mode c\|both`) with per-function timeouts, worker recycling, crash recovery, child-inclusive `MemoryGuard`, exact-ICF deduplication, lazy RTTI C type generation, and callee discovery filtering. |
 | **`worker/`** | `worker/` | Optional standalone native C++ `callscope-decomp` worker compiled from pinned `Ghidra_12.2_build` (`8ca9077040cc43cd790babcfccf19475622a3e9a`; Apache-2.0 + bundled zlib only, zero Java/Python/GPL) with a native `sleigh_compiler` generating `sleigh/x86-64.sla`. Links MSVC `/MT` static CRT on Windows (`KERNEL32.dll` only — no `VCRUNTIME140.dll` or `MSVCP140.dll`). |
-| **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all **22 subcommands** (`sysinfo`, `info`..`export`, `scan-contracts`, `update-check`, `db`, `map`, `dump`, `rosetta`) with hardware-aware adaptive memory scaling (`--max-ram`, `--low-ram`, `--threads`), plain-English summaries, terminal tables, `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
+| **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all **26 subcommands** (`sysinfo`, `info`..`export`, `scan-contracts`, `update-check`, `db`, `map`, `dump`, `rosetta`, `rosetta-eval`, `papyrus`, `progress`, `view`) with hardware-aware adaptive memory scaling (`--max-ram`, `--low-ram`, `--threads`), plain-English summaries, terminal tables, `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
 | **`scripts/`** | `scripts/` | 100% Python 3.12 stdlib companion tools: `c2scope_odl_bridge.py` (`c2builds` & `odl/pdb_reader` symbol converters + zero-leak `c2scope`/`odl` diagnostic router), `callmap_sqlite.py` (legacy SQLite cache kept for compatibility/parity alongside the built-in Rust `export --sqlite` + `callscope db`), and `test_scripts.py` (`unittest` suite). |
 
 ---
@@ -80,7 +80,7 @@ flowchart LR
 Point yourself at https://github.com/fo4sf/callscope and read TESTING.md first.
 
 - If testing or benchmarking: run the matching mode(s) in TESTING.md (Mode A source/fixtures, Mode B release binary, Mode C plugin scanner), verify the Current Release Focus Areas, and post a clean-room report using the template on Issue #1 or Discussions.
-- If contributing fixes or optimizations: fork https://github.com/fo4sf/callscope, create a feature branch off `main`, do NOT bump `Cargo.toml` version, keep everything strictly clean-room (no game binaries, crash dumps, exported reports, raw hex addresses/RVAs, byte patterns, or local paths), run `cargo test --workspace` (or `--lib` on Windows without clang/ld), `cargo clippy --workspace --all-targets -- -D warnings`, and `python -m unittest discover -s scripts -v`, push your branch to your fork, AND open the pull request against `fo4sf/callscope:main` with `gh pr create --repo fo4sf/callscope --base main --head <your-user>:<branch> --fill`. Do NOT stop after pushing to your fork — verify the PR is open and report the PR URL (or the exact compare link if `gh` cannot create it), a concise summary, clean-room before/after timings & peak RAM (if applicable), and exact verification results.
+- If contributing fixes or optimizations: fork https://github.com/fo4sf/callscope, create a feature branch off `main`, do NOT bump `Cargo.toml` version, keep everything strictly clean-room (no game binaries, crash dumps, exported reports, raw hex addresses/RVAs, byte patterns, or local paths), run `cargo test --workspace` (or `cargo test --workspace --lib --bins`, `cargo test -p decomp --test pool_mock`, and `cargo test -p callscope --test live_view_e2e` on Windows without clang/ld), `cargo clippy --workspace --all-targets -- -D warnings`, and `python -m unittest discover -s scripts -v`, push your branch to your fork, AND open the pull request against `fo4sf/callscope:main` with `gh pr create --repo fo4sf/callscope --base main --head <your-user>:<branch> --fill`. Do NOT stop after pushing to your fork — verify the PR is open and report the PR URL (or the exact compare link if `gh` cannot create it), a concise summary, clean-room before/after timings & peak RAM (if applicable), and exact verification results.
 ```
 
 ### Option 1 — Download Pre-Built Binary (Recommended for Testing)
@@ -171,7 +171,7 @@ Target arguments (`<target>`, `<from>`, `<to>`, `--root`, `--func`, `--hook-targ
 
 ---
 
-## Complete 22-Subcommand CLI Reference
+## Complete 26-Subcommand CLI Reference
 
 ### 0. `sysinfo` — Hardware RAM, Disk Storage, CPU Threads & Active Limits
 ```bash
@@ -389,7 +389,7 @@ callscope map export-jsonl --map out/game.map.sqlite3 --clean-room
 ```
 
 ### 20. `dump` — Labeled Disassembly & Native C++ Ghidra 12.2 Decompilation
-Flags: `(<target...> | --all | --filter <pat>) [--mode asm|c|both] [--limit <N>] [--raw-bytes] [--max-insns <N>] [--force-packed] [--timeout-ms <ms>] [--workers <N>] [--recycle-after <N>] [--worker <path>] [--sleigh-dir <dir>] [--discover]`
+Flags: `(<target...> | --all | --filter <pat>) [--mode asm|c|both] [--limit <N>] [--raw-bytes] [--max-insns <N>] [--force-packed] [--timeout-ms <ms>] [--workers <N>] [--recycle-after <N>] [--worker <path>] [--sleigh-dir <dir>] [--discover] [--progress-log <file.jsonl>]`
 
 Emits labeled Intel-syntax Win64 disassembly (`iced-x86`) and/or native C++ decompilation via the standalone `callscope-decomp` worker (built from pinned `Ghidra_12.2_build` commit `8ca9077040cc43cd790babcfccf19475622a3e9a`; zero Java, zero Python). Includes cold-chunk headers, call/tail/import/vcall/string/vtable annotations, lazy RTTI C types, exact-ICF deduplication, per-function timeouts, worker recycling, crash recovery, and optional `--map` note overlays. Refuses packed/high-entropy sections unless `--force-packed` is passed.
 
@@ -408,7 +408,7 @@ The build compiles `x86-64.sla` with a native C++ `sleigh_compiler` (no Java req
 ```bash
 callscope dump fixtures/build/fixture_v1.dll entry_alpha --mode asm
 callscope dump fixtures/build/fixture_v1.dll entry_alpha dispatch_all --mode both --map out/game.map.sqlite3
-callscope dump fixtures/build/fixture_v1.dll --all --mode c --workers 2 --discover --json
+callscope dump fixtures/build/fixture_v1.dll --all --mode c --workers 2 --discover --progress-log out/progress.jsonl --json
 ```
 
 ### 21. `rosetta` — Cross-Game "Rosetta Stone" Structural Matcher & Map Seeding
@@ -422,10 +422,58 @@ callscope rosetta OldEngine.exe NewEngine.exe --use-rtti --matched-only --limit 
 callscope rosetta OldEngine.exe NewEngine.exe --source-map out/old.map.sqlite3 --seed-map out/new.map.sqlite3 --matched-only --json
 ```
 
+### 22. `rosetta-eval` — Evaluate Rosetta Matches Against Ground-Truth Pairs
+Flags: `--pairs <file> (--report <rosetta.json> | <source_pe> <target_pe> [options]) [--json] [--out <file>]`
+
+Evaluates either a saved `rosetta --json` report or a direct dual-PE run against known ground-truth pairs (JSON or CSV/TSV), reporting precision and counts across `High (both_agree)`, `Medium (reloc_only)`, `Low (rosetta_only / disagree)`, and raw relocation baselines.
+```bash
+callscope rosetta-eval --pairs pairs.csv --report out/rosetta.json --json
+```
+
+### 23. `papyrus` — Extract & Join Fallout 4 Papyrus Native Registrations
+Flags: `<pe> [--join <target_pe>] [--out-pairs <csv>] [--out-symbols <json>] [--filter <pat>] [--limit N]`
+
+Extracts Papyrus native-function registrations (`ScriptClass.FunctionName -> callback RVA`) from MSVC x64 RTTI and constructor/helper patterns, optionally joining two builds 1:1 to emit `rosetta-eval` ground-truth pairs or `--symbols` overlays (Tier A local-only).
+```bash
+callscope papyrus Game.exe --out-symbols out/papyrus_symbols.json
+callscope papyrus OldGame.exe --join NewGame.exe --out-pairs out/papyrus_pairs.csv
+```
+
+### 24. `progress` — Append-Only Progress Ledger (`callscope.progress.v1`) & `c2scope` Importer
+Actions:
+- `log <file.jsonl> <rva> <status> [--name <n>] [--class <c>] [--size N] [--matched-bytes N] [--diff-bytes N] [--diff-insns N] [--cause <tag>] [--tool <t>] [--agent <a>] [--compiler <c2>] [--elapsed-ms MS] [--note <text>]` — Append a status event (`byte_exact`, `byte_exact_asm`, `near_miss`, `equiv_nonmatching`, `decompiled`, `in_progress`, `build_error`, `failed`, or `unstarted` to retract prior results). `<rva>` is always parsed as hexadecimal (`1180` and `0x1180` refer to the same function).
+- `import-c2 <c2.json> --out <file.jsonl> --image-base <va> [--compiler <c2>] [--tool <t>]` — Import `c2scope` verification JSON (`x64check.py`, `lbench64.py`, or `liftprogress.py` `now.json`).
+- `summary <file.jsonl> [--json]` — Print folded counts and rates using the same precedence rule as `callscope view`.
+
+```bash
+callscope progress log out/progress.jsonl 0x1000 byte_exact --name "MyClass::Update" --diff-insns 0
+callscope progress import-c2 lbench64.json --out out/progress.jsonl --image-base 0x140000000 --compiler 19.29
+callscope progress summary out/progress.jsonl --json
+```
+
+### 25. `view` — Live Interactive Mapping & Decomp Progress Dashboard (HTTP+SSE or Offline Snapshot)
+Flags: `[--db <cache.sqlite3>] [--map <game.map.sqlite3>] [--progress <progress.jsonl>] [--c2-json <file.json>] [--pe <game.exe>] [--bind <ip>] [--allow-lan] [--port <N>] [--poll-ms <MS>] [--open] [--snapshot-html <out.html>] [--snapshot-include-unstarted]`
+
+Serves a pure-Rust, zero-dependency loopback HTTP + SSE dashboard (bound to `127.0.0.1:7842` by default, rejecting cross-site `Host` headers against DNS rebinding; non-loopback `--bind` requires explicit `--allow-lan` and switches the header badge to `[NETWORK · <addr>]`) or writes a self-contained offline HTML snapshot via `--snapshot-html` (omitting untouched `unstarted` rows by default to keep large snapshots compact; pass `--snapshot-include-unstarted` to embed every catalog row).
+
+- **Three separate rates:** displays **Decompiled** (functions with source / total), **Compared** (byte-match checked functions / total), and **Byte-Exact** (byte-exact / compared), keeping tool failures (`failed`) out of "Not Byte-Exact".
+- **Which result wins (shared across `progress summary`, live view, restart, log reset, and snapshots):**
+  1. A draft or tool event (`decompiled`, `in_progress`, `failed`) never replaces a verification result (`byte_exact`, `byte_exact_asm`, `near_miss`, `equiv_nonmatching`, `build_error`).
+  2. Within one source, the latest verification result wins; `unstarted` retracts results logged so far for that function.
+  3. Between `--progress` and `--c2-json`, a verification result beats a draft and a draft beats `unstarted`; otherwise `--c2-json` wins because it represents the checker's current state without per-row timestamps.
+
+```bash
+# Start live dashboard (binds 127.0.0.1:7842 only)
+callscope view --db out/game.sqlite3 --map out/game.map.sqlite3 --progress out/progress.jsonl --c2-json lbench64.json --open
+
+# Emit a standalone offline HTML snapshot
+callscope view --pe Game.exe --map out/game.map.sqlite3 --progress out/progress.jsonl --snapshot-html out/progress.html
+```
+
 ### 3-Tier D-PIP-34 Clean-Room Boundary
-- **Tier A (local only, never share):** retail game binaries, `callmap.sqlite.v1` caches, `callscope dump` disassembly/decompiled C output, and raw per-build offsets.
+- **Tier A (local only, never share):** retail game binaries, `callmap.sqlite.v1` caches, `callscope dump` disassembly/decompiled C output, `callscope.progress.v1` JSONL ledgers, `callscope view` live sessions & `--snapshot-html` files, `papyrus` RVA outputs, and raw per-build offsets.
 - **Tier B (version-portable maps, no game code):** `callscope.map.v1` SQLite databases and `rosetta` seed evidence — store names, signatures, confidence tiers, clean-room notes, and signal-category provenance only (never game bytes, disassembly, or decompiled C).
-- **Tier C (shareable outputs):** `export --safe-summary-*` and `map export-jsonl --clean-room`, both gated by the D-PIP-34 leak checker (blocking raw addresses, Ghidra names/intrinsics, and C-like decompiler idioms).
+- **Tier C (shareable outputs):** `export --safe-summary-*`, `map export-jsonl --clean-room`, and `callscope view`'s `/api/safe-summary` / **Copy Safe Summary** button, all gated by the D-PIP-34 leak checker (blocking raw addresses, Ghidra names/intrinsics, and C-like decompiler idioms).
 
 ---
 
@@ -436,7 +484,7 @@ callscope rosetta OldEngine.exe NewEngine.exe --source-map out/old.map.sqlite3 -
 Runs completely offline with zero retail game binaries. GitHub Actions (`.github/workflows/ci.yml`, pinned to Rust `1.101.0` via `rust-toolchain.toml`) verifies both platforms:
 
 - **Ubuntu 24.04 (`verify-linux`):** builds the deterministic Win64 PE32+ fixture suite (`fixtures/build_fixtures.py`), builds the native C++ `callscope-decomp` worker (pinned `Ghidra_12.2_build`), runs the full Rust workspace unit + integration + CLI E2E suite with `CALLSCOPE_REQUIRE_NATIVE_DECOMP=1 cargo test --workspace`, Clippy (`-D warnings`), Python companion script tests (`scripts/test_scripts.py`), and release binary build + `info`/`dump --mode c` smoke tests.
-- **Windows (`verify-windows`):** builds the native C++ `callscope-decomp.exe` worker (MSVC `/MT` static CRT), verifies zero `vcruntime`/`msvcp`/`concrt`/`vcomp` PE imports on `callscope-decomp.exe` (`KERNEL32.dll` only), runs Rust workspace unit tests (`cargo test --workspace --lib`) plus fixture-independent `cargo test -p decomp --test pool_mock`, Clippy (`-D warnings`), Python 3.12 companion script tests (`scripts/test_scripts.py`), and native `callscope.exe` release build + smoke test. (Synthesizing `fixtures/build/` requires `clang++` + GNU `ld` with `i386pep`, so full fixture integration tests run on Linux CI or locally whenever that toolchain is installed.)
+- **Windows (`verify-windows`):** builds the native C++ `callscope-decomp.exe` worker (MSVC `/MT` static CRT) and static-CRT `callscope.exe` (`+crt-static`), verifies zero `vcruntime`/`msvcp`/`concrt`/`vcomp` PE imports on **both** executables, runs Rust workspace library + binary unit tests (`cargo test --locked --workspace --lib --bins`) plus fixture-independent `cargo test --locked -p decomp --test pool_mock` and `cargo test --locked -p callscope --test live_view_e2e`, validates embedded dashboard JS syntax with `node --check`, runs Clippy (`-D warnings`), Python 3.12 companion script tests (`scripts/test_scripts.py`), and release binary smoke tests. (Synthesizing `fixtures/build/` requires `clang++` + GNU `ld` with `i386pep`, so full fixture integration tests run on Linux CI or locally whenever that toolchain is installed.)
 
 The deterministic Win64 PE32+ fixture suite in `fixtures/build/` (built via `python3 fixtures/build_fixtures.py`) contains:
 - `synthetic_host.dll` (IAT import target)
@@ -449,8 +497,10 @@ The deterministic Win64 PE32+ fixture suite in `fixtures/build/` (built via `pyt
 `fixtures/build/` is intentionally gitignored so zero compiled binaries are checked into the repository. On a fresh clone:
 
 ```bash
-# Option A: Pure unit tests only (no fixtures or clang/binutils required — Linux or Windows)
-cargo test --workspace --lib
+# Option A: Fixture-free unit + live-view E2E tests (no clang/binutils required — Linux or Windows)
+cargo test --workspace --lib --bins
+cargo test -p decomp --test pool_mock
+cargo test -p callscope --test live_view_e2e
 
 # Option B: Full test suite (requires building deterministic Win64 PE32+ fixtures first)
 python3 fixtures/build_fixtures.py
