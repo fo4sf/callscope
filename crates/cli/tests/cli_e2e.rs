@@ -2961,6 +2961,53 @@ fn native_worker_is_built() -> bool {
 }
 
 #[test]
+fn native_dump_reuses_scoped_functions_with_the_same_basename() {
+    if !native_worker_is_built() {
+        return;
+    }
+
+    let manifest = load_manifest();
+    let alpha = manifest_rva(&manifest, "v1", "exports", "entry_alpha");
+    let gamma = manifest_rva(&manifest, "v1", "exports", "leaf_gamma");
+    let symbols = temp_dir("scoped_dump").join("symbols.json");
+    let overlay = serde_json::json!({
+        (format!("0x{alpha:x}")): "Demo::Update",
+        (format!("0x{gamma:x}")): "Other::Update",
+    });
+    fs::write(&symbols, overlay.to_string()).unwrap();
+
+    // One worker registers both names before decompiling either target.
+    let out = run_cli([
+        "dump",
+        fixture("fixture_v1.dll").to_str().unwrap(),
+        "Demo::Update",
+        "Other::Update",
+        "--symbols",
+        symbols.to_str().unwrap(),
+        "--mode",
+        "c",
+        "--workers",
+        "1",
+        "--json",
+    ]);
+    let dump = assert_json_ok(&out, "dump scoped symbols");
+    assert_eq!(dump["summary"]["succeeded"], 2);
+    // A successful dump can still carry an overlap warning in the emitted C.
+    for stream in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("overlaps object"));
+    }
+    let functions = dump["functions"].as_array().unwrap();
+    for (rva, name) in [(alpha, "Demo::Update"), (gamma, "Other::Update")] {
+        let f = functions.iter().find(|f| f["primary_rva"] == rva).unwrap();
+        assert_eq!(f["name"], name);
+        let code = f["c_code"].as_str().expect("native C output");
+        let (declaration, body) = code.split_once('{').expect("function definition");
+        assert!(declaration.contains("Update"));
+        assert!(!body.trim_end().trim_end_matches('}').trim().is_empty());
+    }
+}
+
+#[test]
 fn milestone_2a_native_dump_c_and_both() {
     if !native_worker_is_built() {
         return;
