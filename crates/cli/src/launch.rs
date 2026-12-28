@@ -36,6 +36,14 @@ fn own_console() -> bool {
 /// The `view` command line for a double-click (`args` is empty) or for dropped files.
 /// `None` means that `args` is a normal command line.
 pub fn page_command(args: &[String], exe_dir: &Path) -> Result<Option<Vec<String>>, String> {
+    page_command_on_port(args, exe_dir, DEFAULT_PORT)
+}
+
+fn page_command_on_port(
+    args: &[String],
+    exe_dir: &Path,
+    preferred_port: u16,
+) -> Result<Option<Vec<String>>, String> {
     let mut cmd = vec!["view".to_string(), "--open".to_string()];
     if args.is_empty() {
         cmd.push("--progress".to_string());
@@ -56,10 +64,12 @@ pub fn page_command(args: &[String], exe_dir: &Path) -> Result<Option<Vec<String
         }
     }
     // A second double-click must not fail because the first page is still open.
-    if TcpListener::bind(("127.0.0.1", DEFAULT_PORT)).is_err() {
-        cmd.push("--port".to_string());
-        cmd.push("0".to_string());
-    }
+    let port = match TcpListener::bind(("127.0.0.1", preferred_port)) {
+        Ok(_) => preferred_port,
+        Err(_) => 0,
+    };
+    cmd.push("--port".to_string());
+    cmd.push(port.to_string());
     Ok(Some(cmd))
 }
 
@@ -156,9 +166,13 @@ mod tests {
 
     #[test]
     fn a_second_double_click_uses_a_free_port() {
-        let taken = TcpListener::bind(("127.0.0.1", DEFAULT_PORT));
-        let cmd = page_command(&[], Path::new(".")).unwrap().unwrap();
+        // Other launch tests probe the default port in parallel. Own a distinct
+        // listener for the whole check so a failed bind can't fake a busy port.
+        let taken = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let cmd = page_command_on_port(&[], Path::new("."), port).unwrap().unwrap();
         assert_eq!(cmd[cmd.len() - 2..], ["--port", "0"]);
+        crate::args::parse_args(cmd).expect("the fallback port must be valid");
         drop(taken);
     }
 }
