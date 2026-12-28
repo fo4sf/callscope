@@ -67,6 +67,7 @@ pub enum Command {
     Dump(DumpArgs),
     Rosetta(RosettaArgs),
     RosettaEval(RosettaEvalArgs),
+    Papyrus(PapyrusArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -433,6 +434,17 @@ pub struct RosettaEvalArgs {
     pub top_k: usize,
 }
 
+/// Arguments for `callscope papyrus`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PapyrusArgs {
+    pub pe: PathBuf,
+    pub join: Option<PathBuf>,
+    pub out_pairs: Option<PathBuf>,
+    pub out_symbols: Option<PathBuf>,
+    pub filter: Option<String>,
+    pub limit: Option<usize>,
+}
+
 /// Cursor over raw argument strings supporting `--flag=value` and `--flag value`.
 struct ArgCursor {
     args: Vec<String>,
@@ -665,6 +677,7 @@ where
         "dump" => parse_dump(&mut cur, &mut global)?,
         "rosetta" => parse_rosetta(&mut cur, &mut global)?,
         "rosetta-eval" => parse_rosetta_eval(&mut cur, &mut global)?,
+        "papyrus" => parse_papyrus(&mut cur, &mut global)?,
         other => {
             return Err(format!(
                 "unknown subcommand `{other}` (run `callscope --help` for available subcommands)"
@@ -2575,6 +2588,67 @@ fn parse_rosetta_eval(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Co
     }))
 }
 
+fn parse_papyrus(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut join = None;
+    let mut out_pairs = None;
+    let mut out_symbols = None;
+    let mut filter = None;
+    let mut limit = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--join" => join = Some(PathBuf::from(cur.take_value("--join", inline)?)),
+                "--out-pairs" => {
+                    out_pairs = Some(PathBuf::from(cur.take_value("--out-pairs", inline)?));
+                }
+                "--out-symbols" => {
+                    out_symbols = Some(PathBuf::from(cur.take_value("--out-symbols", inline)?));
+                }
+                "--filter" => filter = Some(cur.take_value("--filter", inline)?),
+                "--limit" => {
+                    let v = cur.take_value("--limit", inline)?;
+                    limit = Some(parse_usize_auto(&v, "--limit")?);
+                }
+                _ => return Err(format!("unknown option `{tok}` for `papyrus`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    let usage = "usage: callscope papyrus <pe> [--join <target_pe>] [--out-pairs <csv>] [--out-symbols <json>] [--filter <pat>] [--limit N] [--json] [--out <file>]";
+    require_no_extra_positionals("papyrus", &pos, 1)?;
+    let pe = pos
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("missing required `<pe>` argument\n{usage}"))?;
+    if out_pairs.is_some() && join.is_none() {
+        return Err(format!(
+            "`--out-pairs` requires `--join <target_pe>`\n{usage}"
+        ));
+    }
+
+    Ok(Command::Papyrus(PapyrusArgs {
+        pe: PathBuf::from(pe),
+        join,
+        out_pairs,
+        out_symbols,
+        filter,
+        limit,
+    }))
+}
+
 /// Render top-level or per-subcommand usage help text.
 pub fn format_help(subcommand: Option<&str>) -> String {
     match subcommand {
@@ -2834,6 +2908,25 @@ Options:
   --min-score <0..=1>          Minimum Rosetta candidate score (default: 0.45, dual-PE mode)
   --top <N>                    Max Rosetta candidates per source function (default: 3, dual-PE mode)"
             .to_string(),
+        Some("papyrus") => "\
+callscope papyrus <pe> [--join <target_pe>] [--out-pairs <csv>] [--out-symbols <json>] [--filter <pat>] [--limit N] [--json] [--out <file>]
+
+Extract Fallout 4 Papyrus native-function registrations (ScriptClass.FunctionName ->
+callback RVA) from MSVC x64 RTTI and constructor/helper call patterns. Optionally
+join two builds with --join <target_pe> by case-insensitive 1:1 unique name.
+
+NOTE (D-PIP-34 Tier A / local-only): Outputs containing raw RVAs are local-only
+and must never be committed or shared; share only aggregate summary counts.
+
+Options:
+  --join <target_pe>           Join source and target Papyrus native registrations 1:1
+  --out-pairs <csv>            Write shared pairs CSV (requires --join); feeds directly into
+                               `callscope rosetta-eval --pairs <csv>`
+  --out-symbols <json>         Write `0x<rva> -> Papyrus::<class>::<func>` JSON map;
+                               feeds directly into `callscope --symbols <json>`
+  --filter <pat>               Filter displayed rows by name or RVA substring (summary keeps full counts)
+  --limit <N>                  Cap displayed rows (summary keeps full counts)"
+            .to_string(),
         _ => format!(
             "\
 callscope {version} — Win64 PE32+ call-graph, RTTI, hook-audit, relocation, unwind & Address Library analyzer
@@ -2878,6 +2971,7 @@ SUBCOMMANDS:
   reloc          3-wave cross-build relocation (--cross-game), vtable diffs, hook re-audit, --carry-over
   rosetta        Cross-game Rosetta Stone matcher (combined with reloc, or --rosetta-only) + map seeding
   rosetta-eval   Evaluate a Rosetta report or PE pair against ground-truth known pairs
+  papyrus        Extract/join Papyrus native registrations (Tier A local-only RVAs; --out-pairs, --out-symbols)
   unwind-dump    True Win64 .pdata/.xdata minidump stack unwind with stale-pointer diagnostics
   merge-trace    Fuse trace.edge.v1 runtime edges onto static graph with RTTI annotation
   addrlib-check  Validate Address Library v1/v2/v5, verify fail-closed contracts, emit C++17 guard
@@ -3209,5 +3303,74 @@ mod tests {
         assert!(parse_args(["rosetta-eval", "src.dll", "--pairs", "pairs.csv"]).is_err());
         assert!(parse_args(["rosetta-eval", "--pairs", "pairs.csv"]).is_err());
         assert!(parse_args(["rosetta-eval", "src.dll", "tgt.dll", "--pairs", "p.csv", "--rosetta-only=1"]).is_err());
+    }
+
+    #[test]
+    fn parses_papyrus_flags_and_rejects_out_pairs_without_join() {
+        match parse_args(["papyrus", "fo4.exe"]).unwrap() {
+            CliAction::Run { global, command } => {
+                assert!(!global.json);
+                match *command {
+                    Command::Papyrus(p) => {
+                        assert_eq!(p.pe, PathBuf::from("fo4.exe"));
+                        assert_eq!(p.join, None);
+                        assert_eq!(p.out_pairs, None);
+                        assert_eq!(p.out_symbols, None);
+                        assert_eq!(p.filter, None);
+                        assert_eq!(p.limit, None);
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_args([
+            "papyrus",
+            "src.exe",
+            "--join",
+            "tgt.exe",
+            "--out-pairs",
+            "pairs.csv",
+            "--out-symbols=syms.json",
+            "--filter",
+            "Actor.",
+            "--limit",
+            "10",
+            "--json",
+            "--out",
+            "report.json",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { global, command } => {
+                assert!(global.json);
+                assert_eq!(global.out, Some(PathBuf::from("report.json")));
+                match *command {
+                    Command::Papyrus(p) => {
+                        assert_eq!(p.pe, PathBuf::from("src.exe"));
+                        assert_eq!(p.join, Some(PathBuf::from("tgt.exe")));
+                        assert_eq!(p.out_pairs, Some(PathBuf::from("pairs.csv")));
+                        assert_eq!(p.out_symbols, Some(PathBuf::from("syms.json")));
+                        assert_eq!(p.filter.as_deref(), Some("Actor."));
+                        assert_eq!(p.limit, Some(10));
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // --out-pairs requires --join
+        let err = parse_args(["papyrus", "src.exe", "--out-pairs", "pairs.csv"]).unwrap_err();
+        assert!(
+            err.contains("--join"),
+            "expected --join error message, got: {err}"
+        );
+        // Require exactly 1 positional <pe>
+        assert!(parse_args(["papyrus"]).is_err());
+        assert!(parse_args(["papyrus", "a.exe", "b.exe"]).is_err());
+        // Unknown flag
+        assert!(parse_args(["papyrus", "a.exe", "--bogus"]).is_err());
     }
 }

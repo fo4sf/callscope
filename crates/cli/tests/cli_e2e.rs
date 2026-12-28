@@ -3654,3 +3654,486 @@ fn step2b_unrelated_programs_no_false_seed_and_medium_warning() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ============================================================================
+// Subcommand 24: papyrus (Step 3)
+// ============================================================================
+
+#[test]
+fn step3_papyrus_fixture_reports_zero_and_unreliable() {
+    let v1 = fixture("fixture_v1.dll");
+    let v1_s = v1.to_str().unwrap();
+
+    // Verify global and per-subcommand help advertise Tier A / local-only and integrations.
+    let h = assert_ok(&run_cli(["--help"]), "--help");
+    assert!(h.contains("papyrus"), "global --help missing papyrus");
+    let ph = assert_ok(&run_cli(["papyrus", "--help"]), "papyrus --help");
+    for needle in [
+        "Tier A",
+        "local-only",
+        "--out-pairs",
+        "rosetta-eval --pairs",
+        "--out-symbols",
+        "--symbols",
+    ] {
+        assert!(
+            ph.contains(needle),
+            "papyrus --help missing `{needle}`:\n{ph}"
+        );
+    }
+
+    let j = assert_json_ok(&run_cli(["papyrus", v1_s, "--json"]), "papyrus fixture json");
+    assert_eq!(j["summary"]["extracted_count"].as_u64(), Some(0));
+    assert_eq!(j["summary"]["reliable"].as_bool(), Some(false));
+    assert_eq!(j["functions"].as_array().unwrap().len(), 0);
+
+    let txt = assert_ok(&run_cli(["papyrus", v1_s]), "papyrus fixture text");
+    assert!(
+        txt.contains("LOCAL-ONLY"),
+        "expected LOCAL-ONLY banner in plain text output:\n{txt}"
+    );
+    assert!(txt.contains("Extracted"));
+    assert!(txt.contains("Reliable"));
+}
+
+fn build_synthetic_papyrus_pe_bytes(rva_shift: u32) -> Vec<u8> {
+    use pe64::{
+        DOS_MAGIC, IMAGE_FILE_MACHINE_AMD64, IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA,
+        IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ, IMAGE_SCN_MEM_WRITE, PE32PLUS_MAGIC,
+        PE_SIGNATURE,
+    };
+
+    const IMG_BASE: u64 = 0x1_4000_0000;
+    const TEXT_RVA: u32 = 0x1000;
+    const TEXT_SIZE: usize = 0x1000;
+    const RDATA_RVA: u32 = 0x2000;
+    const RDATA_SIZE: usize = 0x1000;
+    const PDATA_RVA: u32 = 0x3000;
+    const PDATA_SIZE: usize = 0x400;
+    const XDATA_RVA: u32 = 0x4000;
+    const XDATA_SIZE: usize = 0x200;
+    const BCD_HASPCHD: u32 = 0x40;
+
+    const VT_IFUNC: u32 = 0x2008;
+    const VT_BASE: u32 = 0x2028;
+    const VT_NF0: u32 = 0x2048;
+
+    const STR_ACTOR: u32 = 0x2800;
+    const STR_IS_DEAD: u32 = 0x2820;
+    const STR_GET_HEALTH: u32 = 0x2840;
+    const STR_RESET_AI: u32 = 0x2860;
+
+    let write_rdata_u32 = |rdata: &mut [u8], rva: u32, v: u32| {
+        let o = (rva - RDATA_RVA) as usize;
+        rdata[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let write_rdata_i32 = |rdata: &mut [u8], rva: u32, v: i32| {
+        let o = (rva - RDATA_RVA) as usize;
+        rdata[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let write_rdata_u64 = |rdata: &mut [u8], rva: u32, v: u64| {
+        let o = (rva - RDATA_RVA) as usize;
+        rdata[o..o + 8].copy_from_slice(&v.to_le_bytes());
+    };
+    let write_rdata_cstr = |rdata: &mut [u8], rva: u32, s: &str| {
+        let o = (rva - RDATA_RVA) as usize;
+        rdata[o..o + s.len()].copy_from_slice(s.as_bytes());
+        rdata[o + s.len()] = 0;
+    };
+
+    let write_rtti = |rdata: &mut [u8],
+                      mangled: &str,
+                      td_rva: u32,
+                      chd_rva: u32,
+                      bca_rva: u32,
+                      bcd_rva: u32,
+                      col_rva: u32,
+                      vt_rva: u32,
+                      slot0_rva: u32,
+                      chain_bcd_rvas: &[u32]| {
+        write_rdata_u64(rdata, vt_rva - 8, IMG_BASE + u64::from(col_rva));
+        write_rdata_u64(rdata, vt_rva, IMG_BASE + u64::from(slot0_rva));
+        write_rdata_cstr(rdata, td_rva + 16, mangled);
+
+        write_rdata_u32(rdata, col_rva, 1);
+        write_rdata_u32(rdata, col_rva + 4, 0);
+        write_rdata_u32(rdata, col_rva + 8, 0);
+        write_rdata_u32(rdata, col_rva + 12, td_rva);
+        write_rdata_u32(rdata, col_rva + 16, chd_rva);
+        write_rdata_u32(rdata, col_rva + 20, col_rva);
+
+        write_rdata_u32(rdata, chd_rva, 0);
+        write_rdata_u32(rdata, chd_rva + 4, 0);
+        write_rdata_u32(rdata, chd_rva + 8, chain_bcd_rvas.len() as u32);
+        write_rdata_u32(rdata, chd_rva + 12, bca_rva);
+
+        for (idx, &b) in chain_bcd_rvas.iter().enumerate() {
+            write_rdata_u32(rdata, bca_rva + (idx as u32) * 4, b);
+        }
+
+        write_rdata_u32(rdata, bcd_rva, td_rva);
+        write_rdata_u32(rdata, bcd_rva + 4, (chain_bcd_rvas.len() - 1) as u32);
+        write_rdata_i32(rdata, bcd_rva + 8, 0);
+        write_rdata_i32(rdata, bcd_rva + 12, -1);
+        write_rdata_i32(rdata, bcd_rva + 16, 0);
+        write_rdata_u32(rdata, bcd_rva + 20, BCD_HASPCHD);
+        write_rdata_u32(rdata, bcd_rva + 24, chd_rva);
+    };
+
+    const FN_BASE_CTOR: u32 = 0x1000;
+    const FN_STUB_SLOT0: u32 = 0x1010;
+    let fn_real_cb = 0x1020 + rva_shift;
+    let fn_real_target = 0x1050 + rva_shift;
+    let fn_small_wrapper = 0x1080 + rva_shift;
+    let fn_thunk_cb = 0x1090 + rva_shift;
+    let fn_reg_actor = 0x1200 + rva_shift;
+
+    let mut rdata = vec![0u8; RDATA_SIZE];
+    write_rtti(
+        &mut rdata,
+        ".?AVIFunction@BSScript@@",
+        0x2100,
+        0x2300,
+        0x2400,
+        0x2500,
+        0x2600,
+        VT_IFUNC,
+        FN_STUB_SLOT0,
+        &[0x2500],
+    );
+    write_rtti(
+        &mut rdata,
+        ".?AVNativeFunctionBase@NF_util@BSScript@@",
+        0x2160,
+        0x2320,
+        0x2420,
+        0x2520,
+        0x2620,
+        VT_BASE,
+        FN_STUB_SLOT0,
+        &[0x2520, 0x2500],
+    );
+    write_rtti(
+        &mut rdata,
+        ".?AVNativeFunction0@BSScript@@",
+        0x21C0,
+        0x2340,
+        0x2440,
+        0x2540,
+        0x2640,
+        VT_NF0,
+        FN_STUB_SLOT0,
+        &[0x2540, 0x2520, 0x2500],
+    );
+    write_rdata_cstr(&mut rdata, STR_ACTOR, "Actor");
+    write_rdata_cstr(&mut rdata, STR_IS_DEAD, "IsDead");
+    write_rdata_cstr(&mut rdata, STR_GET_HEALTH, "GetHealth");
+    write_rdata_cstr(&mut rdata, STR_RESET_AI, "ResetAI");
+
+    let mut text = vec![0xCCu8; TEXT_SIZE];
+    let mut cur;
+    let emit = |buf: &mut [u8], cur: &mut usize, bytes: &[u8]| {
+        buf[*cur..*cur + bytes.len()].copy_from_slice(bytes);
+        *cur += bytes.len();
+    };
+    let lea_rip = |buf: &mut [u8], cur: &mut usize, op: [u8; 3], target_rva: u32| {
+        let next_rva = TEXT_RVA + *cur as u32 + 7;
+        let disp = (i64::from(target_rva) - i64::from(next_rva)) as i32;
+        let d = disp.to_le_bytes();
+        emit(buf, cur, &[op[0], op[1], op[2], d[0], d[1], d[2], d[3]]);
+    };
+    let call_rel = |buf: &mut [u8], cur: &mut usize, target_rva: u32| {
+        let next_rva = TEXT_RVA + *cur as u32 + 5;
+        let disp = (i64::from(target_rva) - i64::from(next_rva)) as i32;
+        let d = disp.to_le_bytes();
+        emit(buf, cur, &[0xE8, d[0], d[1], d[2], d[3]]);
+    };
+    let jmp_rel = |buf: &mut [u8], cur: &mut usize, target_rva: u32| {
+        let next_rva = TEXT_RVA + *cur as u32 + 5;
+        let disp = (i64::from(target_rva) - i64::from(next_rva)) as i32;
+        let d = disp.to_le_bytes();
+        emit(buf, cur, &[0xE9, d[0], d[1], d[2], d[3]]);
+    };
+
+    let mut pdata = Vec::new();
+
+    cur = (FN_BASE_CTOR - TEXT_RVA) as usize;
+    lea_rip(&mut text, &mut cur, [0x48, 0x8D, 0x05], VT_BASE);
+    emit(&mut text, &mut cur, &[0x48, 0x89, 0x01, 0x48, 0x89, 0xC8, 0xC3]);
+    pdata.push((FN_BASE_CTOR, TEXT_RVA + cur as u32, XDATA_RVA));
+
+    cur = (FN_STUB_SLOT0 - TEXT_RVA) as usize;
+    emit(&mut text, &mut cur, &[0xC3]);
+    pdata.push((FN_STUB_SLOT0, TEXT_RVA + cur as u32, XDATA_RVA));
+
+    cur = (fn_real_cb - TEXT_RVA) as usize;
+    for _ in 0..26 {
+        emit(&mut text, &mut cur, &[0x90]);
+    }
+    emit(&mut text, &mut cur, &[0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3]);
+    pdata.push((fn_real_cb, TEXT_RVA + cur as u32, XDATA_RVA));
+
+    cur = (fn_real_target - TEXT_RVA) as usize;
+    for _ in 0..26 {
+        emit(&mut text, &mut cur, &[0x90]);
+    }
+    emit(&mut text, &mut cur, &[0xB8, 0x02, 0x00, 0x00, 0x00, 0xC3]);
+    pdata.push((fn_real_target, TEXT_RVA + cur as u32, XDATA_RVA));
+
+    cur = (fn_small_wrapper - TEXT_RVA) as usize;
+    emit(&mut text, &mut cur, &[0x48, 0x83, 0xEC, 0x28]);
+    call_rel(&mut text, &mut cur, fn_real_target);
+    emit(&mut text, &mut cur, &[0x48, 0x83, 0xC4, 0x28, 0xC3]);
+    pdata.push((fn_small_wrapper, TEXT_RVA + cur as u32, XDATA_RVA));
+
+    cur = (fn_thunk_cb - TEXT_RVA) as usize;
+    jmp_rel(&mut text, &mut cur, fn_real_target);
+    pdata.push((fn_thunk_cb, TEXT_RVA + cur as u32, XDATA_RVA));
+
+    // DirectNativeFunctionCtor registrations: real fn + small wrapper + thunk
+    cur = (fn_reg_actor - TEXT_RVA) as usize;
+    emit(&mut text, &mut cur, &[0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCB]);
+
+    lea_rip(&mut text, &mut cur, [0x48, 0x8D, 0x15], STR_IS_DEAD);
+    lea_rip(&mut text, &mut cur, [0x4C, 0x8D, 0x05], STR_ACTOR);
+    emit(&mut text, &mut cur, &[0x48, 0x89, 0xD9]);
+    call_rel(&mut text, &mut cur, FN_BASE_CTOR);
+    lea_rip(&mut text, &mut cur, [0x48, 0x8D, 0x05], VT_NF0);
+    emit(&mut text, &mut cur, &[0x48, 0x89, 0x03]);
+    lea_rip(&mut text, &mut cur, [0x48, 0x8D, 0x05], fn_real_cb);
+    emit(&mut text, &mut cur, &[0x48, 0x89, 0x43, 0x50]);
+
+    lea_rip(&mut text, &mut cur, [0x48, 0x8D, 0x15], STR_GET_HEALTH);
+    lea_rip(&mut text, &mut cur, [0x4C, 0x8D, 0x05], STR_ACTOR);
+    emit(&mut text, &mut cur, &[0x48, 0x89, 0xD9]);
+    call_rel(&mut text, &mut cur, FN_BASE_CTOR);
+    emit(&mut text, &mut cur, &[0x48, 0x89, 0xC6]);
+    lea_rip(&mut text, &mut cur, [0x48, 0x8D, 0x05], VT_NF0);
+    emit(&mut text, &mut cur, &[0x48, 0x89, 0x06]);
+    lea_rip(&mut text, &mut cur, [0x48, 0x8D, 0x05], fn_small_wrapper);
+    emit(&mut text, &mut cur, &[0x48, 0x89, 0x46, 0x50]);
+
+    lea_rip(&mut text, &mut cur, [0x4C, 0x8D, 0x35], fn_thunk_cb);
+    lea_rip(&mut text, &mut cur, [0x48, 0x8D, 0x15], STR_RESET_AI);
+    lea_rip(&mut text, &mut cur, [0x4C, 0x8D, 0x05], STR_ACTOR);
+    emit(&mut text, &mut cur, &[0x48, 0x89, 0xD9]);
+    call_rel(&mut text, &mut cur, FN_BASE_CTOR);
+    lea_rip(&mut text, &mut cur, [0x48, 0x8D, 0x05], VT_NF0);
+    emit(&mut text, &mut cur, &[0x48, 0x89, 0x03, 0x4C, 0x89, 0x73, 0x50]);
+
+    emit(&mut text, &mut cur, &[0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3]);
+    pdata.push((fn_reg_actor, TEXT_RVA + cur as u32, XDATA_RVA));
+
+    let xdata = [0x01u8, 0x00, 0x00, 0x00];
+
+    let text_raw = 0x400usize;
+    let rdata_raw = text_raw + TEXT_SIZE;
+    let pdata_raw = rdata_raw + RDATA_SIZE;
+    let xdata_raw = pdata_raw + PDATA_SIZE;
+    let total_size = xdata_raw + XDATA_SIZE;
+
+    let mut buf = vec![0u8; total_size];
+    buf[0..2].copy_from_slice(&DOS_MAGIC.to_le_bytes());
+    buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    buf[0x80..0x84].copy_from_slice(&PE_SIGNATURE.to_le_bytes());
+
+    let coff = 0x84;
+    buf[coff..coff + 2].copy_from_slice(&IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
+    buf[coff + 2..coff + 4].copy_from_slice(&4u16.to_le_bytes());
+    buf[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes());
+
+    let opt = coff + 20;
+    buf[opt..opt + 2].copy_from_slice(&PE32PLUS_MAGIC.to_le_bytes());
+    buf[opt + 16..opt + 20].copy_from_slice(&TEXT_RVA.to_le_bytes());
+    buf[opt + 24..opt + 32].copy_from_slice(&IMG_BASE.to_le_bytes());
+    buf[opt + 56..opt + 60].copy_from_slice(&0x5000u32.to_le_bytes());
+    buf[opt + 60..opt + 64].copy_from_slice(&0x400u32.to_le_bytes());
+    buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+
+    let pdata_bytes_len = (pdata.len() * 12) as u32;
+    let exc_dir = opt + 112 + 3 * 8;
+    buf[exc_dir..exc_dir + 4].copy_from_slice(&PDATA_RVA.to_le_bytes());
+    buf[exc_dir + 4..exc_dir + 8].copy_from_slice(&pdata_bytes_len.to_le_bytes());
+
+    let sec_base = opt + 240;
+    let write_sec = |b: &mut [u8],
+                     idx: usize,
+                     name: &[u8],
+                     vsize: u32,
+                     vaddr: u32,
+                     rsize: u32,
+                     rptr: u32,
+                     chars: u32| {
+        let s = sec_base + idx * 40;
+        b[s..s + name.len()].copy_from_slice(name);
+        b[s + 8..s + 12].copy_from_slice(&vsize.to_le_bytes());
+        b[s + 12..s + 16].copy_from_slice(&vaddr.to_le_bytes());
+        b[s + 16..s + 20].copy_from_slice(&rsize.to_le_bytes());
+        b[s + 20..s + 24].copy_from_slice(&rptr.to_le_bytes());
+        b[s + 36..s + 40].copy_from_slice(&chars.to_le_bytes());
+    };
+    write_sec(
+        &mut buf,
+        0,
+        b".text",
+        TEXT_SIZE as u32,
+        TEXT_RVA,
+        TEXT_SIZE as u32,
+        text_raw as u32,
+        IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ,
+    );
+    write_sec(
+        &mut buf,
+        1,
+        b".rdata",
+        RDATA_SIZE as u32,
+        RDATA_RVA,
+        RDATA_SIZE as u32,
+        rdata_raw as u32,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+    );
+    write_sec(
+        &mut buf,
+        2,
+        b".pdata",
+        PDATA_SIZE as u32,
+        PDATA_RVA,
+        PDATA_SIZE as u32,
+        pdata_raw as u32,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+    );
+    write_sec(
+        &mut buf,
+        3,
+        b".xdata",
+        XDATA_SIZE as u32,
+        XDATA_RVA,
+        XDATA_SIZE as u32,
+        xdata_raw as u32,
+        IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
+    );
+
+    buf[text_raw..text_raw + text.len()].copy_from_slice(&text);
+    buf[rdata_raw..rdata_raw + rdata.len()].copy_from_slice(&rdata);
+    for (i, &(b, e, u)) in pdata.iter().enumerate() {
+        let off = pdata_raw + i * 12;
+        buf[off..off + 4].copy_from_slice(&b.to_le_bytes());
+        buf[off + 4..off + 8].copy_from_slice(&e.to_le_bytes());
+        buf[off + 8..off + 12].copy_from_slice(&u.to_le_bytes());
+    }
+    buf[xdata_raw..xdata_raw + xdata.len()].copy_from_slice(&xdata);
+    buf
+}
+
+#[test]
+fn step3_papyrus_synthetic_pe_extract_join_and_rosetta_eval() {
+    let dir = temp_dir("step3_papyrus_synthetic");
+    let src_pe = dir.join("src.dll");
+    let tgt_pe = dir.join("tgt.dll");
+    fs::write(&src_pe, build_synthetic_papyrus_pe_bytes(0x0)).expect("write src.dll");
+    fs::write(&tgt_pe, build_synthetic_papyrus_pe_bytes(0x200)).expect("write tgt.dll");
+    let src_s = src_pe.to_str().unwrap();
+    let tgt_s = tgt_pe.to_str().unwrap();
+    let syms_path = dir.join("syms.json");
+    let pairs_path = dir.join("pairs.csv");
+    let syms_s = syms_path.to_str().unwrap();
+    let pairs_s = pairs_path.to_str().unwrap();
+
+    // 1. Single-PE extract + --out-symbols + --json
+    let single = assert_json_ok(
+        &run_cli(["papyrus", src_s, "--out-symbols", syms_s, "--json"]),
+        "papyrus single PE --out-symbols --json",
+    );
+    assert_eq!(single["summary"]["extracted_count"].as_u64(), Some(3));
+    assert_eq!(single["summary"]["real_function_count"].as_u64(), Some(1));
+    assert_eq!(single["summary"]["small_wrapper_count"].as_u64(), Some(1));
+    assert_eq!(single["summary"]["thunk_count"].as_u64(), Some(1));
+    assert_eq!(single["summary"]["reliable"].as_bool(), Some(true));
+    assert_eq!(single["functions"].as_array().unwrap().len(), 3);
+
+    let syms: Value =
+        serde_json::from_str(&fs::read_to_string(&syms_path).expect("read syms.json"))
+            .expect("parse syms.json");
+    assert_eq!(syms["0x1020"].as_str(), Some("Papyrus::Actor::IsDead"));
+    assert_eq!(syms["0x1080"].as_str(), Some("Papyrus::Actor::GetHealth"));
+    assert_eq!(syms["0x1090"].as_str(), Some("Papyrus::Actor::ResetAI"));
+
+    // Verify syms.json feeds cleanly into global --symbols.
+    let funcs_j = assert_json_ok(
+        &run_cli(["funcs", src_s, "--symbols", syms_s, "--json"]),
+        "funcs with papyrus --symbols overlay",
+    );
+    let func_names: Vec<&str> = funcs_j["functions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["name"].as_str())
+        .collect();
+    assert!(func_names.contains(&"Papyrus::Actor::IsDead"));
+
+    // 2. Single-PE --filter and --limit keep summary counts intact.
+    let filtered = assert_json_ok(
+        &run_cli(["papyrus", src_s, "--filter", "0x1080", "--limit", "1", "--json"]),
+        "papyrus --filter --limit",
+    );
+    assert_eq!(filtered["summary"]["extracted_count"].as_u64(), Some(3));
+    assert_eq!(filtered["functions"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        filtered["functions"][0]["full_name"].as_str(),
+        Some("Actor.GetHealth")
+    );
+
+    // Plain-text single-PE output includes LOCAL-ONLY banner and table.
+    let single_txt = assert_ok(&run_cli(["papyrus", src_s]), "papyrus single PE text");
+    assert!(single_txt.contains("LOCAL-ONLY"));
+    assert!(single_txt.contains("Actor.IsDead"));
+    assert!(single_txt.contains("real_function"));
+    assert!(single_txt.contains("small_wrapper"));
+    assert!(single_txt.contains("thunk"));
+
+    // 3. Dual-PE --join + --out-pairs + --json
+    let joined = assert_json_ok(
+        &run_cli([
+            "papyrus",
+            src_s,
+            "--join",
+            tgt_s,
+            "--out-pairs",
+            pairs_s,
+            "--json",
+        ]),
+        "papyrus --join --out-pairs --json",
+    );
+    assert_eq!(joined["source_summary"]["extracted_count"].as_u64(), Some(3));
+    assert_eq!(joined["target_summary"]["extracted_count"].as_u64(), Some(3));
+    assert_eq!(joined["join"]["shared_count"].as_u64(), Some(3));
+    assert_eq!(joined["join"]["source_only"].as_u64(), Some(0));
+    assert_eq!(joined["join"]["target_only"].as_u64(), Some(0));
+    assert_eq!(joined["join"]["pairs"].as_array().unwrap().len(), 3);
+
+    let join_txt = assert_ok(
+        &run_cli(["papyrus", src_s, "--join", tgt_s]),
+        "papyrus --join text",
+    );
+    assert!(join_txt.contains("LOCAL-ONLY"));
+    assert!(join_txt.contains("Actor.GetHealth"));
+    assert!(join_txt.contains("0x1220"));
+
+    // 4. Feed pairs.csv directly into `callscope rosetta-eval`.
+    let pairs_csv = fs::read_to_string(&pairs_path).expect("read pairs.csv");
+    assert_eq!(
+        pairs_csv,
+        "source_rva,target_rva,name\n0x1080,0x1280,Actor.GetHealth\n0x1020,0x1220,Actor.IsDead\n0x1090,0x1290,Actor.ResetAI\n"
+    );
+    let eval_j = assert_json_ok(
+        &run_cli(["rosetta-eval", src_s, tgt_s, "--pairs", pairs_s, "--json"]),
+        "rosetta-eval consuming papyrus pairs.csv",
+    );
+    assert_eq!(eval_j["total_pairs"].as_u64(), Some(3));
+
+    // 5. Reject --out-pairs without --join.
+    let bad = run_cli(["papyrus", src_s, "--out-pairs", pairs_s]);
+    assert!(!bad.status.success());
+
+    let _ = fs::remove_dir_all(&dir);
+}

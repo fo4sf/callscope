@@ -50,7 +50,9 @@ use reloc::{
     RosettaConfidence, RosettaOptions, RosettaReport, VtableDiff, VtableSlotStatus,
 };
 use rtti::{
-    ClassInfo, NarrowedRoot, RttiIndex, RttiScanOptions, RttiSummary, SlotOverride,
+    extract_papyrus_natives, join_papyrus_natives, render_known_pairs_csv, render_symbols_json,
+    ClassInfo, NarrowedRoot, PapyrusCallbackKind, PapyrusExtractionPattern, PapyrusJoinReport,
+    PapyrusScanReport, PapyrusScanSummary, RttiIndex, RttiScanOptions, RttiSummary, SlotOverride,
     VcallCandidate, VcallConfidence, VcallResolution, VtableInfo, VtableSlotRef,
 };
 use serde::Serialize;
@@ -63,9 +65,9 @@ use trace::{
 
 use crate::args::{
     parse_u32_auto, AddrlibCheckArgs, CalleesArgs, CallersArgs, Command, DbArgs, DumpArgs,
-    ExportArgs, FuncsArgs, GlobalOpts, HookArgs, InfoArgs, MapArgs, MergeTraceArgs, PathArgs,
-    RelocArgs, RosettaArgs, RosettaEvalArgs, RttiArgs, ScanContractsArgs, SigArgs, UnwindDumpArgs,
-    UpdateCheckArgs, VcallArgs, XrefsArgs,
+    ExportArgs, FuncsArgs, GlobalOpts, HookArgs, InfoArgs, MapArgs, MergeTraceArgs, PapyrusArgs,
+    PathArgs, RelocArgs, RosettaArgs, RosettaEvalArgs, RttiArgs, ScanContractsArgs, SigArgs,
+    UnwindDumpArgs, UpdateCheckArgs, VcallArgs, XrefsArgs,
 };
 use crate::format::{
     display_name, escape_display_string, fmt_eh_kind, fmt_hex_bytes, fmt_opt_rva, fmt_rva,
@@ -627,6 +629,7 @@ pub fn execute(
         Command::Dump(args) => cmd_dump(&args, global, guard),
         Command::Rosetta(args) => cmd_rosetta(&args, global, guard),
         Command::RosettaEval(args) => cmd_rosetta_eval(&args, global, guard),
+        Command::Papyrus(args) => cmd_papyrus(&args, global, guard),
     }
 }
 
@@ -9055,6 +9058,335 @@ fn cmd_rosetta_eval(
         ),
     );
     write_kv(&mut out, "No answer (overall)", eval.no_answer.to_string());
+
+    Ok(CommandOutcome::ok(out))
+}
+
+// ============================================================================
+// 24. papyrus (Step 3)
+// ============================================================================
+
+const PAPYRUS_TIER_A_BANNER: &str =
+    "[LOCAL-ONLY — D-PIP-34 Tier A: contains raw RVAs; share only summary counts]";
+
+#[derive(Serialize)]
+struct PapyrusJoinCommandOutput {
+    source_summary: PapyrusScanSummary,
+    target_summary: PapyrusScanSummary,
+    join: PapyrusJoinReport,
+}
+
+fn fmt_papyrus_kind(kind: PapyrusCallbackKind) -> &'static str {
+    match kind {
+        PapyrusCallbackKind::RealFunction => "real_function",
+        PapyrusCallbackKind::SmallWrapper => "small_wrapper",
+        PapyrusCallbackKind::Thunk => "thunk",
+        PapyrusCallbackKind::Unknown => "unknown",
+    }
+}
+
+fn fmt_papyrus_pattern(pattern: PapyrusExtractionPattern) -> &'static str {
+    match pattern {
+        PapyrusExtractionPattern::DirectNativeFunctionCtor => "direct_native_function_ctor",
+        PapyrusExtractionPattern::HelperBindCall => "helper_bind_call",
+    }
+}
+
+fn print_packing_warnings(pe: &Pe64) {
+    for w in pe.detect_packing_warnings() {
+        eprintln!("warning: {w}");
+    }
+}
+
+fn apply_papyrus_filter_limit(
+    report: &mut PapyrusScanReport,
+    filter: Option<&str>,
+    limit: Option<usize>,
+) {
+    if let Some(pat) = filter {
+        let pat_lower = pat.to_ascii_lowercase();
+        report.functions.retain(|f| {
+            f.full_name.to_ascii_lowercase().contains(&pat_lower)
+                || f.callback_rva_hex.to_ascii_lowercase().contains(&pat_lower)
+        });
+    }
+    if let Some(n) = limit {
+        report.functions.truncate(n);
+    }
+}
+
+fn apply_papyrus_join_filter_limit(
+    join: &mut PapyrusJoinReport,
+    filter: Option<&str>,
+    limit: Option<usize>,
+) {
+    if let Some(pat) = filter {
+        let pat_lower = pat.to_ascii_lowercase();
+        join.pairs.retain(|p| {
+            p.full_name.to_ascii_lowercase().contains(&pat_lower)
+                || p.source_rva_hex.to_ascii_lowercase().contains(&pat_lower)
+                || p.target_rva_hex.to_ascii_lowercase().contains(&pat_lower)
+        });
+    }
+    if let Some(n) = limit {
+        join.pairs.truncate(n);
+    }
+}
+
+fn write_papyrus_symbols(
+    guard: &MemoryGuard,
+    sym_path: &Path,
+    report: &PapyrusScanReport,
+) -> Result<(), CommandError> {
+    let json = to_pretty_json(&render_symbols_json(report))?;
+    write_artifact_file(guard, sym_path, &json)?;
+    Ok(())
+}
+
+fn cmd_papyrus(
+    args: &PapyrusArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let profile = guard.select_profile();
+    eprintln!("{}", format_guard_progress_line("papyrus", guard));
+
+    let Some(target_pe) = &args.join else {
+        // Single-PE extraction mode.
+        let ctx = AnalysisContext::load_with_profile(
+            &args.pe,
+            global,
+            false,
+            guard,
+            Some(profile),
+        )?;
+        print_packing_warnings(&ctx.pe);
+        let mut report = extract_papyrus_natives(&ctx.pe, &ctx.graph, &ctx.rtti);
+        drop(ctx);
+
+        if let Some(sym_path) = &args.out_symbols {
+            write_papyrus_symbols(guard, sym_path, &report)?;
+        }
+
+        let total_extracted = report.functions.len();
+        apply_papyrus_filter_limit(&mut report, args.filter.as_deref(), args.limit);
+
+        if global.json {
+            return Ok(CommandOutcome::ok(to_pretty_json(&report)?));
+        }
+
+        let s = &report.summary;
+        let mut out = String::new();
+        let _ = writeln!(out, "{PAPYRUS_TIER_A_BANNER}");
+        write_section(
+            &mut out,
+            &format!("Papyrus Native Functions: {}", args.pe.display()),
+        );
+        write_kv(
+            &mut out,
+            "NativeFunctionBase / Derived RTTI",
+            format!(
+                "{} / {}",
+                s.native_base_classes_found, s.native_derived_classes_found
+            ),
+        );
+        write_kv(
+            &mut out,
+            "Ctor/Helper Targets",
+            s.ctor_or_helper_targets.to_string(),
+        );
+        write_kv(&mut out, "Candidate Sites", s.candidate_call_sites.to_string());
+        write_kv(&mut out, "Extracted", s.extracted_count.to_string());
+        write_kv(
+            &mut out,
+            "Unique Classes / Functions",
+            format!("{} / {}", s.unique_classes, s.unique_functions),
+        );
+        write_kv(
+            &mut out,
+            "Kinds (real / small_wrapper / thunk / unknown)",
+            format!(
+                "{} / {} / {} / {}",
+                s.real_function_count,
+                s.small_wrapper_count,
+                s.thunk_count,
+                s.unknown_kind_count
+            ),
+        );
+        write_kv(
+            &mut out,
+            "Skipped (missing_strings / missing_callback / ambiguous)",
+            format!(
+                "{} / {} / {}",
+                s.skipped_missing_strings, s.skipped_missing_callback, s.skipped_ambiguous
+            ),
+        );
+        write_kv(&mut out, "Reliable", s.reliable.to_string());
+        write_kv(&mut out, "Note", s.reliability_note.clone());
+
+        if !report.functions.is_empty() {
+            let header = if report.functions.len() < total_extracted {
+                format!(
+                    "Functions ({} shown of {} extracted)",
+                    report.functions.len(),
+                    total_extracted
+                )
+            } else {
+                format!("Functions ({})", report.functions.len())
+            };
+            write_section(&mut out, &header);
+            let mut tbl = Table::new(&[
+                ("Class.Func", Align::Left),
+                ("Callback RVA", Align::Right),
+                ("Kind", Align::Left),
+                ("Insns", Align::Right),
+                ("Wrapped", Align::Right),
+                ("Pattern", Align::Left),
+                ("Latent", Align::Left),
+            ]);
+            for f in &report.functions {
+                tbl.push_row([
+                    f.full_name.clone(),
+                    f.callback_rva_hex.clone(),
+                    fmt_papyrus_kind(f.callback_kind).to_string(),
+                    f.callback_insn_count.to_string(),
+                    f.wrapped_target_rva_hex
+                        .clone()
+                        .unwrap_or_else(|| "-".to_string()),
+                    fmt_papyrus_pattern(f.pattern).to_string(),
+                    if f.is_latent { "yes" } else { "no" }.to_string(),
+                ]);
+            }
+            out.push_str(&tbl.render());
+        }
+
+        return Ok(CommandOutcome::ok(out));
+    };
+
+    // Dual-PE `--join <target_pe>` mode with sequential staging to bound peak RAM.
+    let source_ctx =
+        AnalysisContext::load_with_profile(&args.pe, global, false, guard, Some(profile))?;
+    print_packing_warnings(&source_ctx.pe);
+    let src_rep = extract_papyrus_natives(&source_ctx.pe, &source_ctx.graph, &source_ctx.rtti);
+    drop(source_ctx);
+    guard.check("after extracting source Papyrus natives")?;
+
+    let target_global = GlobalOpts {
+        symbols: vec![],
+        map: None,
+        addrlib: None,
+        max_ram: global.max_ram,
+        max_disk: global.max_disk,
+        low_ram: global.low_ram,
+        threads: global.threads,
+        include_unreferenced: global.include_unreferenced,
+        json: global.json,
+        out: None,
+    };
+    let target_ctx = AnalysisContext::load_with_profile(
+        target_pe,
+        &target_global,
+        false,
+        guard,
+        Some(profile),
+    )?;
+    print_packing_warnings(&target_ctx.pe);
+    let tgt_rep = extract_papyrus_natives(&target_ctx.pe, &target_ctx.graph, &target_ctx.rtti);
+    drop(target_ctx);
+    guard.check("after extracting target Papyrus natives")?;
+
+    let mut join = join_papyrus_natives(&src_rep, &tgt_rep);
+    if let Some(pairs_path) = &args.out_pairs {
+        let csv = render_known_pairs_csv(&join);
+        write_artifact_file(guard, pairs_path, &csv)?;
+    }
+    if let Some(sym_path) = &args.out_symbols {
+        write_papyrus_symbols(guard, sym_path, &src_rep)?;
+    }
+
+    let total_pairs = join.pairs.len();
+    apply_papyrus_join_filter_limit(&mut join, args.filter.as_deref(), args.limit);
+
+    let payload = PapyrusJoinCommandOutput {
+        source_summary: src_rep.summary,
+        target_summary: tgt_rep.summary,
+        join,
+    };
+    if global.json {
+        return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{PAPYRUS_TIER_A_BANNER}");
+    write_section(
+        &mut out,
+        &format!(
+            "Papyrus Native Function Join: {} -> {}",
+            args.pe.display(),
+            target_pe.display()
+        ),
+    );
+    write_kv(
+        &mut out,
+        "Source Extracted / Reliable",
+        format!(
+            "{} / {}",
+            payload.source_summary.extracted_count, payload.source_summary.reliable
+        ),
+    );
+    write_kv(
+        &mut out,
+        "Target Extracted / Reliable",
+        format!(
+            "{} / {}",
+            payload.target_summary.extracted_count, payload.target_summary.reliable
+        ),
+    );
+    write_kv(
+        &mut out,
+        "Source Found / Target Found",
+        format!("{} / {}", payload.join.source_found, payload.join.target_found),
+    );
+    write_kv(
+        &mut out,
+        "Shared (1:1 unique)",
+        payload.join.shared_count.to_string(),
+    );
+    write_kv(
+        &mut out,
+        "Source Only / Target Only",
+        format!("{} / {}", payload.join.source_only, payload.join.target_only),
+    );
+
+    if !payload.join.pairs.is_empty() {
+        let header = if payload.join.pairs.len() < total_pairs {
+            format!(
+                "Shared Pairs ({} shown of {} shared)",
+                payload.join.pairs.len(),
+                total_pairs
+            )
+        } else {
+            format!("Shared Pairs ({})", payload.join.pairs.len())
+        };
+        write_section(&mut out, &header);
+        let mut tbl = Table::new(&[
+            ("Class.Func", Align::Left),
+            ("Source RVA", Align::Right),
+            ("Source Kind", Align::Left),
+            ("Target RVA", Align::Right),
+            ("Target Kind", Align::Left),
+        ]);
+        for p in &payload.join.pairs {
+            tbl.push_row([
+                p.full_name.clone(),
+                p.source_rva_hex.clone(),
+                fmt_papyrus_kind(p.source_kind).to_string(),
+                p.target_rva_hex.clone(),
+                fmt_papyrus_kind(p.target_kind).to_string(),
+            ]);
+        }
+        out.push_str(&tbl.render());
+    }
 
     Ok(CommandOutcome::ok(out))
 }

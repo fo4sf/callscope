@@ -4,6 +4,7 @@
 pub mod demangle;
 mod dataflow;
 mod dtor;
+pub mod papyrus;
 mod scanner;
 pub mod thunk;
 pub mod vcall;
@@ -17,6 +18,11 @@ use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 pub use demangle::{demangle_rtti_name, demangle_rtti_type, DemangledType, TypeKind};
+pub use papyrus::{
+    extract_papyrus_natives, join_papyrus_natives, render_known_pairs_csv, render_symbols_json,
+    PapyrusCallbackKind, PapyrusExtractionPattern, PapyrusJoinReport, PapyrusNativeFunction,
+    PapyrusScanReport, PapyrusScanSummary, PapyrusSharedPair,
+};
 pub use thunk::{decode_this_adjustor, decode_this_adjustor_bytes, ThisAdjustor};
 pub use vcall::{corresponding_vtables, has_fixed_position, resolve_vcalls};
 
