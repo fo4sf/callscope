@@ -172,6 +172,81 @@ fn dump_cli_symbols_reach_c_globals() {
 }
 
 #[test]
+fn dump_cli_distinguishes_colliding_namespace_scopes() {
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("scope_collision");
+    let dll = dir.join("scopes.dll");
+    let overlay = dir.join("names.json");
+    let mut pe = build_minimal_synthetic_pe64();
+    // Synthetic Win64 caller and two distinct leaf bodies. Never execute the PE.
+    pe[0x200..0x215].copy_from_slice(&[
+        0x48, 0x83, 0xec, 0x28,    // sub rsp, 40
+        0xe8, 0x17, 0, 0, 0,       // call 0x1020
+        0x89, 0xc1,                // mov ecx, eax
+        0xe8, 0x30, 0, 0, 0,       // call 0x1040
+        0x48, 0x83, 0xc4, 0x28,    // add rsp, 40
+        0xc3,
+    ]);
+    pe[0x220..0x226].copy_from_slice(&[0xb8, 7, 0, 0, 0, 0xc3]); // return 7
+    pe[0x240..0x244].copy_from_slice(&[0x8d, 0x41, 3, 0xc3]);    // return x + 3
+    // Put all three functions in the exception directory for CLI discovery.
+    let exception = 0x98 + 112 + 3 * 8;
+    pe[exception..exception + 4].copy_from_slice(&0x1100u32.to_le_bytes());
+    pe[exception + 4..exception + 8].copy_from_slice(&36u32.to_le_bytes());
+    let entries = [
+        0x1000u32, 0x1015, 0x1130,
+        0x1020, 0x1026, 0x1138,
+        0x1040, 0x1044, 0x1138,
+    ];
+    let (words, _) = pe[0x300..0x324].as_chunks_mut::<4>();
+    for (word, value) in words.iter_mut().zip(entries) {
+        *word = value.to_le_bytes();
+    }
+    pe[0x330..0x338].copy_from_slice(&[1, 4, 1, 0, 4, 0x42, 0, 0]); // UWOP_ALLOC_SMALL
+    pe[0x338..0x33c].copy_from_slice(&[1, 0, 0, 0]);
+    fs::write(&dll, pe).unwrap();
+
+    // Space2 and Space340 share the low 16 bits of their Ghidra scope IDs.
+    // Alpha is a noncolliding control. Registration can mask a failure until
+    // the caller is analyzed, even when neither callee is a requested target.
+    let [caller, a, b] = ["0x1000", "0x1020", "0x1040"];
+    for second in ["Alpha::Wrap", "Space340::Wrap"] {
+        let names = serde_json::json!({"0x1000":"Caller", "0x1020":"Space2::Wrap", "0x1040":second});
+        fs::write(&overlay, names.to_string()).unwrap();
+        let check = |order: &[&str]| {
+            let args = ["dump", dll.to_str().unwrap()];
+            let flags = [
+                "--symbols", overlay.to_str().unwrap(), "--mode", "c", "--workers", "1", "--json",
+                "--worker", worker.bin_path.to_str().unwrap(),
+                "--sleigh-dir", worker.sleigh_dir.to_str().unwrap(),
+            ];
+            let out = run_cli(args.into_iter().chain(order.iter().copied()).chain(flags));
+            let json = assert_json_ok(&out, "caller with namespaced callees");
+            let rows = json["functions"].as_array().unwrap();
+            assert_eq!(rows.len(), order.len());
+            for (row, &target) in rows.iter().zip(order) {
+                assert_eq!(row["status"], "ok", "{second} {order:?}: {row}");
+                assert_eq!(row["name"], names[target]);
+                let code = row["c_code"].as_str().expect("C output");
+                assert!(!code.trim().is_empty());
+                if target == caller {
+                    assert!(code.contains("Space2::Wrap(") && code.contains(&format!("{second}(")),
+                        "expected both namespaced calls for {order:?}: {code}");
+                }
+            }
+        };
+        check(&[caller]);
+        for order in [
+            [caller, a, b], [caller, b, a], [a, caller, b],
+            [a, b, caller], [b, caller, a], [b, a, caller],
+        ] {
+            check(&order);
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
 fn native_scope_isolation_and_tail_ranges() {
     use decomp::{DecompWorker, RegisterSymbolsPayload, SymbolDataEntry, SymbolFuncEntry};
 

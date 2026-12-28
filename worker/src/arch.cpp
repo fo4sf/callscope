@@ -53,6 +53,11 @@ std::string hex_default_name(uint64_t va) {
 // child namespaces. No per-request walk over the registered function table.
 class WorkerScope final : public ghidra::ScopeInternal {
     WorkerScope &root_;
+    // Ghidra uses a function symbol's ID as its local scope's database key.
+    // Its default packs only 16 bits of the namespace ID above a per-scope
+    // 40-bit counter. Allocate functions from one sequence on the root, high
+    // in the counter field and still in Ghidra's internal symbol ID range.
+    ghidra::uint8 nextFunctionId_ = ghidra::Symbol::ID_BASE + (ghidra::uint8{1} << 39);
     bool recording_ = false;
     std::set<ghidra::Symbol *> added_;
 
@@ -61,6 +66,13 @@ class WorkerScope final : public ghidra::ScopeInternal {
     }
 
     void addSymbolInternal(ghidra::Symbol *sym) override {
+        if (sym->getId() == 0 && dynamic_cast<ghidra::FunctionSymbol *>(sym)) {
+            // Includes imports and temporary targets. Namespace scopes share
+            // the same database, so skip any key they already occupy.
+            auto &id = root_.nextFunctionId_;
+            while (glb->symboltab->resolveScope(id) != nullptr) ++id;
+            setSymbolId(sym, id++);
+        }
         ScopeInternal::addSymbolInternal(sym);
         if (root_.recording_ && typeid(*sym) == typeid(ghidra::Symbol)) {
             root_.added_.insert(sym);
