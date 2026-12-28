@@ -4202,7 +4202,8 @@ fn live_view_progress_dump_and_snapshot_e2e() {
     assert!(
         dump_rows
             .iter()
-            .all(|r| r["status"].as_str() == Some("decompiled")
+            .all(|r| r["status"].as_str() == Some("disassembled")
+                && r["asm_output"] == true && r["c_output"] != true
                 && r["schema"].as_str() == Some("callscope.progress.v1")),
         "unexpected dump progress rows: {dump_rows:?}"
     );
@@ -4560,6 +4561,18 @@ fn dump_c_reports_an_unwritable_progress_log() {
     assert_ok(&dump(good.to_str().unwrap()), "dump with a good log");
     let row: Value = serde_json::from_str(fs::read_to_string(&good).unwrap().trim()).unwrap();
     assert_eq!(row["status"].as_str(), Some("decompiled"));
+    assert_eq!(row["c_output"], true);
+    assert_ne!(row["asm_output"], true);
+
+    let both = dir.join("both.jsonl");
+    assert_ok(
+        &run_cli(["dump", v1_s, "entry_alpha", "--mode", "both", "--progress-log", both.to_str().unwrap()]),
+        "combined dump",
+    );
+    let row: Value = serde_json::from_str(fs::read_to_string(both).unwrap().trim()).unwrap();
+    assert_eq!(row["asm_output"], true);
+    assert_eq!(row["c_output"], true);
+    assert!(row["byte_match"].is_null());
 
     // A folder cannot be opened as a log: stop before any work.
     let out = dump(dir.to_str().unwrap());

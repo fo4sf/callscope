@@ -3256,8 +3256,9 @@ confidence, decompilation completions, and whether each finished function is
 byte-for-byte exact or not. Use --snapshot-html to emit a self-contained offline
 HTML file instead of starting a server.
 
-The page shows three separate numbers: decompiled (functions with source), compared
-(functions actually checked), and byte-exact (share of those compared). A draft or a tool
+The page tracks assembly and C output independently since the last reset. The same
+function can have both. Compared counts checks and byte-exact shows the share of
+those checks that matched. A generic draft alone does not prove C output. A draft or a tool
 failure never replaces a check result. Between --progress and --c2-json, a check beats a
 draft; otherwise the --c2-json file wins.
 

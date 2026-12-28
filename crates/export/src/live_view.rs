@@ -127,7 +127,7 @@ const LIVE_BODY_END: &str = r###"</h1>
 <section class="progress-panel">
   <div class="progress-block">
     <div class="progress-head">
-      <span class="progress-title">Decomp &amp; Byte-Match Status</span>
+      <span class="progress-title">Current status</span>
       <span class="progress-meta" id="meta-decomp-bar"></span>
     </div>
     <div class="seg-bar" id="bar-decomp"></div>
@@ -154,7 +154,9 @@ const LIVE_BODY_END: &str = r###"</h1>
     <button type="button" class="pill pill-nonexact" data-filter="not_byte_exact">Not Byte-Exact</button>
     <button type="button" class="pill" data-filter="near_miss">Near Miss</button>
     <button type="button" class="pill" data-filter="equiv_nonmatching">Equiv</button>
-    <button type="button" class="pill" data-filter="decompiled">Decompiled</button>
+    <button type="button" class="pill" data-filter="decompiled">Draft</button>
+    <button type="button" class="pill" data-filter="asm_output" title="Assembly output logged since reset">ASM output</button>
+    <button type="button" class="pill" data-filter="c_output" title="C output logged since reset">C output</button>
     <button type="button" class="pill" data-filter="in_progress">In Progress</button>
     <button type="button" class="pill pill-build" data-filter="st_build_error">Build Error</button>
     <button type="button" class="pill pill-fail" data-filter="st_failed">Tool Failed</button>
@@ -187,7 +189,8 @@ const LIVE_BODY_END: &str = r###"</h1>
               <th data-sort="name">Function<span class="sort-ind" aria-hidden="true"></span></th>
               <th data-sort="class">Class<span class="sort-ind" aria-hidden="true"></span></th>
               <th data-sort="map">Map<span class="sort-ind" aria-hidden="true"></span></th>
-              <th data-sort="status">Finish Status<span class="sort-ind" aria-hidden="true"></span></th>
+              <th data-sort="status">Status<span class="sort-ind" aria-hidden="true"></span></th>
+              <th title="Outputs logged since reset">Output</th>
               <th data-sort="byte_match">Byte-Exact?<span class="sort-ind" aria-hidden="true"></span></th>
               <th data-sort="size" class="num">Size<span class="sort-ind" aria-hidden="true"></span></th>
               <th data-sort="diff" class="num">Diff<span class="sort-ind" aria-hidden="true"></span></th>
@@ -208,7 +211,10 @@ const LIVE_BODY_END: &str = r###"</h1>
               <th class="num">Total</th>
               <th class="num">Byte-Exact</th>
               <th class="num">Not Exact</th>
-              <th class="num">Decomp</th>
+              <th class="num">Draft</th>
+              <th class="num">Disassembled</th>
+              <th class="num" title="Assembly output logged since reset">ASM output</th>
+              <th class="num" title="C output logged since reset">C output</th>
               <th class="num">Tool Failed</th>
               <th class="num">Mapped</th>
               <th>Completion</th>
@@ -262,6 +268,7 @@ const LIVE_STYLE: &str = r###":root {
   --near: #f59e0b;
   --equiv: #a78bfa;
   --decomp: #38bdf8;
+  --asm: #e879f9;
   --working: #eab308;
   --fail: #ef4444;
   --build: #f97316;
@@ -284,6 +291,7 @@ html[data-theme="light"] {
   --near: #d97706;
   --equiv: #7c3aed;
   --decomp: #0284c7;
+  --asm: #a21caf;
   --working: #ca8a04;
   --fail: #dc2626;
   --build: #ea580c;
@@ -477,6 +485,7 @@ tbody td { padding: 7px 10px; vertical-align: middle; max-width: 280px; overflow
 .st-near_miss { color: var(--near); background: rgba(245,158,11,0.14); border-color: rgba(245,158,11,0.35); }
 .st-equiv_nonmatching { color: var(--equiv); background: rgba(167,139,250,0.14); border-color: rgba(167,139,250,0.35); }
 .st-decompiled { color: var(--decomp); background: rgba(56,189,248,0.14); border-color: rgba(56,189,248,0.35); }
+.st-disassembled { color: var(--asm); background: rgba(217,70,239,0.14); border-color: rgba(217,70,239,0.35); }
 .st-in_progress { color: var(--working); background: rgba(234,179,8,0.14); border-color: rgba(234,179,8,0.35); }
 .st-build_error { color: var(--build); background: rgba(249,115,22,0.14); border-color: rgba(249,115,22,0.35); }
 .st-failed { color: var(--fail); background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.35); }
@@ -553,10 +562,11 @@ const LIVE_SCRIPT: &str = r###"(function () {
   const MODE = document.body.dataset.mode || "live";
   const STATUS_META = [
     ["byte_exact", "Byte-Exact", "var(--exact)"],
-    ["byte_exact_asm", "Byte-Exact (asm)", "var(--exact-asm)"],
+    ["byte_exact_asm", "Byte-Exact (asm/goto)", "var(--exact-asm)"],
     ["equiv_nonmatching", "Equiv (diff bytes)", "var(--equiv)"],
     ["near_miss", "Near Miss", "var(--near)"],
-    ["decompiled", "Decompiled", "var(--decomp)"],
+    ["decompiled", "Draft", "var(--decomp)"],
+    ["disassembled", "Disassembled", "var(--asm)"],
     ["in_progress", "In Progress", "var(--working)"],
     ["build_error", "Build Error", "var(--build)"],
     ["failed", "Failed", "var(--fail)"],
@@ -583,7 +593,7 @@ const LIVE_SCRIPT: &str = r###"(function () {
   });
   const PILL_FILTERS = new Set([
     "all", "byte_exact_any", "not_byte_exact", "near_miss", "equiv_nonmatching",
-    "decompiled", "in_progress", "st_build_error", "st_failed", "mapped"
+    "decompiled", "asm_output", "c_output", "in_progress", "st_build_error", "st_failed", "mapped"
   ]);
 
   const state = {
@@ -645,6 +655,9 @@ const LIVE_SCRIPT: &str = r###"(function () {
   }
   function isNotByteExactStatus(st) {
     return st === "near_miss" || st === "equiv_nonmatching" || st === "build_error";
+  }
+  function outputLabel(row) {
+    return [row.has_disassembly && "ASM", row.has_c_output && "C"].filter(Boolean).join(" + ") || "—";
   }
   function byteMatchRank(row) {
     if (isByteExactStatus(row.status)) return 2;
@@ -733,6 +746,9 @@ const LIVE_SCRIPT: &str = r###"(function () {
     if (f === "near_miss" && row.status !== "near_miss") return false;
     if (f === "equiv_nonmatching" && row.status !== "equiv_nonmatching") return false;
     if (f === "decompiled" && row.status !== "decompiled") return false;
+    if (f === "disassembled" && row.status !== "disassembled") return false;
+    if (f === "asm_output" && !row.has_disassembly) return false;
+    if (f === "c_output" && !row.has_c_output) return false;
     if (f === "in_progress" && row.status !== "in_progress") return false;
     if (f === "build_error" && row.status !== "build_error") return false;
     if (f === "failed" && row.status !== "failed") return false;
@@ -879,6 +895,8 @@ const LIVE_SCRIPT: &str = r###"(function () {
     const working = dSrc.in_progress || 0;
     const checked = exact + nonexact;
     const withSource = isBytes ? (ov.with_source_bytes || 0) : (ov.with_source || 0);
+    const asmOutput = isBytes ? ov.with_disassembly_bytes : ov.with_disassembly;
+    const cOutput = isBytes ? ov.with_c_output_bytes : ov.with_c_output;
     const exactPct = checked > 0 ? ((exact / checked) * 100).toFixed(1) + "%" : "—";
     const nonexactPct = checked > 0 ? ((nonexact / checked) * 100).toFixed(1) + "%" : "—";
     const mapped = (mSrc.confirmed || 0) + (mSrc.carried_over || 0) + (mSrc.ai_guess || 0);
@@ -903,7 +921,8 @@ const LIVE_SCRIPT: &str = r###"(function () {
 
     el("kpi-grid").innerHTML = [
       ["Total", valFmt(total), isBytes ? fmtNum(ov.total_functions) + " funcs" : fmtBytes(ov.total_bytes), ""],
-      ["Decompiled", valFmt(withSource), pctOf(withSource), "color:var(--decomp)"],
+      ["ASM output", asmOutput == null ? "—" : valFmt(asmOutput), asmOutput == null ? "unavailable" : pctOf(asmOutput), "color:var(--asm)"],
+      ["C output", cOutput == null ? "—" : valFmt(cOutput), cOutput == null ? "unavailable" : pctOf(cOutput), "color:var(--decomp)"],
       ["Compared", valFmt(checked), pctOf(checked), "color:var(--accent)"],
       ["Byte-Exact", valFmt(exact), checked > 0 ? exactPct + " of compared" : "—", "color:var(--exact)"],
       ["Not Byte-Exact", valFmt(nonexact), checked > 0 ? nonexactPct + " of compared" : "—", "color:var(--near)"],
@@ -913,7 +932,7 @@ const LIVE_SCRIPT: &str = r###"(function () {
       ["Mapped Names", mapKpiVal, mapKpiSub, "color:var(--accent)"]
     ].map(([l, v, s, st]) => `<div class="kpi"><div class="kpi-label">${esc(l)}</div><div class="kpi-val" style="${st}">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`).join("");
 
-    el("meta-decomp-bar").textContent = `${valFmt(withSource)} decompiled · ${valFmt(checked)} compared · ${exactPct} exact`;
+    el("meta-decomp-bar").textContent = `${valFmt(withSource)} with source · ASM and C outputs since reset can overlap`;
     el("bar-decomp").innerHTML = STATUS_META.map(([k, l, c]) => {
       const v = dSrc[k] || 0;
       if (!v || !total) return "";
@@ -957,6 +976,7 @@ const LIVE_SCRIPT: &str = r###"(function () {
       const ex = (c.byte_exact || 0) + (c.byte_exact_asm || 0);
       const ne = c.not_byte_exact || 0;
       const dc = c.decompiled || 0;
+      const asm = c.disassembled || 0;
       const fl = c.failed || 0;
       const sel = state.classFilter === c.class_name ? " row-selected" : "";
       return `<tr data-cls="${esc(c.class_name)}" class="${sel}">
@@ -965,16 +985,20 @@ const LIVE_SCRIPT: &str = r###"(function () {
         <td class="num bm-yes">${fmtNum(ex)}</td>
         <td class="num bm-no">${fmtNum(ne)}</td>
         <td class="num">${fmtNum(dc)}</td>
+        <td class="num">${fmtNum(asm)}</td>
+        <td class="num">${c.with_disassembly == null ? "—" : fmtNum(c.with_disassembly)}</td>
+        <td class="num">${c.with_c_output == null ? "—" : fmtNum(c.with_c_output)}</td>
         <td class="num">${fmtNum(fl)}</td>
         <td class="num">${fmtNum(c.mapped || 0)}</td>
         <td><div class="mini-bar">
           <div style="width:${(ex/t*100).toFixed(1)}%;background:var(--exact)"></div>
           <div style="width:${(ne/t*100).toFixed(1)}%;background:var(--near)"></div>
           <div style="width:${(dc/t*100).toFixed(1)}%;background:var(--decomp)"></div>
+          <div style="width:${(asm/t*100).toFixed(1)}%;background:var(--asm)"></div>
           <div style="width:${(fl/t*100).toFixed(1)}%;background:var(--fail)"></div>
         </div></td>
       </tr>`;
-    }).join("") : '<tr><td colspan="8" class="empty">No class metadata yet.</td></tr>';
+    }).join("") : '<tr><td colspan="11" class="empty">No class metadata yet.</td></tr>';
     el("tbody-classes").querySelectorAll("tr[data-cls]").forEach(tr => {
       tr.onclick = () => {
         state.classFilter = state.classFilter === tr.dataset.cls ? "" : tr.dataset.cls;
@@ -1035,12 +1059,13 @@ const LIVE_SCRIPT: &str = r###"(function () {
         <td class="muted" title="${esc(r.class_name || "")}">${esc(r.class_name || "—")}</td>
         <td>${mapTxt}</td>
         <td>${statusTag(r.status)}</td>
+        <td>${outputLabel(r)}</td>
         <td>${byteMatchCell(r.status)}</td>
         <td class="num mono">${r.size_bytes ? fmtBytes(r.size_bytes) : "—"}</td>
         <td class="num mono">${esc(diffTxt)}</td>
         <td class="muted" title="${esc(causeAgent)}">${esc(causeAgent)}</td>
       </tr>`;
-    }).join("") : '<tr><td colspan="9" class="empty">No functions match the current filter.</td></tr>';
+    }).join("") : '<tr><td colspan="10" class="empty">No functions match the current filter.</td></tr>';
 
     el("tbody-functions").querySelectorAll("tr[data-rva]").forEach(tr => {
       tr.onclick = () => openDrawer(tr.dataset.rva);
@@ -1082,6 +1107,7 @@ const LIVE_SCRIPT: &str = r###"(function () {
     el("drw-name").textContent = detail.name || detail.rva_hex || "Function";
     const kv = [
       ["Status", statusTag(detail.status)],
+      ["Logged output", outputLabel(detail)],
       ["Byte-for-Byte?", byteMatchCell(detail.status)],
       ["Class", esc(detail.class_name || "—")],
       ["Map Confidence", esc(detail.map_confidence || "unmapped")],
@@ -1486,20 +1512,27 @@ const LIVE_SCRIPT: &str = r###"(function () {
         } else if (state.overview) {
           const ov = state.overview;
           const sc = ov.status_counts || {};
-          const n = k => sc[k] || 0;
+          const count = v => Number.isSafeInteger(v) && v >= 0 ? v : 0;
+          const n = k => count(sc[k]);
+          const total = count(ov.total_functions);
+          const source = count(ov.with_source);
+          const codeBytes = v => v == null ? "" : " (" + count(v).toLocaleString("en-US") + " code bytes)";
           const exact = n("byte_exact") + n("byte_exact_asm");
           const compared = exact + n("near_miss") + n("equiv_nonmatching") + n("build_error");
           const pct = (a, b) => (b ? ((a / b) * 100).toFixed(1) + "%" : "—");
           text = [
             "# CallScope Clean-Room Progress Summary",
-            `- Functions: ${ov.total_functions || 0}`,
-            `- With source: ${ov.with_source || 0} (${pct(ov.with_source || 0, ov.total_functions || 0)} of functions)`,
-            `- Compared: ${compared} (${pct(compared, ov.total_functions || 0)} of functions)`,
+            `- Functions: ${total}`,
+            `- With source: ${source} (${pct(source, total)} of functions)`,
+            ov.with_disassembly != null && `- With assembly output: ${count(ov.with_disassembly)}${codeBytes(ov.with_disassembly_bytes)}`,
+            ov.with_c_output != null && `- With C output: ${count(ov.with_c_output)}${codeBytes(ov.with_c_output_bytes)}`,
+            `- Compared: ${compared} (${pct(compared, total)} of functions)`,
             `- Byte-exact: ${exact} (${pct(exact, compared)} of compared)`,
             `- Not byte-exact: ${compared - exact} (near miss: ${n("near_miss")}, equiv non-matching: ${n("equiv_nonmatching")}, build error: ${n("build_error")})`,
             `- Drafts not compared: ${n("decompiled")}`,
+            ov.with_disassembly != null && `- Current assembly results: ${n("disassembled")}`,
             `- Tool failed: ${n("failed")}`
-          ].join("\n");
+          ].filter(Boolean).join("\n");
         }
       } else {
         const r = await fetch("/api/safe-summary");
@@ -1609,15 +1642,20 @@ mod tests {
         assert!(LIVE_SCRIPT.contains("safe_summary_md"));
         assert!(LIVE_SCRIPT.contains("Drafts not compared:"));
         assert!(LIVE_SCRIPT.contains("With source:"));
+        assert!(LIVE_SCRIPT.contains("With assembly output:"));
+        assert!(LIVE_SCRIPT.contains("With C output:"));
 
         let sample_fallback = [
             "# CallScope Clean-Room Progress Summary",
             "- Functions: 100",
             "- With source: 50 (50.0% of functions)",
+            "- With assembly output: 30 (1,000 code bytes)",
+            "- With C output: 20 (800 code bytes)",
             "- Compared: 40 (40.0% of functions)",
             "- Byte-exact: 30 (75.0% of compared)",
             "- Not byte-exact: 10 (near miss: 5, equiv non-matching: 3, build error: 2)",
             "- Drafts not compared: 10",
+            "- Current assembly results: 5",
             "- Tool failed: 4",
         ]
         .join("\n");
