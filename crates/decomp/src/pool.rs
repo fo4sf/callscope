@@ -25,8 +25,11 @@ const DEFAULT_MAX_WORKER_RSS_BYTES: u64 = 512 * MIB;
 const LOW_RAM_MAX_WORKER_RSS_BYTES: u64 = 256 * MIB;
 const EST_RAM_PER_WORKER_BYTES: u64 = 256 * MIB;
 
+/// Optional thread-safe callback fired as each function finishes decompilation (and for ICF clones).
+pub type ProgressCallback = Arc<dyn Fn(&DecompiledFunction) + Send + Sync>;
+
 /// Scheduler and safety configuration for [`DecompPool::decompile_batch`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DecompPoolConfig {
     pub worker_bin: WorkerBinary,
     pub workers: Option<usize>,
@@ -36,6 +39,23 @@ pub struct DecompPoolConfig {
     pub recycle_after: usize,
     pub max_worker_rss_bytes: u64,
     pub force_packed: bool,
+    pub on_function_done: Option<ProgressCallback>,
+}
+
+impl std::fmt::Debug for DecompPoolConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecompPoolConfig")
+            .field("worker_bin", &self.worker_bin)
+            .field("workers", &self.workers)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_timeout_ms", &self.max_timeout_ms)
+            .field("adaptive_timeout", &self.adaptive_timeout)
+            .field("recycle_after", &self.recycle_after)
+            .field("max_worker_rss_bytes", &self.max_worker_rss_bytes)
+            .field("force_packed", &self.force_packed)
+            .field("on_function_done", &self.on_function_done.is_some())
+            .finish()
+    }
 }
 
 impl DecompPoolConfig {
@@ -49,6 +69,7 @@ impl DecompPoolConfig {
             recycle_after: 500,
             max_worker_rss_bytes: DEFAULT_MAX_WORKER_RSS_BYTES,
             force_packed: false,
+            on_function_done: None,
         }
     }
 }
@@ -395,6 +416,7 @@ impl DecompPool {
                 let fatal_spawn_err = Arc::clone(&fatal_spawn_err);
                 let live_rss_slots = Arc::clone(&live_rss_slots);
                 let bulk_syms = Arc::clone(&bulk_syms);
+                let on_done = cfg.on_function_done.clone();
                 let names_ref = &names_by_rva;
 
                 handles.push(scope.spawn(move || {
@@ -580,6 +602,9 @@ impl DecompPool {
                             }
                         };
 
+                        if let Some(cb) = &on_done {
+                            cb(&rec);
+                        }
                         if let Ok(mut map_g) = rm.lock() {
                             map_g.insert(rva, rec);
                         }
@@ -671,6 +696,9 @@ impl DecompPool {
                 };
                 cloned.deduped_from_rva = Some(canonical);
                 cloned.elapsed_ms = 0;
+                if let Some(cb) = &cfg.on_function_done {
+                    cb(&cloned);
+                }
                 ordered.push(cloned);
             }
         }

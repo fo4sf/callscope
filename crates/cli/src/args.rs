@@ -68,6 +68,8 @@ pub enum Command {
     Rosetta(RosettaArgs),
     RosettaEval(RosettaEvalArgs),
     Papyrus(PapyrusArgs),
+    View(ViewArgs),
+    Progress(ProgressArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -390,6 +392,7 @@ pub struct DumpArgs {
     pub filter: Option<String>,
     pub all: bool,
     pub limit: Option<usize>,
+    pub progress_log: Option<PathBuf>,
 }
 
 /// Arguments for `callscope rosetta`.
@@ -443,6 +446,53 @@ pub struct PapyrusArgs {
     pub out_symbols: Option<PathBuf>,
     pub filter: Option<String>,
     pub limit: Option<usize>,
+}
+
+/// Arguments for `callscope view`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewArgs {
+    pub db: Option<PathBuf>,
+    pub map: Option<PathBuf>,
+    pub progress: Option<PathBuf>,
+    pub c2_json: Option<PathBuf>,
+    pub pe: Option<PathBuf>,
+    pub bind: String,
+    pub port: u16,
+    pub poll_ms: u64,
+    pub open: bool,
+    pub snapshot_html: Option<PathBuf>,
+}
+
+/// Subcommands for `callscope progress`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProgressArgs {
+    Log {
+        file: PathBuf,
+        rva: String,
+        status: String,
+        name: Option<String>,
+        class_name: Option<String>,
+        size_bytes: Option<u32>,
+        matched_bytes: Option<u32>,
+        diff_bytes: Option<u32>,
+        diff_insns: Option<u32>,
+        cause: Option<String>,
+        tool: Option<String>,
+        agent: Option<String>,
+        compiler: Option<String>,
+        elapsed_ms: Option<u64>,
+        note: Option<String>,
+    },
+    ImportC2 {
+        input: PathBuf,
+        out_file: PathBuf,
+        image_base: u64,
+        compiler: Option<String>,
+        tool: Option<String>,
+    },
+    Summary {
+        file: PathBuf,
+    },
 }
 
 /// Cursor over raw argument strings supporting `--flag=value` and `--flag value`.
@@ -678,6 +728,8 @@ where
         "rosetta" => parse_rosetta(&mut cur, &mut global)?,
         "rosetta-eval" => parse_rosetta_eval(&mut cur, &mut global)?,
         "papyrus" => parse_papyrus(&mut cur, &mut global)?,
+        "view" => parse_view(&mut cur, &mut global)?,
+        "progress" => parse_progress(&mut cur, &mut global)?,
         other => {
             return Err(format!(
                 "unknown subcommand `{other}` (run `callscope --help` for available subcommands)"
@@ -2177,6 +2229,7 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
     let mut filter: Option<String> = None;
     let mut all = false;
     let mut limit: Option<usize> = None;
+    let mut progress_log: Option<PathBuf> = None;
     let mut literal = false;
 
     while let Some(tok) = cur.next() {
@@ -2268,6 +2321,9 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
                     let v = cur.take_value("--limit", inline)?;
                     limit = Some(parse_usize_auto(&v, "--limit")?);
                 }
+                "--progress-log" => {
+                    progress_log = Some(PathBuf::from(cur.take_value("--progress-log", inline)?));
+                }
                 _ => return Err(format!("unknown option `{tok}` for `dump`")),
             }
             continue;
@@ -2277,7 +2333,7 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
 
     if pos.is_empty() || (pos.len() == 1 && !all && filter.is_none()) {
         return Err(
-            "usage: callscope dump <pe> (<target...> | --all | --filter <pat>) [--mode asm|c|both] [--raw-bytes] [--max-insns N] [--force-packed] [--timeout-ms MS] [--max-timeout-ms MS] [--fixed-timeout] [--workers N] [--recycle-after N] [--worker <path>] [--sleigh-dir <dir>] [--discover] [--limit N]"
+            "usage: callscope dump <pe> (<target...> | --all | --filter <pat>) [--mode asm|c|both] [--raw-bytes] [--max-insns N] [--force-packed] [--timeout-ms MS] [--max-timeout-ms MS] [--fixed-timeout] [--workers N] [--recycle-after N] [--worker <path>] [--sleigh-dir <dir>] [--discover] [--limit N] [--progress-log <file.jsonl>]"
                 .to_string(),
         );
     }
@@ -2300,6 +2356,7 @@ fn parse_dump(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
         filter,
         all,
         limit,
+        progress_log,
     }))
 }
 
@@ -2649,6 +2706,245 @@ fn parse_papyrus(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command
     }))
 }
 
+fn parse_view(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut db = None;
+    let mut map = None;
+    let mut progress = None;
+    let mut c2_json = None;
+    let mut pe = None;
+    let mut bind = "127.0.0.1".to_string();
+    let mut port = 7842u16;
+    let mut poll_ms = 500u64;
+    let mut open = false;
+    let mut snapshot_html = None;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            // Note: `--map` is explicitly consumed by `view` as the watched map DB.
+            if flag != "--map" && try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--db" => db = Some(PathBuf::from(cur.take_value("--db", inline)?)),
+                "--map" => map = Some(PathBuf::from(cur.take_value("--map", inline)?)),
+                "--progress" => {
+                    progress = Some(PathBuf::from(cur.take_value("--progress", inline)?));
+                }
+                "--c2-json" => {
+                    c2_json = Some(PathBuf::from(cur.take_value("--c2-json", inline)?));
+                }
+                "--pe" => pe = Some(PathBuf::from(cur.take_value("--pe", inline)?)),
+                "--bind" => bind = cur.take_value("--bind", inline)?,
+                "--port" => {
+                    let v = cur.take_value("--port", inline)?;
+                    port = v
+                        .parse::<u16>()
+                        .map_err(|_| format!("invalid port `{v}` for `--port` (expected 0..=65535)"))?;
+                }
+                "--poll-ms" => {
+                    let v = cur.take_value("--poll-ms", inline)?;
+                    poll_ms = v
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid integer `{v}` for `--poll-ms`"))?;
+                    if poll_ms < 25 {
+                        return Err("`--poll-ms` must be at least 25".to_string());
+                    }
+                }
+                "--open" => {
+                    if inline.is_some() {
+                        return Err("`--open` does not accept a value".to_string());
+                    }
+                    open = true;
+                }
+                "--snapshot-html" => {
+                    snapshot_html = Some(PathBuf::from(cur.take_value("--snapshot-html", inline)?));
+                }
+                _ => return Err(format!("unknown option `{tok}` for `view`")),
+            }
+            continue;
+        }
+        return Err(format!("unexpected positional argument `{tok}` for `view`"));
+    }
+
+    if db.is_none() && map.is_none() && progress.is_none() && c2_json.is_none() && pe.is_none() {
+        return Err(
+            "usage: callscope view needs at least one of --db, --map, --progress, --c2-json, or --pe"
+                .to_string(),
+        );
+    }
+
+    Ok(Command::View(ViewArgs {
+        db,
+        map,
+        progress,
+        c2_json,
+        pe,
+        bind,
+        port,
+        poll_ms,
+        open,
+        snapshot_html,
+    }))
+}
+
+fn parse_progress(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let Some(action) = cur.next() else {
+        return Err(
+            "usage: callscope progress <log | import-c2 | summary> [args...]".to_string(),
+        );
+    };
+    let mut pos = Vec::new();
+    let mut name = None;
+    let mut class_name = None;
+    let mut size_bytes = None;
+    let mut matched_bytes = None;
+    let mut diff_bytes = None;
+    let mut diff_insns = None;
+    let mut cause = None;
+    let mut tool = None;
+    let mut agent = None;
+    let mut compiler = None;
+    let mut elapsed_ms = None;
+    let mut note = None;
+    let mut out_file = None;
+    let mut image_base = 0u64;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            // For `import-c2`, `--out` / `--ledger` specifies the JSONL ledger destination.
+            if action == "import-c2" && (flag == "--out" || flag == "--ledger") {
+                out_file = Some(PathBuf::from(cur.take_value(flag, inline)?));
+                continue;
+            }
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--name" => name = Some(cur.take_value("--name", inline)?),
+                "--class" => class_name = Some(cur.take_value("--class", inline)?),
+                "--size" => {
+                    let v = cur.take_value("--size", inline)?;
+                    size_bytes = Some(parse_u32_auto(&v, "--size")?);
+                }
+                "--matched-bytes" => {
+                    let v = cur.take_value("--matched-bytes", inline)?;
+                    matched_bytes = Some(parse_u32_auto(&v, "--matched-bytes")?);
+                }
+                "--diff-bytes" => {
+                    let v = cur.take_value("--diff-bytes", inline)?;
+                    diff_bytes = Some(parse_u32_auto(&v, "--diff-bytes")?);
+                }
+                "--diff-insns" => {
+                    let v = cur.take_value("--diff-insns", inline)?;
+                    diff_insns = Some(parse_u32_auto(&v, "--diff-insns")?);
+                }
+                "--cause" => cause = Some(cur.take_value("--cause", inline)?),
+                "--tool" => tool = Some(cur.take_value("--tool", inline)?),
+                "--agent" => agent = Some(cur.take_value("--agent", inline)?),
+                "--compiler" => compiler = Some(cur.take_value("--compiler", inline)?),
+                "--elapsed-ms" => {
+                    let v = cur.take_value("--elapsed-ms", inline)?;
+                    elapsed_ms = Some(
+                        v.parse::<u64>()
+                            .map_err(|_| format!("invalid integer `{v}` for `--elapsed-ms`"))?,
+                    );
+                }
+                "--note" => note = Some(cur.take_value("--note", inline)?),
+                "--image-base" => {
+                    let v = cur.take_value("--image-base", inline)?;
+                    let trimmed = v.trim();
+                    image_base = if let Some(h) = trimmed
+                        .strip_prefix("0x")
+                        .or_else(|| trimmed.strip_prefix("0X"))
+                    {
+                        u64::from_str_radix(h, 16)
+                            .map_err(|_| format!("invalid hex `--image-base` value `{v}`"))?
+                    } else {
+                        trimmed
+                            .parse::<u64>()
+                            .map_err(|_| format!("invalid `--image-base` value `{v}`"))?
+                    };
+                }
+                _ => return Err(format!("unknown option `{tok}` for `progress {action}`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    let cmd = match action.as_str() {
+        "log" => {
+            if pos.len() != 3 {
+                return Err(
+                    "usage: callscope progress log <file.jsonl> <rva> <status> [options]"
+                        .to_string(),
+                );
+            }
+            ProgressArgs::Log {
+                file: PathBuf::from(&pos[0]),
+                rva: pos[1].clone(),
+                status: pos[2].clone(),
+                name,
+                class_name,
+                size_bytes,
+                matched_bytes,
+                diff_bytes,
+                diff_insns,
+                cause,
+                tool,
+                agent,
+                compiler,
+                elapsed_ms,
+                note,
+            }
+        }
+        "import-c2" => {
+            if pos.len() != 1 {
+                return Err(
+                    "usage: callscope progress import-c2 <c2.json> --out <file.jsonl> --image-base <va>"
+                        .to_string(),
+                );
+            }
+            let out_path = out_file.ok_or_else(|| {
+                "missing required `--out <file.jsonl>` for `progress import-c2`".to_string()
+            })?;
+            ProgressArgs::ImportC2 {
+                input: PathBuf::from(&pos[0]),
+                out_file: out_path,
+                image_base,
+                compiler,
+                tool,
+            }
+        }
+        "summary" => {
+            if pos.len() != 1 {
+                return Err("usage: callscope progress summary <file.jsonl> [--json]".to_string());
+            }
+            ProgressArgs::Summary {
+                file: PathBuf::from(&pos[0]),
+            }
+        }
+        other => {
+            return Err(format!(
+                "unknown `progress` subcommand `{other}` (expected: log, import-c2, summary)"
+            ));
+        }
+    };
+    Ok(Command::Progress(cmd))
+}
+
 /// Render top-level or per-subcommand usage help text.
 pub fn format_help(subcommand: Option<&str>) -> String {
     match subcommand {
@@ -2854,7 +3150,8 @@ Options:
   --recycle-after <N>      Recycle each worker after N functions (default: 500; 0 disables)
   --worker <path>          Explicit path to callscope-decomp executable
   --sleigh-dir <dir>       Explicit path to compiled Win64 SLEIGH specs directory
-  --discover               Validate and report newly discovered callee RVAs"
+  --discover               Validate and report newly discovered callee RVAs
+  --progress-log <file>    Append callscope.progress.v1 JSONL events as each function finishes"
             .to_string(),
         Some("rosetta") => "\
 callscope rosetta <source_pe> <target_pe> [options]
@@ -2927,6 +3224,41 @@ Options:
   --filter <pat>               Filter displayed rows by name or RVA substring (summary keeps full counts)
   --limit <N>                  Cap displayed rows (summary keeps full counts)"
             .to_string(),
+        Some("view") => "\
+callscope view [--db <cache.sqlite3>] [--map <game.map.sqlite3>] [--progress <progress.jsonl>] [--c2-json <file.json>] [--pe <game.exe>] [--bind <ip>] [--port <N>] [--poll-ms <MS>] [--open] [--snapshot-html <out.html>]
+
+Start a local-only loopback HTTP + SSE live progress dashboard showing mapping
+confidence, decompilation completions, and whether each finished function is
+byte-for-byte exact or not. Use --snapshot-html to emit a self-contained offline
+HTML file instead of starting a server.
+
+NOTE (D-PIP-34 Tier A / local-only): Binds to 127.0.0.1 by default. Never expose
+raw RVAs or game names publicly; use the Copy Safe Summary button or /api/safe-summary.
+
+Options:
+  --db <cache.sqlite3>         Load function catalog, edges, and vtables from SQLite cache
+  --map <game.map.sqlite3>     Watch live WAL updates from a callscope.map.v1 annotation map
+  --progress <progress.jsonl>  Tail append-only callscope.progress.v1 JSONL events live
+  --c2-json <file.json>        Watch a c2scope JSON result file (x64check / lbench64 / now.json)
+  --pe <game.exe>              Load function catalog directly from a PE32+ (when --db is omitted)
+  --bind <ip>                  Bind address (default: 127.0.0.1)
+  --port <N>                   Listen port (default: 7842; pass 0 for ephemeral port)
+  --poll-ms <MS>               Poll interval in milliseconds (default: 500)
+  --open                       Open the dashboard URL in the default browser
+  --snapshot-html <out.html>   Write a standalone offline HTML snapshot and exit"
+            .to_string(),
+        Some("progress") => "\
+callscope progress <log | import-c2 | summary> [args...]
+
+Manage append-only callscope.progress.v1 JSONL ledgers consumed by `callscope view`.
+
+Subcommands:
+  log <file.jsonl> <rva> <status> [--name <n>] [--class <c>] [--size N]
+      [--matched-bytes N] [--diff-bytes N] [--diff-insns N] [--cause <tag>]
+      [--tool <t>] [--agent <a>] [--compiler <c2>] [--elapsed-ms MS] [--note <text>]
+  import-c2 <c2.json> --out <file.jsonl> --image-base <va> [--compiler <c2>] [--tool <t>]
+  summary <file.jsonl> [--json]"
+            .to_string(),
         _ => format!(
             "\
 callscope {version} — Win64 PE32+ call-graph, RTTI, hook-audit, relocation, unwind & Address Library analyzer
@@ -2980,7 +3312,9 @@ SUBCOMMANDS:
   export         Export SQLite cache, callmap.v1 JSON, HTML, DOT, Mermaid, and safe summaries
   db             Ingest and query callmap.sqlite.v1 SQLite caches directly (no Python)
   map            Manage version-portable clean-room annotation maps (callscope.map.v1)
-  dump           Labeled Intel disassembly and/or native Ghidra 12.2 C decompilation
+  dump           Labeled Intel disassembly and/or native Ghidra 12.2 C decompilation (--progress-log)
+  progress       Append, import c2scope JSON, and summarize callscope.progress.v1 JSONL ledgers
+  view           Live loopback HTTP+SSE interactive mapping & decomp progress view (or --snapshot-html)
 
 Run `callscope <subcommand> --help` for subcommand details.",
             version = env!("CARGO_PKG_VERSION")
@@ -3372,5 +3706,145 @@ mod tests {
         assert!(parse_args(["papyrus", "a.exe", "b.exe"]).is_err());
         // Unknown flag
         assert!(parse_args(["papyrus", "a.exe", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn parses_view_progress_and_dump_progress_log_flags() {
+        match parse_args([
+            "view",
+            "--db",
+            "game.sqlite3",
+            "--map",
+            "game.map.sqlite3",
+            "--progress",
+            "prog.jsonl",
+            "--c2-json",
+            "now.json",
+            "--pe",
+            "game.exe",
+            "--port",
+            "0",
+            "--poll-ms",
+            "100",
+            "--open",
+            "--snapshot-html",
+            "snap.html",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::View(v) => {
+                    assert_eq!(v.db, Some(PathBuf::from("game.sqlite3")));
+                    assert_eq!(v.map, Some(PathBuf::from("game.map.sqlite3")));
+                    assert_eq!(v.progress, Some(PathBuf::from("prog.jsonl")));
+                    assert_eq!(v.c2_json, Some(PathBuf::from("now.json")));
+                    assert_eq!(v.pe, Some(PathBuf::from("game.exe")));
+                    assert_eq!(v.bind, "127.0.0.1");
+                    assert_eq!(v.port, 0);
+                    assert_eq!(v.poll_ms, 100);
+                    assert!(v.open);
+                    assert_eq!(v.snapshot_html, Some(PathBuf::from("snap.html")));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_args(["view"]).is_err());
+
+        match parse_args([
+            "progress",
+            "log",
+            "prog.jsonl",
+            "0x1000",
+            "byte_exact",
+            "--name",
+            "Actor::Tick",
+            "--class",
+            "Actor",
+            "--size",
+            "64",
+            "--diff-insns",
+            "0",
+            "--agent",
+            "agent-a",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::Progress(ProgressArgs::Log {
+                    file,
+                    rva,
+                    status,
+                    name,
+                    class_name,
+                    size_bytes,
+                    diff_insns,
+                    agent,
+                    ..
+                }) => {
+                    assert_eq!(file, PathBuf::from("prog.jsonl"));
+                    assert_eq!(rva, "0x1000");
+                    assert_eq!(status, "byte_exact");
+                    assert_eq!(name.as_deref(), Some("Actor::Tick"));
+                    assert_eq!(class_name.as_deref(), Some("Actor"));
+                    assert_eq!(size_bytes, Some(64));
+                    assert_eq!(diff_insns, Some(0));
+                    assert_eq!(agent.as_deref(), Some("agent-a"));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_args([
+            "progress",
+            "import-c2",
+            "lbench.json",
+            "--out",
+            "prog.jsonl",
+            "--image-base",
+            "0x140000000",
+            "--compiler",
+            "19.29",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::Progress(ProgressArgs::ImportC2 {
+                    input,
+                    out_file,
+                    image_base,
+                    compiler,
+                    ..
+                }) => {
+                    assert_eq!(input, PathBuf::from("lbench.json"));
+                    assert_eq!(out_file, PathBuf::from("prog.jsonl"));
+                    assert_eq!(image_base, 0x1_4000_0000);
+                    assert_eq!(compiler.as_deref(), Some("19.29"));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        match parse_args([
+            "dump",
+            "fixture.dll",
+            "--all",
+            "--mode",
+            "asm",
+            "--progress-log",
+            "prog.jsonl",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::Dump(d) => {
+                    assert_eq!(d.progress_log, Some(PathBuf::from("prog.jsonl")));
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }

@@ -946,3 +946,131 @@ fn streaming_ingest_failures_preserve_existing_db_and_memory_limit_error() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn cache_live_catalog_and_function_detail_return_metadata_and_edges() {
+    let dir = temp_dir("live_catalog");
+    let bundle_path = dir.join("bundle.json");
+    let db_path = dir.join("cache.sqlite3");
+
+    let bundle_json = serde_json::json!({
+        "schema": "callmap.v1",
+        "binary_name": "synthetic_live.dll",
+        "image_base": 0x1_4000_0000u64,
+        "pe_summary": {},
+        "graph_summary": { "function_count": 2, "call_edge_count": 1, "indirect_call_count": 0 },
+        "rtti_summary": { "class_count": 1, "vtable_count": 1, "vcall_count": 0 },
+        "functions": [
+            {
+                "primary_rva": 0x1000,
+                "name": "Actor::Tick",
+                "display_name": "Actor::Tick",
+                "primary_end": 0x1040,
+                "chunk_count": 1,
+                "chunks": [[0x1000, 0x1040]],
+                "size_bytes": 64,
+                "insn_count": 18,
+                "is_leaf_inferred": false,
+                "is_thunk": false,
+                "has_cold_chunks": false,
+                "prolog_size": 4,
+                "stack_alloc_bytes": 32,
+                "has_ehandler": false,
+                "eh_kind": "None",
+                "callers_count": 0,
+                "callees_count": 1,
+                "provenance": "pdata"
+            },
+            {
+                "primary_rva": 0x1100,
+                "name": "Actor::Update",
+                "display_name": "Actor::Update",
+                "primary_end": 0x1120,
+                "chunk_count": 1,
+                "chunks": [[0x1100, 0x1120]],
+                "size_bytes": 32,
+                "insn_count": 9,
+                "is_leaf_inferred": true,
+                "is_thunk": false,
+                "has_cold_chunks": false,
+                "prolog_size": 0,
+                "stack_alloc_bytes": 0,
+                "has_ehandler": false,
+                "eh_kind": "None",
+                "callers_count": 1,
+                "callees_count": 0,
+                "provenance": "pdata"
+            }
+        ],
+        "call_edges": [
+            {
+                "caller_rva": 0x1000,
+                "site_rva": 0x1010,
+                "raw_target_rva": 0x1100,
+                "callee_rva": 0x1100,
+                "kind": "DirectCall",
+                "via_thunk": false
+            }
+        ],
+        "indirect_calls": [],
+        "classes": [
+            {
+                "demangled_name": "Actor",
+                "mangled_name": ".?AVActor@@",
+                "type_descriptor_rva": 0x2000,
+                "hierarchy_rva": 0x2100,
+                "attributes": 0,
+                "has_multiple_inheritance": false,
+                "has_virtual_inheritance": false,
+                "direct_bases": [],
+                "derived_classes": [],
+                "bases": [],
+                "ctors": [],
+                "dtors": [],
+                "vtable_count": 1
+            }
+        ],
+        "vtables": [
+            {
+                "vtable_rva": 0x3000,
+                "class_name": "Actor",
+                "mangled_class_name": ".?AVActor@@",
+                "col_rva": 0x2200,
+                "subobject_offset": 0,
+                "cd_offset": 0,
+                "is_primary": true,
+                "slots": [
+                    {
+                        "slot_index": 0,
+                        "byte_offset": 0,
+                        "func_rva": 0x1000,
+                        "is_pure_stub": false,
+                        "resolved_target_rva": 0x1000
+                    }
+                ]
+            }
+        ],
+        "vcall_resolutions": []
+    });
+    fs::write(&bundle_path, serde_json::to_string(&bundle_json).unwrap()).unwrap();
+    ingest_bundle_json(&bundle_path, &db_path, true, None).expect("ingest cache");
+
+    let db = CacheDb::open_readonly(&db_path).expect("open readonly");
+    let cat = db.live_catalog().expect("live_catalog");
+    assert_eq!(cat.binary_name, "synthetic_live.dll");
+    assert_eq!(cat.image_base, 0x1_4000_0000);
+    assert_eq!(cat.total_code_bytes, 96);
+    assert_eq!(cat.functions.len(), 2);
+    assert_eq!(cat.functions[0].class_name.as_deref(), Some("Actor"));
+    assert_eq!(cat.functions[1].class_name, None);
+
+    let detail = db.function_detail(0x1000, 10).expect("detail").expect("exists");
+    assert_eq!(detail.row.display_name, "Actor::Tick");
+    assert_eq!(detail.callees.len(), 1);
+    assert_eq!(detail.callees[0].rva, 0x1100);
+    assert_eq!(detail.vtable_slots, vec!["Actor::slot_0".to_string()]);
+    assert!(db.function_detail(0x9999, 10).unwrap().is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+

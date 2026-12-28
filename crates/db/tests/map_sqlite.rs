@@ -1013,4 +1013,79 @@ fn seed_rosetta_guesses_skips_both_sources_on_target_collision() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn map_live_snapshot_and_data_version_reflect_wal_updates() {
+    let dir = temp_dir("live_snapshot");
+    let map_path = dir.join("live.map.sqlite3");
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    let mut writer = MapDb::init(&map_path, Some("synthetic")).expect("init map");
+    let build = writer
+        .register_build("build-1", sha, 0x1_4000_0000, 1, 0x10_000)
+        .expect("register build");
+
+    let reader = MapDb::open_readonly(&map_path).expect("open readonly");
+    let v0 = reader.data_version().expect("data_version v0");
+    let snap0 = reader.live_snapshot(Some(sha), 10).expect("snap0").expect("build exists");
+    assert!(snap0.anchors.is_empty());
+
+    writer
+        .set_name(&SetNameRequest {
+            pe_sha256: sha.to_string(),
+            build_label: Some("build-1".to_string()),
+            image_base: 0x1_4000_0000,
+            timestamp: 1,
+            size_of_image: 0x10_000,
+            rva: 0x1000,
+            kind: MapEntityKind::Function,
+            name: "Actor::Tick".to_string(),
+            signature: Some("void Actor::Tick(void)".to_string()),
+            confidence: MapConfidence::Confirmed,
+            agent_id: "tester".to_string(),
+            batch_id: "b1".to_string(),
+            evidence_ref: "synthetic".to_string(),
+            force: false,
+        })
+        .expect("set_name");
+    writer
+        .add_note(&AddNoteRequest {
+            entity_id: None,
+            pe_sha256: Some(sha.to_string()),
+            build_label: Some("build-1".to_string()),
+            image_base: 0x1_4000_0000,
+            timestamp: 1,
+            size_of_image: 0x10_000,
+            rva: Some(0x1000),
+            kind: MapEntityKind::Function,
+            body: "tick loop".to_string(),
+            confidence: MapConfidence::Confirmed,
+            agent_id: "tester".to_string(),
+            batch_id: "b1".to_string(),
+            evidence_ref: "synthetic".to_string(),
+        })
+        .expect("add_note");
+
+    let v1 = reader.data_version().expect("data_version v1");
+    assert_ne!(v0, v1, "WAL write should bump PRAGMA data_version on reader");
+
+    let snap1 = reader.live_snapshot(None, 10).expect("snap1").expect("build exists");
+    assert_eq!(snap1.build_id, build.build_id);
+    assert_eq!(snap1.anchors.len(), 1);
+    assert_eq!(snap1.anchors[0].rva, 0x1000);
+    assert_eq!(snap1.anchors[0].name, "Actor::Tick");
+    assert_eq!(snap1.anchors[0].confidence, MapConfidence::Confirmed);
+    assert_eq!(snap1.anchors[0].note_count, 1);
+    assert_eq!(snap1.recent_claims.len(), 1);
+
+    let detail = reader
+        .show_by_build_anchor(&build.build_id, 0x1000)
+        .expect("show_by_build_anchor")
+        .expect("anchor exists");
+    assert_eq!(detail.name.as_deref(), Some("Actor::Tick"));
+    assert!(reader.show_by_build_anchor(&build.build_id, 0x9999).unwrap().is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
 

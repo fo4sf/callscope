@@ -15,9 +15,11 @@ use addrlib::{
     PluginScanReport, ScanOptions,
 };
 use db::{
-    ingest_bundle_json, write_cache_db_direct, AddNoteRequest, CacheDb, CarryOverRequest,
-    CarryOverSummary, DbError, MapConfidence, MapDb, MapEntityKind, RosettaSeedRequest,
-    RosettaSeedSummary, SetNameRequest,
+    append_progress_event, import_c2scope_json, ingest_bundle_json, read_all_progress_events,
+    summarize_progress, write_cache_db_direct, AddNoteRequest, CacheDb, CacheEdgeBrief,
+    CacheFunctionCatalogRow, CarryOverRequest, CarryOverSummary, DbError, FinishStatus,
+    MapConfidence, MapDb, MapEntityKind, ProgressEvent, RosettaSeedRequest, RosettaSeedSummary,
+    SetNameRequest,
 };
 use decomp::{
     check_target_unpacked, disassemble_function, filter_discovered_functions, locate_worker,
@@ -66,14 +68,15 @@ use trace::{
 use crate::args::{
     parse_u32_auto, AddrlibCheckArgs, CalleesArgs, CallersArgs, Command, DbArgs, DumpArgs,
     ExportArgs, FuncsArgs, GlobalOpts, HookArgs, InfoArgs, MapArgs, MergeTraceArgs, PapyrusArgs,
-    PathArgs, RelocArgs, RosettaArgs, RosettaEvalArgs, RttiArgs, ScanContractsArgs, SigArgs,
-    UnwindDumpArgs, UpdateCheckArgs, VcallArgs, XrefsArgs,
+    PathArgs, ProgressArgs, RelocArgs, RosettaArgs, RosettaEvalArgs, RttiArgs, ScanContractsArgs,
+    SigArgs, UnwindDumpArgs, UpdateCheckArgs, VcallArgs, ViewArgs, XrefsArgs,
 };
 use crate::format::{
     display_name, escape_display_string, fmt_eh_kind, fmt_hex_bytes, fmt_opt_rva, fmt_rva,
     fmt_section_perms, fmt_signed_hex, fmt_va, opt_symbol_name, truncate_str, write_kv,
     write_section, Align, Table,
 };
+use crate::server::{build_snapshot_html, run_server_blocking, LiveViewConfig, PeViewSeed};
 
 /// Error returned by CLI command execution, distinguishing memory budget limits (exit code 3)
 /// from general CLI/parse/I/O errors (exit code 1).
@@ -630,6 +633,8 @@ pub fn execute(
         Command::Rosetta(args) => cmd_rosetta(&args, global, guard),
         Command::RosettaEval(args) => cmd_rosetta_eval(&args, global, guard),
         Command::Papyrus(args) => cmd_papyrus(&args, global, guard),
+        Command::View(args) => cmd_view(&args, global, guard),
+        Command::Progress(args) => cmd_progress(&args, global, guard),
     }
 }
 
@@ -8258,6 +8263,7 @@ fn cmd_dump(
     if mode == "asm" {
         let mut functions = Vec::with_capacity(target_rvas.len());
         for &rva in &target_rvas {
+            let t0 = std::time::Instant::now();
             let mut dis = disassemble_function(
                 &ctx.pe,
                 &ctx.graph,
@@ -8267,7 +8273,17 @@ fn cmd_dump(
                 &dump_opts,
             )
             .map_err(|e: DumpError| CommandError::Message(e.to_string()))?;
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
             dis.notes = collect_notes(dis.primary_rva)?;
+            if let Some(log_path) = &args.progress_log {
+                let mut ev = ProgressEvent::new(dis.primary_rva, FinishStatus::Decompiled);
+                ev.name = Some(dis.name.clone());
+                ev.size_bytes = ctx.graph.func(dis.primary_rva).map(|gf| gf.size_bytes);
+                ev.tool = Some("callscope-disasm".to_string());
+                ev.elapsed_ms = Some(elapsed_ms);
+                ev.note = Some("disassembled (asm mode)".to_string());
+                append_progress_event(log_path, &ev)?;
+            }
             functions.push(dis);
         }
         if global.json {
@@ -8298,6 +8314,53 @@ fn cmd_dump(
     pool_cfg.adaptive_timeout = !args.fixed_timeout;
     pool_cfg.recycle_after = args.recycle_after;
     pool_cfg.force_packed = args.force_packed;
+    if let Some(log_path) = &args.progress_log {
+        let log_path = log_path.clone();
+        let sizes: std::sync::Arc<HashMap<u32, u32>> = std::sync::Arc::new(
+            ctx.graph
+                .functions
+                .iter()
+                .map(|gf| (gf.primary_rva, gf.size_bytes))
+                .collect(),
+        );
+        let write_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+        pool_cfg.on_function_done = Some(std::sync::Arc::new(move |df: &DecompiledFunction| {
+            let (status, cause, note) = match df.status {
+                DecompStatus::Ok => (FinishStatus::Decompiled, None, df.signature.clone()),
+                DecompStatus::DedupedIcf { canonical_rva } => (
+                    FinishStatus::Decompiled,
+                    Some("icf_dedup".to_string()),
+                    Some(format!("ICF twin of 0x{canonical_rva:x}")),
+                ),
+                DecompStatus::TimedOut => (
+                    FinishStatus::Failed,
+                    Some("timeout".to_string()),
+                    df.error.clone(),
+                ),
+                DecompStatus::Crashed => (
+                    FinishStatus::Failed,
+                    Some("crashed".to_string()),
+                    df.error.clone(),
+                ),
+                DecompStatus::Error => (
+                    FinishStatus::Failed,
+                    Some("decomp_error".to_string()),
+                    df.error.clone(),
+                ),
+            };
+            let mut ev = ProgressEvent::new(df.primary_rva, status);
+            ev.name = Some(df.name.clone());
+            ev.size_bytes = sizes.get(&df.primary_rva).copied();
+            ev.diff_cause = cause;
+            ev.tool = Some("callscope-dump".to_string());
+            ev.agent = df.worker_pid.map(|pid| format!("worker-{pid}"));
+            ev.elapsed_ms = Some(df.elapsed_ms);
+            ev.note = note;
+            if let Ok(_g) = write_lock.lock() {
+                let _ = append_progress_event(&log_path, &ev);
+            }
+        }));
+    }
 
     let (decompiled, summary) = DecompPool::decompile_batch(
         &ctx.pe,
@@ -9389,6 +9452,296 @@ fn cmd_papyrus(
     }
 
     Ok(CommandOutcome::ok(out))
+}
+
+fn build_pe_view_seed(
+    pe_path: &Path,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<PeViewSeed, CommandError> {
+    let ctx = AnalysisContext::load_with_profile(pe_path, global, false, guard, None)?;
+    print_packing_warnings(&ctx.pe);
+    let pe_sha256 = read_pe_build_meta(pe_path, None).ok().map(|m| m.sha256);
+    let binary_name = pe_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| pe_path.display().to_string());
+
+    let mut class_by_rva: HashMap<u32, String> = HashMap::new();
+    let mut vtable_slots: HashMap<u32, Vec<String>> = HashMap::new();
+    for vt in &ctx.rtti.vtables {
+        for slot in &vt.slots {
+            let target = slot.resolved_target_rva;
+            class_by_rva
+                .entry(target)
+                .or_insert_with(|| vt.class_name.clone());
+            let lbl = if vt.subobject_offset == 0 {
+                format!("{}::slot_{}", vt.class_name, slot.index)
+            } else {
+                format!(
+                    "{}+0x{:x}::slot_{}",
+                    vt.class_name, vt.subobject_offset, slot.index
+                )
+            };
+            let list = vtable_slots.entry(target).or_default();
+            if list.len() < 32 {
+                list.push(lbl);
+            }
+        }
+    }
+
+    let mut functions = Vec::with_capacity(ctx.graph.functions.len());
+    for gf in &ctx.graph.functions {
+        let name = ctx.symbols.name_at(gf.primary_rva).map(ToOwned::to_owned);
+        let disp = name
+            .clone()
+            .unwrap_or_else(|| format!("sub_{:x}", gf.primary_rva));
+        functions.push(CacheFunctionCatalogRow {
+            primary_rva: gf.primary_rva,
+            name,
+            display_name: disp,
+            size_bytes: gf.size_bytes,
+            insn_count: gf.insn_count,
+            is_thunk: gf.is_thunk,
+            has_cold_chunks: gf.chunks.len() > 1,
+            callers_count: ctx.graph.callers(gf.primary_rva).len() as u32,
+            callees_count: ctx.graph.callees(gf.primary_rva, 1).len() as u32,
+            provenance: "pdata".to_string(),
+            class_name: class_by_rva.get(&gf.primary_rva).cloned(),
+        });
+    }
+
+    let mut edges_by_caller: HashMap<u32, Vec<CacheEdgeBrief>> = HashMap::new();
+    let mut edges_by_callee: HashMap<u32, Vec<CacheEdgeBrief>> = HashMap::new();
+    for edge in &ctx.graph.call_edges {
+        let callee_disp = edge
+            .import
+            .as_ref()
+            .map(|imp| imp.display_name())
+            .or_else(|| ctx.symbols.name_at(edge.callee_rva).map(ToOwned::to_owned))
+            .unwrap_or_else(|| format!("sub_{:x}", edge.callee_rva));
+        let caller_disp = ctx
+            .symbols
+            .name_at(edge.caller_rva)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("sub_{:x}", edge.caller_rva));
+        let list_out = edges_by_caller.entry(edge.caller_rva).or_default();
+        if list_out.len() < 40 {
+            list_out.push(CacheEdgeBrief {
+                rva: edge.callee_rva,
+                rva_hex: format!("0x{:x}", edge.callee_rva),
+                display_name: callee_disp,
+                kind: format!("{:?}", edge.kind),
+            });
+        }
+        let list_in = edges_by_callee.entry(edge.callee_rva).or_default();
+        if list_in.len() < 40 {
+            list_in.push(CacheEdgeBrief {
+                rva: edge.caller_rva,
+                rva_hex: format!("0x{:x}", edge.caller_rva),
+                display_name: caller_disp,
+                kind: format!("{:?}", edge.kind),
+            });
+        }
+    }
+
+    Ok(PeViewSeed {
+        binary_name,
+        image_base: ctx.pe.image_base,
+        pe_sha256,
+        functions,
+        edges_by_caller,
+        edges_by_callee,
+        vtable_slots,
+    })
+}
+
+fn cmd_view(
+    args: &ViewArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    let cfg = LiveViewConfig {
+        db: args.db.clone(),
+        map: args.map.clone(),
+        progress: args.progress.clone(),
+        c2_json: args.c2_json.clone(),
+        pe: args.pe.clone(),
+        bind: args.bind.clone(),
+        port: args.port,
+        poll_ms: args.poll_ms,
+        open_browser: args.open,
+    };
+
+    let pe_seed = if cfg.db.is_none() {
+        if let Some(pe_path) = &cfg.pe {
+            Some(build_pe_view_seed(pe_path, global, guard)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(snap_path) = &args.snapshot_html {
+        let html = build_snapshot_html(&cfg, pe_seed).map_err(CommandError::Message)?;
+        guard
+            .write_file_checked(snap_path, html.as_bytes())
+            .map_err(map_write_err)?;
+        if global.json {
+            return Ok(CommandOutcome::ok(to_pretty_json(&serde_json::json!({
+                "snapshot_html": snap_path.display().to_string(),
+                "bytes": html.len(),
+            }))?));
+        }
+        return Ok(CommandOutcome::ok(format!(
+            "Wrote offline live-view snapshot to {} ({} bytes)\n",
+            snap_path.display(),
+            html.len()
+        )));
+    }
+
+    run_server_blocking(cfg, pe_seed).map_err(CommandError::Message)?;
+    Ok(CommandOutcome::ok(String::new()))
+}
+
+fn cmd_progress(
+    args: &ProgressArgs,
+    global: &GlobalOpts,
+    _guard: &MemoryGuard,
+) -> Result<CommandOutcome, CommandError> {
+    match args {
+        ProgressArgs::Log {
+            file,
+            rva,
+            status,
+            name,
+            class_name,
+            size_bytes,
+            matched_bytes,
+            diff_bytes,
+            diff_insns,
+            cause,
+            tool,
+            agent,
+            compiler,
+            elapsed_ms,
+            note,
+        } => {
+            let parsed_rva = parse_u32_auto(rva, "<rva>")?;
+            let parsed_status = FinishStatus::parse(status)?;
+            let mut ev = ProgressEvent::new(parsed_rva, parsed_status);
+            ev.name = name.clone();
+            ev.class_name = class_name.clone();
+            ev.size_bytes = *size_bytes;
+            ev.matched_bytes = *matched_bytes;
+            ev.diff_bytes = *diff_bytes;
+            ev.diff_insns = *diff_insns;
+            ev.diff_cause = cause.clone();
+            ev.tool = tool.clone();
+            ev.agent = agent.clone();
+            ev.compiler = compiler.clone();
+            ev.elapsed_ms = *elapsed_ms;
+            ev.note = note.clone();
+            ev = ev.normalize();
+            append_progress_event(file, &ev)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&ev)?));
+            }
+            Ok(CommandOutcome::ok(format!(
+                "logged {} {} -> {} (byte_match={})\n",
+                ev.rva_hex,
+                ev.name.as_deref().unwrap_or(""),
+                ev.status.as_str(),
+                ev.byte_match
+                    .map(|b| if b { "true" } else { "false" })
+                    .unwrap_or("n/a")
+            )))
+        }
+        ProgressArgs::ImportC2 {
+            input,
+            out_file,
+            image_base,
+            compiler,
+            tool,
+        } => {
+            let text = fs::read_to_string(input).map_err(|e| {
+                CommandError::Message(format!("failed to read `{}`: {e}", input.display()))
+            })?;
+            let events = import_c2scope_json(
+                &text,
+                *image_base,
+                compiler.as_deref(),
+                tool.as_deref(),
+            )?;
+            for ev in &events {
+                append_progress_event(out_file, ev)?;
+            }
+            let summary = summarize_progress(&events);
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&serde_json::json!({
+                    "imported": events.len(),
+                    "out_file": out_file.display().to_string(),
+                    "summary": summary,
+                }))?));
+            }
+            Ok(CommandOutcome::ok(format!(
+                "Imported {} event(s) from {} into {} (byte_exact={} near_miss={} build_error={} failed={})\n",
+                events.len(),
+                input.display(),
+                out_file.display(),
+                summary.byte_exact + summary.byte_exact_asm,
+                summary.near_miss,
+                summary.build_error,
+                summary.failed,
+            )))
+        }
+        ProgressArgs::Summary { file } => {
+            let events = read_all_progress_events(file)?;
+            let summary = summarize_progress(&events);
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&summary)?));
+            }
+            let mut out = String::new();
+            write_section(&mut out, "Progress Summary");
+            write_kv(&mut out, "File", file.display().to_string());
+            write_kv(&mut out, "Total Events", summary.total_events.to_string());
+            write_kv(
+                &mut out,
+                "Tracked Functions",
+                summary.tracked_functions.to_string(),
+            );
+            write_kv(
+                &mut out,
+                "Byte-Exact",
+                format!(
+                    "{} (asm/goto: {})",
+                    summary.byte_exact + summary.byte_exact_asm,
+                    summary.byte_exact_asm
+                ),
+            );
+            write_kv(
+                &mut out,
+                "Not Byte-Exact",
+                format!(
+                    "{} (near={} equiv={} build={} failed={})",
+                    summary.not_byte_exact,
+                    summary.near_miss,
+                    summary.equiv_nonmatching,
+                    summary.build_error,
+                    summary.failed
+                ),
+            );
+            write_kv(
+                &mut out,
+                "Exact Rate (checked)",
+                format!("{:.1}%", summary.byte_exact_rate_pct),
+            );
+            write_kv(&mut out, "Decompiled Drafts", summary.decompiled.to_string());
+            write_kv(&mut out, "In Progress", summary.in_progress.to_string());
+            Ok(CommandOutcome::ok(out))
+        }
+    }
 }
 
 #[cfg(test)]

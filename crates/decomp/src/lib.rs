@@ -14,7 +14,7 @@ pub use disasm::{
 pub use discovery::{filter_discovered_functions, DiscoveredFunctionCandidate};
 pub use pool::{
     DecompBatchSummary, DecompPool, DecompPoolConfig, DecompStatus, DecompiledFunction,
-    SwitchTableInfo,
+    ProgressCallback, SwitchTableInfo,
 };
 pub use types::{build_rtti_context_for_func, sanitize_c_ident, RttiTypeContext};
 pub use worker::{

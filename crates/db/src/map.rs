@@ -1988,4 +1988,160 @@ impl MapDb {
         }
         Ok(out)
     }
+
+    /// Query `PRAGMA data_version` to cheaply detect external WAL/commit updates on the same connection.
+    pub fn data_version(&self) -> Result<i64, DbError> {
+        let ver: i64 = self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok(ver)
+    }
+
+    /// Query a cross-connection watermark `(max_claim_hist_id, max_anchor_hist_id, max_note_id, build_count)`
+    /// so freshly opened read-only polling handles reliably detect WAL updates.
+    pub fn change_watermark(&self) -> Result<(i64, i64, i64, i64), DbError> {
+        let wm = self.conn.query_row(
+            "SELECT \
+               (SELECT COALESCE(MAX(id), 0) FROM claim_history), \
+               (SELECT COALESCE(MAX(id), 0) FROM anchor_history), \
+               (SELECT COALESCE(MAX(note_id), 0) FROM notes), \
+               (SELECT COUNT(*) FROM builds)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        Ok(wm)
+    }
+
+    /// Look up an entity detail by `(build_id, rva)` anchor, returning `None` if absent.
+    pub fn show_by_build_anchor(
+        &self,
+        build_id: &str,
+        rva: u32,
+    ) -> Result<Option<EntityDetail>, DbError> {
+        let entity_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT entity_id FROM build_anchors WHERE build_id = ? AND rva = ?",
+                params![build_id, rva as i64],
+                |r| r.get(0),
+            )
+            .ok();
+        match entity_id {
+            Some(eid) => Ok(Some(self.show_entity(eid)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Read active anchors, claims, note counts, and recent claim history for live-view polling.
+    ///
+    /// Matches `pe_sha256` when provided; otherwise selects the most recently registered build.
+    pub fn live_snapshot(
+        &self,
+        pe_sha256: Option<&str>,
+        recent_limit: usize,
+    ) -> Result<Option<MapLiveSnapshot>, DbError> {
+        let build_opt = if let Some(sha_raw) = pe_sha256 {
+            let sha = normalize_sha(sha_raw)?;
+            self.conn
+                .query_row(
+                    "SELECT build_id, label, pe_sha256, image_base FROM builds WHERE pe_sha256 = ?",
+                    [sha],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)? as u64,
+                        ))
+                    },
+                )
+                .ok()
+        } else {
+            self.conn
+                .query_row(
+                    "SELECT build_id, label, pe_sha256, image_base FROM builds ORDER BY created_at_utc DESC, rowid DESC LIMIT 1",
+                    [],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)? as u64,
+                        ))
+                    },
+                )
+                .ok()
+        };
+
+        let Some((build_id, build_label, build_sha, image_base)) = build_opt else {
+            return Ok(None);
+        };
+        let data_version = self.data_version()?;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT a.rva, a.entity_id, c.name, c.signature,
+                    MIN(a.confidence, c.confidence) AS eff_conf,
+                    c.agent_id, c.batch_id, c.evidence_ref,
+                    CASE WHEN a.updated_at_utc >= c.updated_at_utc THEN a.updated_at_utc ELSE c.updated_at_utc END AS updated_at,
+                    (SELECT COUNT(*) FROM notes n WHERE n.entity_id = a.entity_id AND n.status = 'active') AS note_count
+             FROM build_anchors a
+             JOIN entity_claims c ON c.entity_id = a.entity_id
+             WHERE a.build_id = ? AND a.status = 'active' AND c.status = 'active'
+             ORDER BY a.rva",
+        )?;
+        let mut anchors = Vec::new();
+        let mut rows = stmt.query([&build_id])?;
+        while let Some(r) = rows.next()? {
+            anchors.push(MapLiveAnchor {
+                rva: r.get::<_, i64>(0)? as u32,
+                entity_id: r.get(1)?,
+                name: r.get(2)?,
+                signature: r.get(3)?,
+                confidence: MapConfidence::from_i64(r.get(4)?)?,
+                agent_id: r.get(5)?,
+                batch_id: r.get(6)?,
+                evidence_ref: r.get(7)?,
+                updated_at_utc: r.get(8)?,
+                note_count: r.get::<_, i64>(9)?.max(0) as usize,
+            });
+        }
+
+        let recent_claims = self.history(None, None, recent_limit)?;
+
+        Ok(Some(MapLiveSnapshot {
+            build_id,
+            build_label,
+            pe_sha256: build_sha,
+            image_base,
+            data_version,
+            anchors,
+            recent_claims,
+        }))
+    }
 }
+
+/// Active anchor + claim metadata row for the live progress view.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapLiveAnchor {
+    pub rva: u32,
+    pub entity_id: i64,
+    pub name: String,
+    pub signature: Option<String>,
+    pub confidence: MapConfidence,
+    pub agent_id: String,
+    pub batch_id: String,
+    pub evidence_ref: String,
+    pub updated_at_utc: String,
+    pub note_count: usize,
+}
+
+/// Snapshot of active map state for one build returned by [`MapDb::live_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapLiveSnapshot {
+    pub build_id: String,
+    pub build_label: String,
+    pub pe_sha256: String,
+    pub image_base: u64,
+    pub data_version: i64,
+    pub anchors: Vec<MapLiveAnchor>,
+    pub recent_claims: Vec<ClaimHistoryRow>,
+}
+
