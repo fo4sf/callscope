@@ -582,6 +582,33 @@ impl MapDb {
         }
         check_safe_db_target(path)?;
         let conn = Connection::open(path)?;
+        Self::initialize(conn)
+    }
+
+    /// Preview imports on a private SQLite snapshot. Opening the source for writing
+    /// would change its schema and journal mode before the import transaction begins.
+    pub fn open_import_preview(path: &Path) -> Result<Self, DbError> {
+        use rusqlite::backup::{Backup, StepResult};
+
+        let mut snapshot = Connection::open_in_memory()?;
+        if path.try_exists().map_err(|source| DbError::Io {
+            path: path.to_path_buf(),
+            source,
+        })? {
+            // Include committed WAL rows without checkpointing the source or
+            // taking a writer lock. Refuse partial snapshots under contention.
+            let source = Self::open_readonly(path)?;
+            let backup = Backup::new(&source.conn, &mut snapshot)?;
+            if !matches!(backup.step(-1)?, StepResult::Done) {
+                return Err(DbError::Message(
+                    "map busy, retry the symbol import preview".to_string(),
+                ));
+            }
+        }
+        Self::initialize(snapshot)
+    }
+
+    fn initialize(conn: Connection) -> Result<Self, DbError> {
         // Always set busy_timeout before journal_mode=WAL for multi-agent open safety.
         conn.execute_batch(
             "PRAGMA busy_timeout = 10000;

@@ -7856,33 +7856,12 @@ fn cmd_map(
                 force: *force,
                 dry_run: *dry_run,
             };
-            let summary = if *dry_run && !map.exists() {
-                static DRY_RUN_SEQ: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let seq = DRY_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
-                let tmp_path = std::env::temp_dir().join(format!(
-                    "callscope_map_import_dryrun_{}_{}_{}.sqlite3",
-                    std::process::id(),
-                    seq,
-                    nanos
-                ));
-                let res = MapDb::open_or_create(&tmp_path)
-                    .and_then(|mut db| db.import_symbols(&req, &entries));
-                let _ = fs::remove_file(&tmp_path);
-                for suffix in ["-wal", "-shm"] {
-                    let mut sidecar = tmp_path.as_os_str().to_os_string();
-                    sidecar.push(suffix);
-                    let _ = fs::remove_file(PathBuf::from(sidecar));
-                }
-                res?
+            let mut db = if *dry_run {
+                MapDb::open_import_preview(map)?
             } else {
-                let mut db = MapDb::open_or_create(map)?;
-                db.import_symbols(&req, &entries)?
+                MapDb::open_or_create(map)?
             };
+            let summary = db.import_symbols(&req, &entries)?;
             if global.json {
                 return Ok(CommandOutcome::ok(to_pretty_json(&summary)?));
             }

@@ -1195,6 +1195,34 @@ fn map_change_watermark_detects_note_only_rollback_and_errors_propagate() {
 }
 
 #[test]
+fn import_preview_keeps_unrelated_sqlite_intact_and_reads_committed_wal_rows() {
+    let dir = temp_dir("import_preview");
+    let unrelated = dir.join("unrelated.sqlite3");
+    let conn = rusqlite::Connection::open(&unrelated).unwrap();
+    conn.execute_batch("CREATE TABLE unrelated (x INTEGER); INSERT INTO unrelated VALUES (42);")
+        .unwrap();
+    drop(conn);
+    let original = fs::read(&unrelated).unwrap();
+    let preview = MapDb::open_import_preview(&unrelated).unwrap();
+    assert_eq!(preview.meta().unwrap()["map_schema"], MAP_SCHEMA_V1);
+    drop(preview);
+    assert_eq!(fs::read(&unrelated).unwrap(), original);
+
+    let path = dir.join("live.map.sqlite3");
+    let _map = MapDb::init(&path, Some("committed")).unwrap();
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+             UPDATE map_meta SET value = 'pending' WHERE key = 'game_id';",
+        )
+        .unwrap();
+    let preview = MapDb::open_import_preview(&path).unwrap();
+    assert_eq!(preview.meta().unwrap()["game_id"], "committed");
+    writer.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
 fn map_import_symbols_filters_placeholders_respects_confidence_and_rolls_back() {
     let dir = temp_dir("import_symbols");
     let map_path = dir.join("import.map.sqlite3");

@@ -764,6 +764,24 @@ fn map_import_symbols_synthetic_pe_and_rollback_e2e() {
     assert_eq!(dry_new["inserted"].as_u64(), Some(4));
     assert!(!dry_only_map.exists(), "--dry-run must not create map file");
 
+    // An existing placeholder must stay empty, including schema and journal setup.
+    fs::write(&dry_only_map, []).unwrap();
+    let dry_empty = assert_json_ok(
+        &run_cli([
+            "map",
+            "import-symbols",
+            pe_s,
+            sym_json_s,
+            "--map",
+            dry_only_s,
+            "--dry-run",
+            "--json",
+        ]),
+        "dry-run empty map",
+    );
+    assert_eq!(dry_empty["inserted"], dry_new["inserted"]);
+    assert_eq!(fs::metadata(&dry_only_map).unwrap().len(), 0);
+
     // Dry-run against existing map reports exact counts and does not modify the DB.
     let dry_j = assert_json_ok(
         &run_cli([
