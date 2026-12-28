@@ -188,6 +188,10 @@ fn parity_direct_vs_rust_ingest_vs_python_ingest_across_all_fixtures() {
 
         assert_eq!(s_direct.counts, s_rust.counts, "{name}: direct vs rust counts");
         assert_eq!(s_direct.schema, CALLMAP_SCHEMA_V1);
+        // Only a direct export has the program itself, and so its hash.
+        let sha_of = |p: &Path| CacheDb::open_readonly(p).unwrap().live_catalog().unwrap().pe_sha256;
+        assert_eq!(sha_of(&direct_db), Some(pe.sha256_hex()), "{name}: program hash");
+        assert_eq!(sha_of(&rust_db), None, "{name}: a bundle has no program hash");
 
         let c_direct = Connection::open(&direct_db).unwrap();
         let c_rust = Connection::open(&rust_db).unwrap();
@@ -596,7 +600,7 @@ fn readonly_sql_authorizer_blocks_all_14_forbidden_statements() {
 
 fn all_table_queries() -> [(&'static str, &'static str); 11] {
     [
-        ("meta", "SELECT key, value FROM meta WHERE key != 'source_bundle' ORDER BY key"),
+        ("meta", "SELECT key, value FROM meta WHERE key NOT IN ('source_bundle', 'pe_sha256') ORDER BY key"),
         ("symbols", "SELECT rva, name FROM symbols ORDER BY rva"),
         (
             "functions",

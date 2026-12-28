@@ -5,8 +5,21 @@
 //! build error, failed, or in progress), plus an incremental Windows-safe file tailer and
 //! importer for `c2scope` JSON result files (`x64check.py`, `lbench64.py`, `liftprogress.py`).
 //! Never stores game bytes, disassembly, or decompiled C source.
+//!
+//! # Which result wins
+//!
+//! [`FunctionProgress`] and [`current_result`] hold the one rule shared by `progress summary`,
+//! the live page and the offline snapshot:
+//! - A *check* result (byte-exact, near miss, equivalent, build error) is never replaced by a
+//!   *draft* event (decompiled, in progress, tool failed). The draft stays in the history.
+//! - Within one source, the last check wins, then the last draft. `unstarted` takes back
+//!   everything logged before it.
+//! - Between the progress log and a watched `c2scope` file, a check beats a draft, and a draft
+//!   beats `unstarted`. Otherwise the `c2scope` file wins, because it holds the checker's current
+//!   state and its rows have no time of their own. The answer is therefore the same live, after a
+//!   log reset and after a restart.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
@@ -79,9 +92,15 @@ impl FinishStatus {
     pub const fn byte_match(self) -> Option<bool> {
         match self {
             Self::ByteExact | Self::ByteExactAsm => Some(true),
-            Self::NearMiss | Self::EquivNonmatching | Self::BuildError | Self::Failed => Some(false),
-            Self::Decompiled | Self::InProgress | Self::Unstarted => None,
+            Self::NearMiss | Self::EquivNonmatching | Self::BuildError => Some(false),
+            // A tool that failed never compared any bytes.
+            Self::Decompiled | Self::InProgress | Self::Failed | Self::Unstarted => None,
         }
+    }
+
+    /// Whether source exists for the function: a draft, or anything a check was run on.
+    pub const fn has_source(self) -> bool {
+        self.is_match_checked() || matches!(self, Self::Decompiled)
     }
 
     pub const fn is_byte_exact(self) -> bool {
@@ -291,11 +310,8 @@ impl ProgressEvent {
             self.schema = PROGRESS_SCHEMA_V1.to_string();
         }
         self.rva_hex = format!("0x{:x}", self.rva);
-        if self.byte_match.is_none() {
-            self.byte_match = self.status.byte_match();
-        } else if self.status.is_byte_exact() {
-            self.byte_match = Some(true);
-        }
+        // The status is the only source of truth, so a row can never contradict itself.
+        self.byte_match = self.status.byte_match();
         if self.timestamp_utc.trim().is_empty() {
             self.timestamp_utc = now_utc_iso();
         }
@@ -312,64 +328,111 @@ impl ProgressEvent {
     }
 }
 
-/// Append a single normalized [`ProgressEvent`] JSON line to `path` and flush immediately.
-pub fn append_progress_event(path: &Path, event: &ProgressEvent) -> Result<(), DbError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|source| DbError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-    }
-    let normalized = event.clone().normalize();
-    let mut line = serde_json::to_string(&normalized)?;
-    line.push('\n');
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .map_err(|source| DbError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    file.write_all(line.as_bytes()).map_err(|source| DbError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    file.flush().map_err(|source| DbError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(())
+/// A progress log that is open for appending.
+///
+/// Opening it first shows right away whether the log can be written. Keeping it open matters when
+/// many rows are added: opening a file for every row is slow on Windows.
+#[derive(Debug)]
+pub struct ProgressLogWriter {
+    path: PathBuf,
+    file: File,
 }
 
-/// Parse all complete JSONL events from a string, ignoring blank lines and comment lines (`#`).
-pub fn parse_progress_jsonl(text: &str) -> Result<Vec<ProgressEvent>, DbError> {
-    let mut out = Vec::new();
-    for (idx, raw) in text.lines().enumerate() {
+impl ProgressLogWriter {
+    /// Open the log, creating it and its folder when missing.
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|source| DbError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)
+            .map_err(|source| DbError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        Ok(Self::from_file(path, file))
+    }
+
+    /// Use a file that was already opened for reading and appending.
+    pub fn from_file(path: &Path, file: File) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            file,
+        }
+    }
+
+    /// Append one normalized row and flush it.
+    ///
+    /// If the last line was left without a newline, the new row starts on its own line.
+    /// Everything goes out in one write, so that parallel writers cannot split each other's rows.
+    pub fn append(&mut self, event: &ProgressEvent) -> Result<(), DbError> {
+        let row = serde_json::to_string(&event.clone().normalize())?;
+        self.write_row(&row).map_err(|source| DbError::Io {
+            path: self.path.clone(),
+            source,
+        })
+    }
+
+    fn write_row(&mut self, row: &str) -> io::Result<()> {
+        let lead = if self.ends_mid_line()? { "\n" } else { "" };
+        self.file.write_all(format!("{lead}{row}\n").as_bytes())?;
+        self.file.flush()
+    }
+
+    /// Whether the log has content that does not end in a newline.
+    fn ends_mid_line(&mut self) -> io::Result<bool> {
+        if self.file.metadata()?.len() == 0 {
+            return Ok(false);
+        }
+        let mut last = [0u8; 1];
+        self.file.seek(SeekFrom::End(-1))?;
+        self.file.read_exact(&mut last)?;
+        Ok(last[0] != b'\n')
+    }
+}
+
+/// Append a single row to `path`. Use [`ProgressLogWriter`] for more than a few.
+pub fn append_progress_event(path: &Path, event: &ProgressEvent) -> Result<(), DbError> {
+    ProgressLogWriter::open(path)?.append(event)
+}
+
+/// Parse JSONL events, ignoring blank lines and comment lines (`#`).
+///
+/// Returns the events and the number of unreadable lines that were skipped.
+pub fn parse_progress_jsonl(text: &str) -> (Vec<ProgressEvent>, usize) {
+    let mut events = Vec::new();
+    let mut skipped = 0usize;
+    for raw in text.lines() {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let ev: ProgressEvent = serde_json::from_str(trimmed).map_err(|e| {
-            DbError::Message(format!("invalid progress JSONL line {}: {e}", idx + 1))
-        })?;
-        out.push(ev.normalize());
+        match serde_json::from_str::<ProgressEvent>(trimmed) {
+            Ok(ev) => events.push(ev.normalize()),
+            Err(_) => skipped += 1,
+        }
     }
-    Ok(out)
+    (events, skipped)
 }
 
-/// Read all complete events currently present in a progress JSONL file.
-pub fn read_all_progress_events(path: &Path) -> Result<Vec<ProgressEvent>, DbError> {
+/// Read all events present in a progress JSONL file, plus the number of unreadable lines.
+pub fn read_all_progress_events(path: &Path) -> Result<(Vec<ProgressEvent>, usize), DbError> {
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
-    let text = fs::read_to_string(path).map_err(|source| DbError::Io {
+    let bytes = fs::read(path).map_err(|source| DbError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    parse_progress_jsonl(&text)
+    Ok(parse_progress_jsonl(&String::from_utf8_lossy(&bytes)))
 }
 
 /// Incremental JSONL tailer that re-opens and closes the file on each poll for Windows safety.
@@ -415,13 +478,13 @@ impl ProgressTailer {
             }
         };
 
+        // `self.offset` changes only after a successful read: a reset that is reported as an error
+        // (the file is locked by its writer) must be seen again on the next poll.
         let len = meta.len();
-        let mut was_reset = false;
-        if len < self.offset {
-            self.offset = 0;
-            was_reset = true;
-        }
-        if len == self.offset {
+        let was_reset = len < self.offset;
+        let start = if was_reset { 0 } else { self.offset };
+        if len == start {
+            self.offset = start;
             return Ok((Vec::new(), was_reset));
         }
 
@@ -429,7 +492,7 @@ impl ProgressTailer {
             path: self.path.clone(),
             source,
         })?;
-        file.seek(SeekFrom::Start(self.offset))
+        file.seek(SeekFrom::Start(start))
             .map_err(|source| DbError::Io {
                 path: self.path.clone(),
                 source,
@@ -443,24 +506,14 @@ impl ProgressTailer {
 
         let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
             // Trailing line is not yet terminated by '\n'; wait for next poll.
+            self.offset = start;
             return Ok((Vec::new(), was_reset));
         };
         let complete = &buf[..=last_nl];
         let text = String::from_utf8_lossy(complete);
-        let mut events = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            match serde_json::from_str::<ProgressEvent>(trimmed) {
-                Ok(ev) => events.push(ev.normalize()),
-                Err(_) => {
-                    // Skip malformed lines cleanly during live tailing instead of killing the viewer.
-                }
-            }
-        }
-        self.offset = self.offset.saturating_add(complete.len() as u64);
+        // Malformed lines are skipped during live tailing instead of killing the viewer.
+        let (events, _skipped) = parse_progress_jsonl(&text);
+        self.offset = start.saturating_add(complete.len() as u64);
         Ok((events, was_reset))
     }
 }
@@ -753,7 +806,164 @@ pub fn import_c2scope_json(
     Ok(events)
 }
 
-/// Aggregate summary computed from the latest [`ProgressEvent`] per function RVA.
+/// The program's own cause words: the only ones allowed in shareable output.
+pub const KNOWN_DIFF_CAUSES: [&str; 14] = [
+    "reg_alloc",
+    "scheduling",
+    "stack_frame",
+    "inlining",
+    "switch_table",
+    "codegen_diff",
+    "unsupported_op",
+    "build_error",
+    "failed",
+    "timeout",
+    "crashed",
+    "decomp_error",
+    "icf_dedup",
+    "icf_source_failed",
+];
+
+/// Map a cause to a word that is safe to share. Anything that is not one of the program's own
+/// words may hold a function, file or game name, so it becomes `other`.
+pub fn shareable_cause(cause: &str) -> &'static str {
+    KNOWN_DIFF_CAUSES
+        .into_iter()
+        .find(|known| *known == cause)
+        .unwrap_or("other")
+}
+
+/// What one source (a progress log or a `c2scope` file) says about one function.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FunctionProgress {
+    check: Option<ProgressEvent>,
+    draft: Option<ProgressEvent>,
+    /// Last known size, name and class. A later row that leaves them out does not erase them.
+    pub size_bytes: Option<u32>,
+    pub name: Option<String>,
+    pub class_name: Option<String>,
+    /// Source was produced at some point. A later failed or running attempt does not remove it.
+    pub has_source: bool,
+}
+
+impl FunctionProgress {
+    fn record(&mut self, ev: ProgressEvent) {
+        if ev.size_bytes.is_some() {
+            self.size_bytes = ev.size_bytes;
+        }
+        if ev.name.is_some() {
+            self.name.clone_from(&ev.name);
+        }
+        if ev.class_name.is_some() {
+            self.class_name.clone_from(&ev.class_name);
+        }
+        self.has_source |= ev.status.has_source();
+        if ev.status.is_match_checked() {
+            self.check = Some(ev);
+        } else {
+            if ev.status == FinishStatus::Unstarted {
+                self.check = None;
+                self.has_source = false;
+            }
+            self.draft = Some(ev);
+        }
+    }
+
+    /// Whether both hold the same results. The time a row was read does not matter.
+    pub fn same_results(&self, other: &Self) -> bool {
+        let same = |a: &Option<ProgressEvent>, b: &Option<ProgressEvent>| match (a, b) {
+            (Some(a), Some(b)) => {
+                let mut a = a.clone();
+                a.timestamp_utc.clone_from(&b.timestamp_utc);
+                a == *b
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        self.has_source == other.has_source
+            && self.size_bytes == other.size_bytes
+            && self.name == other.name
+            && self.class_name == other.class_name
+            && same(&self.check, &other.check)
+            && same(&self.draft, &other.draft)
+    }
+
+    /// The result that counts: the last check, or the last draft when nothing was checked.
+    pub fn current(&self) -> Option<&ProgressEvent> {
+        self.check.as_ref().or(self.draft.as_ref())
+    }
+}
+
+/// Per-function results folded from one source, in the order its rows were written.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProgressLedger {
+    by_rva: BTreeMap<u32, FunctionProgress>,
+}
+
+impl ProgressLedger {
+    pub fn record(&mut self, ev: ProgressEvent) {
+        self.by_rva.entry(ev.rva).or_default().record(ev);
+    }
+
+    pub fn get(&self, rva: u32) -> Option<&FunctionProgress> {
+        self.by_rva.get(&rva)
+    }
+
+    /// Replace what is known about one function.
+    pub fn set(&mut self, rva: u32, progress: FunctionProgress) {
+        self.by_rva.insert(rva, progress);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u32, &FunctionProgress)> {
+        self.by_rva.iter().map(|(rva, fp)| (*rva, fp))
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_rva.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_rva.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.by_rva.clear();
+    }
+}
+
+/// Pick the result that counts between the progress log and a watched `c2scope` file.
+///
+/// See the module documentation for the rule and the reason behind it.
+pub fn current_result<'a>(
+    log: Option<&'a FunctionProgress>,
+    c2: Option<&'a FunctionProgress>,
+) -> Option<&'a ProgressEvent> {
+    let rank = |ev: &ProgressEvent| match ev.status {
+        FinishStatus::Unstarted => 0,
+        s if s.is_match_checked() => 2,
+        _ => 1,
+    };
+    let log = log.and_then(FunctionProgress::current);
+    let c2 = c2.and_then(FunctionProgress::current);
+    match (log, c2) {
+        (Some(l), Some(c)) if rank(l) > rank(c) => Some(l),
+        (_, Some(c)) => Some(c),
+        (l, None) => l,
+    }
+}
+
+/// `part` of `whole` as a percentage with two decimals (0 when there is nothing to divide by).
+pub fn percent(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        return 0.0;
+    }
+    (part as f64 * 10_000.0 / whole as f64).round() / 100.0
+}
+
+/// Aggregate summary computed from the current result per function RVA.
+///
+/// `drafted_pct` (functions with source) and `compared_pct` (functions actually compared) are
+/// shares of the functions in the log. `byte_exact_rate_pct` is the exact share of those compared.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProgressSummary {
     pub total_events: usize,
@@ -769,28 +979,40 @@ pub struct ProgressSummary {
     pub failed: usize,
     pub unstarted: usize,
     pub not_byte_exact: usize,
+    #[serde(default)]
+    pub with_source: usize,
     pub match_checked: usize,
+    #[serde(default)]
+    pub drafted_pct: f64,
+    #[serde(default)]
+    pub compared_pct: f64,
     pub byte_exact_rate_pct: f64,
+    /// Unreadable log lines that were left out of every number above.
+    #[serde(default)]
+    pub skipped_lines: usize,
     pub tracked_bytes: u64,
     pub byte_exact_bytes: u64,
     pub by_cause: BTreeMap<String, usize>,
 }
 
-/// Fold an event stream into per-RVA latest state and aggregate byte-match counts.
+/// Fold an event stream into the current result per RVA and aggregate byte-match counts.
 pub fn summarize_progress(events: &[ProgressEvent]) -> ProgressSummary {
-    let mut latest: HashMap<u32, &ProgressEvent> = HashMap::new();
+    let mut ledger = ProgressLedger::default();
     for ev in events {
-        latest.insert(ev.rva, ev);
+        ledger.record(ev.clone());
     }
 
     let mut s = ProgressSummary {
         total_events: events.len(),
-        tracked_functions: latest.len(),
+        tracked_functions: ledger.len(),
         ..Default::default()
     };
 
-    for ev in latest.values() {
-        let sz = u64::from(ev.size_bytes.unwrap_or(0));
+    for (_, fp) in ledger.iter() {
+        let Some(ev) = fp.current() else {
+            continue;
+        };
+        let sz = u64::from(ev.size_bytes.or(fp.size_bytes).unwrap_or(0));
         s.tracked_bytes += sz;
         match ev.status {
             FinishStatus::ByteExact => {
@@ -811,6 +1033,9 @@ pub fn summarize_progress(events: &[ProgressEvent]) -> ProgressSummary {
         }
         if ev.status.is_finished() {
             s.finished_functions += 1;
+        }
+        if fp.has_source {
+            s.with_source += 1;
         }
         match ev.status.byte_match() {
             Some(true) => s.match_checked += 1,
@@ -833,12 +1058,10 @@ pub fn summarize_progress(events: &[ProgressEvent]) -> ProgressSummary {
         }
     }
 
-    let exact_total = s.byte_exact + s.byte_exact_asm;
-    s.byte_exact_rate_pct = if s.match_checked > 0 {
-        (exact_total as f64 / s.match_checked as f64) * 100.0
-    } else {
-        0.0
-    };
+    let exact_total = (s.byte_exact + s.byte_exact_asm) as u64;
+    s.drafted_pct = percent(s.with_source as u64, s.tracked_functions as u64);
+    s.compared_pct = percent(s.match_checked as u64, s.tracked_functions as u64);
+    s.byte_exact_rate_pct = percent(exact_total, s.match_checked as u64);
     s
 }
 
@@ -889,7 +1112,7 @@ mod tests {
         assert_eq!(FinishStatus::NearMiss.byte_match(), Some(false));
         assert_eq!(FinishStatus::EquivNonmatching.byte_match(), Some(false));
         assert_eq!(FinishStatus::BuildError.byte_match(), Some(false));
-        assert_eq!(FinishStatus::Failed.byte_match(), Some(false));
+        assert_eq!(FinishStatus::Failed.byte_match(), None);
         assert_eq!(FinishStatus::Decompiled.byte_match(), None);
         assert_eq!(FinishStatus::InProgress.byte_match(), None);
         assert_eq!(FinishStatus::Unstarted.byte_match(), None);
@@ -1030,5 +1253,154 @@ mod tests {
         assert_eq!(s.byte_exact_bytes, 100);
         assert_eq!(s.by_cause.get("reg_alloc"), Some(&1));
         assert!(!s.by_cause.contains_key("scheduling"));
+    }
+
+    fn ev(rva: u32, status: FinishStatus) -> ProgressEvent {
+        ProgressEvent::new(rva, status)
+    }
+
+    #[test]
+    fn a_draft_never_replaces_a_check_result() {
+        use FinishStatus::*;
+        for draft in [Decompiled, InProgress, Failed] {
+            let s = summarize_progress(&[ev(0x1000, ByteExact), ev(0x1000, draft)]);
+            assert_eq!((s.byte_exact, s.match_checked), (1, 1), "{draft} erased a match");
+            assert_eq!((s.decompiled, s.in_progress, s.failed), (0, 0, 0));
+            assert_eq!((s.total_events, s.tracked_functions), (2, 1));
+        }
+        // A newer check still counts, also after a draft.
+        let s = summarize_progress(&[ev(1, ByteExact), ev(1, Decompiled), ev(1, NearMiss)]);
+        assert_eq!((s.byte_exact, s.near_miss), (0, 1));
+        // `unstarted` takes a wrongly logged result back.
+        let s = summarize_progress(&[ev(1, ByteExact), ev(1, Unstarted)]);
+        assert_eq!((s.byte_exact, s.unstarted), (0, 1));
+    }
+
+    #[test]
+    fn a_failed_tool_does_not_lower_the_exact_rate() {
+        let mut events = Vec::new();
+        for i in 0..10 {
+            events.push(ev(i, FinishStatus::ByteExact));
+            events.push(ev(100 + i, FinishStatus::Failed));
+        }
+        let s = summarize_progress(&events);
+        assert_eq!((s.match_checked, s.not_byte_exact, s.failed), (10, 0, 10));
+        assert!((s.byte_exact_rate_pct - 100.0).abs() < 1e-9);
+        // A draft that does not build was checked, and does count.
+        events.push(ev(200, FinishStatus::BuildError));
+        let s = summarize_progress(&events);
+        assert_eq!((s.match_checked, s.not_byte_exact), (11, 1));
+    }
+
+    #[test]
+    fn a_row_cannot_contradict_its_own_status() {
+        for (status, claimed, expected) in [
+            ("near_miss", "true", Some(false)),
+            ("byte_exact", "false", Some(true)),
+            ("decompiled", "true", None),
+            ("failed", "false", None),
+        ] {
+            let row = format!(r#"{{"rva":"0x10","status":"{status}","byte_match":{claimed}}}"#);
+            let e: ProgressEvent = serde_json::from_str(&row).unwrap();
+            assert_eq!(e.normalize().byte_match, expected, "{status}");
+        }
+    }
+
+    #[test]
+    fn append_after_an_unfinished_line_keeps_both_rows() {
+        let path = temp_path("noeol.jsonl");
+        let first = serde_json::to_string(&ev(0x1000, FinishStatus::ByteExact)).unwrap();
+        fs::write(&path, &first).unwrap();
+        append_progress_event(&path, &ev(0x1100, FinishStatus::NearMiss)).unwrap();
+        append_progress_event(&path, &ev(0x1200, FinishStatus::NearMiss)).unwrap();
+
+        let (events, _) = ProgressTailer::new(&path).poll().unwrap();
+        let rvas: Vec<u32> = events.iter().map(|e| e.rva).collect();
+        assert_eq!(rvas, [0x1000, 0x1100, 0x1200]);
+        // No blank lines were added where none were needed.
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 3);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn a_later_row_without_a_size_keeps_the_known_one() {
+        let mut first = ev(0x1000, FinishStatus::NearMiss);
+        first.size_bytes = Some(100);
+        let s = summarize_progress(&[first, ev(0x1000, FinishStatus::ByteExact)]);
+        assert_eq!((s.tracked_bytes, s.byte_exact_bytes), (100, 100));
+    }
+
+    #[test]
+    fn summary_reports_three_separate_shares() {
+        use FinishStatus::*;
+        let s = summarize_progress(&[
+            ev(1, ByteExact),
+            ev(2, NearMiss),
+            ev(3, Decompiled),
+            ev(4, Failed),
+        ]);
+        assert_eq!((s.with_source, s.match_checked), (3, 2));
+        let retried = summarize_progress(&[ev(1, Decompiled), ev(1, Failed)]);
+        assert_eq!((retried.with_source, retried.failed), (1, 1), "the source is still there");
+        assert_eq!((s.drafted_pct, s.compared_pct, s.byte_exact_rate_pct), (75.0, 50.0, 50.0));
+    }
+
+    #[test]
+    fn the_winner_between_log_and_c2_file_is_fixed() {
+        use FinishStatus::*;
+        let winner = |log: &[FinishStatus], c2: &[FinishStatus]| {
+            let fold = |list: &[FinishStatus]| {
+                let mut ledger = ProgressLedger::default();
+                list.iter().for_each(|s| ledger.record(ev(7, *s)));
+                ledger
+            };
+            let (log, c2) = (fold(log), fold(c2));
+            current_result(log.get(7), c2.get(7)).map(|e| e.status)
+        };
+        assert_eq!(winner(&[NearMiss], &[ByteExact]), Some(ByteExact));
+        assert_eq!(winner(&[ByteExact], &[NearMiss]), Some(NearMiss));
+        assert_eq!(winner(&[ByteExact], &[Failed]), Some(ByteExact));
+        assert_eq!(winner(&[Decompiled], &[NearMiss]), Some(NearMiss));
+        assert_eq!(winner(&[InProgress], &[Failed]), Some(Failed));
+        assert_eq!(winner(&[Decompiled], &[]), Some(Decompiled));
+        assert_eq!(winner(&[Decompiled], &[Unstarted]), Some(Decompiled));
+        assert_eq!(winner(&[Unstarted], &[Decompiled]), Some(Decompiled));
+        assert_eq!(winner(&[], &[]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_reset_is_not_forgotten_while_the_log_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let path = temp_path("locked.jsonl");
+        for rva in 0..5 {
+            append_progress_event(&path, &ev(rva, FinishStatus::ByteExact)).unwrap();
+        }
+        let mut tailer = ProgressTailer::new(&path);
+        assert_eq!(tailer.poll().unwrap().0.len(), 5);
+
+        let row = serde_json::to_string(&ev(9, FinishStatus::NearMiss)).unwrap();
+        let mut writer = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        writer.write_all(format!("{row}\n").as_bytes()).unwrap();
+        writer.sync_all().unwrap();
+        assert!(tailer.poll().is_err(), "the writer still holds the file");
+        drop(writer);
+
+        let (events, was_reset) = tailer.poll().unwrap();
+        assert!(was_reset, "old results would stay on the page");
+        assert_eq!(events.len(), 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn only_known_cause_words_are_shareable() {
+        assert_eq!(shareable_cause("reg_alloc"), "reg_alloc");
+        assert_eq!(shareable_cause("MyClass::Update in Some.exe"), "other");
+        assert_eq!(shareable_cause("some_name"), "other");
     }
 }

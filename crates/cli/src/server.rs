@@ -7,25 +7,29 @@
 //! - an optional `callscope.progress.v1` JSONL ledger (`--progress`), and
 //! - an optional `c2scope` verification JSON file (`--c2-json`).
 //!
-//! Zero external HTTP crates are required; binds to `127.0.0.1` by default and
-//! marks all views `[LOCAL-ONLY]`.
+//! Zero external HTTP crates are required. Binds to `127.0.0.1` by default and marks the
+//! page `[LOCAL-ONLY]`. An address that other computers can reach needs `allow_lan`, and the
+//! page then shows that address instead. Requests must name this server in their `Host`
+//! header, so that a web page cannot read it through DNS rebinding.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::io::{self, Read as _, Write as _};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use db::{
-    import_c2scope_json, parse_u64_addr, CacheDb, CacheEdgeBrief, CacheFunctionCatalogRow,
-    CacheFunctionDetail, FinishStatus, MapDb, MapLiveAnchor, NoteRecord,
-    ProgressEvent, ProgressTailer,
+    current_result, import_c2scope_json, parse_u64_addr, percent, shareable_cause, CacheDb,
+    CacheEdgeBrief, CacheFunctionCatalogRow, CacheFunctionDetail, FinishStatus, MapDb,
+    MapLiveAnchor, NoteRecord, ProgressEvent, ProgressLedger, ProgressTailer,
 };
-use export::{check_clean_room_leaks, render_live_view_html};
+use export::{
+    check_clean_room_leaks, render_live_view_html, render_live_view_html_with_badge,
+};
 use serde::Serialize;
 use serde_json::json;
 
@@ -33,6 +37,8 @@ const MAX_FEED_EVENTS: usize = 500;
 const MAX_CONCURRENT_CONNS: usize = 32;
 const MAX_CONCURRENT_SSE: usize = 16;
 const MAX_TIMELINE_PER_FUNC: usize = 64;
+const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
+const REQUEST_HEAD_DEADLINE: Duration = Duration::from_secs(5);
 
 /// Configuration for the loopback HTTP/SSE live view server and snapshot builder.
 #[derive(Debug, Clone)]
@@ -42,7 +48,11 @@ pub struct LiveViewConfig {
     pub progress: Option<PathBuf>,
     pub c2_json: Option<PathBuf>,
     pub pe: Option<PathBuf>,
+    /// Hash of the program behind `db`, when it is known from the program itself.
+    pub pe_sha256: Option<String>,
     pub bind: String,
+    /// Allow a `bind` address that other computers can reach.
+    pub allow_lan: bool,
     pub port: u16,
     pub poll_ms: u64,
     pub open_browser: bool,
@@ -56,7 +66,9 @@ impl Default for LiveViewConfig {
             progress: None,
             c2_json: None,
             pe: None,
+            pe_sha256: None,
             bind: "127.0.0.1".to_string(),
+            allow_lan: false,
             port: 7842,
             poll_ms: 500,
             open_browser: false,
@@ -106,6 +118,7 @@ struct ClassRow {
     byte_exact_asm: usize,
     not_byte_exact: usize,
     decompiled: usize,
+    failed: usize,
     in_progress: usize,
     mapped: usize,
     total_bytes: u64,
@@ -126,6 +139,7 @@ struct MergedFunctionRow {
     map_agent: Option<String>,
     map_note_count: usize,
     status: FinishStatus,
+    has_source: bool,
     byte_match: Option<bool>,
     diff_bytes: Option<u32>,
     diff_insns: Option<u32>,
@@ -147,6 +161,8 @@ struct OverviewPayload {
     total_bytes: u64,
     status_counts: BTreeMap<String, usize>,
     status_bytes: BTreeMap<String, u64>,
+    with_source: usize,
+    with_source_bytes: u64,
     map_counts: BTreeMap<String, usize>,
     map_bytes: BTreeMap<String, u64>,
     classes: Vec<ClassRow>,
@@ -158,22 +174,55 @@ struct OverviewPayload {
 struct InnerState {
     binary_name: String,
     image_base: u64,
+    /// Hash of the program on the page, when a database, `--pe` or `--pe` seed gave one.
     pe_sha256: Option<String>,
+    /// Build picked from the map because it was the only one. Never overrides `pe_sha256`.
+    map_pin: Option<String>,
     build_id: Option<String>,
     build_label: Option<String>,
     revision: u64,
-    total_events: usize,
+    /// Rows read from the progress log.
+    log_events: usize,
     catalog: BTreeMap<u32, CacheFunctionCatalogRow>,
     pe_seed: Option<PeViewSeed>,
     map_anchors: HashMap<u32, MapLiveAnchor>,
-    latest_events: HashMap<u32, ProgressEvent>,
+    /// Results from the progress log and from the c2scope file, kept apart so that the order in
+    /// which the two files were read never matters.
+    log: ProgressLedger,
+    c2: ProgressLedger,
     timelines: HashMap<u32, VecDeque<ProgressEvent>>,
-    c2_events: HashMap<u32, ProgressEvent>,
     feed: VecDeque<ProgressEvent>,
     recent_rvas: Vec<String>,
 }
 
-type MapWatermark = (i64, i64, i64, i64);
+/// What tells one state of a map file from another: its change counters and its builds.
+type MapWatermark = ((i64, i64, i64, i64), Vec<(String, String)>);
+
+fn map_watermark(db: &MapDb) -> Option<MapWatermark> {
+    Some((db.change_watermark().ok()?, db.builds_identity().ok()?))
+}
+
+/// Read the c2scope file. `Ok(None)` means that it could not be opened right now, for example
+/// because its writer still holds it, and that it is worth trying again.
+fn load_c2(c2_path: &Path, image_base: u64) -> Result<Option<ProgressLedger>, String> {
+    let Ok(text) = fs::read_to_string(c2_path) else {
+        return Ok(None);
+    };
+    let events = import_c2scope_json(&text, image_base, None, None)
+        .map_err(|e| format!("failed to parse c2scope JSON: {e}"))?;
+    let mut ledger = ProgressLedger::default();
+    for ev in events {
+        ledger.record(ev);
+    }
+    Ok(Some(ledger))
+}
+
+/// A new state of the c2scope results, compared with the one on the page.
+struct C2Update {
+    ledger: ProgressLedger,
+    changed: Vec<ProgressEvent>,
+    removed: usize,
+}
 
 impl InnerState {
     fn from_sources(
@@ -206,6 +255,16 @@ impl InnerState {
             }
         }
 
+        if let Some(sha) = &cfg.pe_sha256 {
+            if pe_sha256.as_ref().is_some_and(|known| known != sha) {
+                return Err(
+                    "`--db` was made from a different program than the one given with `--pe`"
+                        .to_string(),
+                );
+            }
+            pe_sha256 = Some(sha.clone());
+        }
+
         if binary_name.is_empty() {
             binary_name = cfg
                 .map
@@ -221,58 +280,116 @@ impl InnerState {
             binary_name,
             image_base,
             pe_sha256,
+            map_pin: None,
             build_id: None,
             build_label: None,
             revision: 1,
-            total_events: 0,
+            log_events: 0,
             catalog,
             pe_seed,
             map_anchors: HashMap::new(),
-            latest_events: HashMap::new(),
+            log: ProgressLedger::default(),
+            c2: ProgressLedger::default(),
             timelines: HashMap::new(),
-            c2_events: HashMap::new(),
             feed: VecDeque::new(),
             recent_rvas: Vec::new(),
         };
 
         let mut map_watermark = None;
         if let Some(map_path) = &cfg.map {
-            if map_path.exists() {
-                map_watermark = state.reload_map(map_path).ok().flatten();
+            if let Ok(db) = MapDb::open_readonly(map_path) {
+                state.pick_map_build(&db)?;
+                let guessed = state.pe_sha256.is_none() && cfg.db.is_some();
+                map_watermark = state.reload_map(&db).ok().flatten();
+                if guessed && state.build_id.is_some() {
+                    eprintln!(
+                        "warning: `--db` does not say which program it was made from; using the only build in `--map`. Pass --pe to be sure the names belong to it."
+                    );
+                }
             }
         }
 
-        let c2_stamp = cfg
-            .c2_json
-            .as_deref()
-            .map(file_stamp)
-            .unwrap_or(FileStamp {
-                exists: false,
-                len: 0,
-                modified: None,
-            });
+        let mut c2_stamp = FileStamp {
+            exists: false,
+            len: 0,
+            modified: None,
+        };
         if let Some(c2_path) = &cfg.c2_json {
-            if c2_path.exists() {
-                let _ = state.reload_c2(c2_path);
+            let stamp = file_stamp(c2_path);
+            match load_c2(c2_path, state.image_base) {
+                Ok(Some(next)) => {
+                    let update = state.compare_c2(next);
+                    state.apply_c2(update);
+                    c2_stamp = stamp;
+                }
+                // Unreadable right now: keep the "missing" stamp, so that it is tried again.
+                Ok(None) => {}
+                Err(_) => c2_stamp = stamp,
             }
         }
 
         Ok((state, map_watermark, c2_stamp))
     }
 
-    fn reload_map(&mut self, map_path: &Path) -> Result<Option<(i64, i64, i64, i64)>, String> {
-        let db = MapDb::open_readonly(map_path)
-            .map_err(|e| format!("failed to open map DB `{}`: {e}", map_path.display()))?;
-        let wm = db.change_watermark().ok();
+    /// Hash of the build whose names are shown. Refuses to guess between several builds in a map,
+    /// because names would land on wrong functions.
+    fn pick_map_build(&self, db: &MapDb) -> Result<Option<String>, String> {
+        if self.pe_sha256.is_some() {
+            return Ok(self.pe_sha256.clone());
+        }
+        let builds = db
+            .builds_identity()
+            .map_err(|e| format!("failed to read the builds in `--map`: {e}"))?;
+        if let Some(pin) = &self.map_pin {
+            if builds.iter().any(|(sha, _)| sha == pin) {
+                return Ok(Some(pin.clone()));
+            }
+        }
+        match builds.as_slice() {
+            [] => Ok(None),
+            [(sha, _)] => Ok(Some(sha.clone())),
+            _ => Err(format!(
+                "`--map` holds names for {} builds and it is not known which one is shown; pass --pe <game.exe> to pick the right one",
+                builds.len()
+            )),
+        }
+    }
+
+    /// Forget all names, for a map that was deleted or no longer has this build.
+    fn clear_map(&mut self) -> bool {
+        let had_names = !self.map_anchors.is_empty() || self.build_id.is_some();
+        self.map_anchors.clear();
+        self.map_pin = None;
+        self.build_id = None;
+        self.build_label = None;
+        had_names
+    }
+
+    fn reload_map(&mut self, db: &MapDb) -> Result<Option<MapWatermark>, String> {
+        let wm = map_watermark(db);
+        let sha = match self.pick_map_build(db) {
+            Ok(Some(sha)) => sha,
+            Ok(None) => {
+                self.clear_map();
+                return Ok(wm);
+            }
+            Err(e) => {
+                self.clear_map();
+                return Err(e);
+            }
+        };
         let snap_opt = db
-            .live_snapshot(self.pe_sha256.as_deref(), 50)
+            .live_snapshot(Some(&sha), 50)
             .map_err(|e| format!("failed to read map snapshot: {e}"))?;
         let Some(snap) = snap_opt else {
+            self.clear_map();
             return Ok(wm);
         };
         if self.image_base == 0 && snap.image_base > 0 {
             self.image_base = snap.image_base;
         }
+        // Stay on this build, also when names for another one are added later.
+        self.map_pin = Some(snap.pe_sha256);
         self.build_id = Some(snap.build_id);
         self.build_label = Some(snap.build_label);
         self.map_anchors.clear();
@@ -287,49 +404,83 @@ impl InnerState {
         Ok(wm)
     }
 
-    fn reload_c2(&mut self, c2_path: &Path) -> Result<usize, String> {
-        let text = fs::read_to_string(c2_path)
-            .map_err(|e| format!("failed to read c2scope JSON `{}`: {e}", c2_path.display()))?;
-        let events = import_c2scope_json(&text, self.image_base, None, None)
-            .map_err(|e| format!("failed to parse c2scope JSON: {e}"))?;
-        let mut changed = 0usize;
-        for ev in events {
-            let same_as_prev = self.c2_events.get(&ev.rva).is_some_and(|prev| {
-                prev.status == ev.status
-                    && prev.diff_bytes == ev.diff_bytes
-                    && prev.diff_insns == ev.diff_insns
-                    && prev.diff_cause == ev.diff_cause
-                    && prev.note == ev.note
-            });
-            if !same_as_prev {
-                self.c2_events.insert(ev.rva, ev.clone());
-                self.record_event(ev);
-                changed += 1;
+    /// Compare newly read c2scope results with the ones on the page. Needs no write access, so
+    /// the page keeps answering meanwhile.
+    fn compare_c2(&self, mut ledger: ProgressLedger) -> C2Update {
+        // Rows carry the time they were read, so a row that did not change keeps its first one.
+        let mut unchanged = Vec::new();
+        let mut changed = Vec::new();
+        for (rva, fp) in ledger.iter() {
+            match self.c2.get(rva) {
+                Some(prev) if prev.same_results(fp) => unchanged.push((rva, prev.clone())),
+                _ => changed.extend(fp.current().cloned()),
             }
         }
-        Ok(changed)
+        let removed = self
+            .c2
+            .iter()
+            .filter(|(rva, _)| ledger.get(*rva).is_none())
+            .count();
+        for (rva, prev) in unchanged {
+            ledger.set(rva, prev);
+        }
+        C2Update {
+            ledger,
+            changed,
+            removed,
+        }
+    }
+
+    /// Returns the previous results, so that the caller can drop them after releasing the lock.
+    fn apply_c2(&mut self, update: C2Update) -> ProgressLedger {
+        for ev in update.changed {
+            self.push_history(ev);
+        }
+        std::mem::replace(&mut self.c2, update.ledger)
+    }
+
+    /// Forget the c2scope results, for a file that was deleted.
+    fn clear_c2(&mut self) -> bool {
+        let had_rows = !self.c2.is_empty();
+        self.c2.clear();
+        had_rows
+    }
+
+    /// The result that counts for one function. See the rule in `db::progress`.
+    fn current(&self, rva: u32) -> Option<&ProgressEvent> {
+        current_result(self.log.get(rva), self.c2.get(rva))
     }
 
     fn reset_progress_events(&mut self) {
-        self.latest_events.clear();
+        self.log.clear();
+        self.log_events = 0;
         self.timelines.clear();
         self.feed.clear();
-        self.total_events = 0;
-        let c2_snapshot: Vec<ProgressEvent> = self.c2_events.values().cloned().collect();
-        for ev in c2_snapshot {
-            self.record_event(ev);
+        let c2_rows: Vec<ProgressEvent> = self
+            .c2
+            .iter()
+            .filter_map(|(_, fp)| fp.current().cloned())
+            .collect();
+        for ev in c2_rows {
+            self.push_history(ev);
         }
     }
 
+    /// Add one row of the progress log.
     fn record_event(&mut self, ev: ProgressEvent) {
-        self.total_events += 1;
+        self.log_events += 1;
+        self.log.record(ev.clone());
+        self.push_history(ev);
+    }
+
+    /// Show an event in the function's history and in the feed, whatever result counts.
+    fn push_history(&mut self, ev: ProgressEvent) {
         let rva_hex = ev.rva_hex.clone();
         let tl = self.timelines.entry(ev.rva).or_default();
         tl.push_back(ev.clone());
         while tl.len() > MAX_TIMELINE_PER_FUNC {
             tl.pop_front();
         }
-        self.latest_events.insert(ev.rva, ev.clone());
         self.feed.push_front(ev);
         while self.feed.len() > MAX_FEED_EVENTS {
             self.feed.pop_back();
@@ -350,7 +501,7 @@ impl InnerState {
         for &r in self.map_anchors.keys() {
             rvas.insert(r, ());
         }
-        for &r in self.latest_events.keys() {
+        for (r, _) in self.log.iter().chain(self.c2.iter()) {
             rvas.insert(r, ());
         }
 
@@ -358,19 +509,27 @@ impl InnerState {
         for rva in rvas.into_keys() {
             let cat = self.catalog.get(&rva);
             let map = self.map_anchors.get(&rva);
-            let ev = self.latest_events.get(&rva);
+            let ev = self.current(rva);
+            // Size, name and class given by earlier rows, for rows that leave them out.
+            let known = [self.log.get(rva), self.c2.get(rva)];
+            let has_source = known.iter().flatten().any(|k| k.has_source);
+            let mut known = known.iter().flatten();
 
             let name = map
                 .map(|m| m.name.clone())
                 .or_else(|| ev.and_then(|e| e.name.clone()))
+                .or_else(|| cat.and_then(|c| c.name.clone()))
+                .or_else(|| known.clone().find_map(|k| k.name.clone()))
                 .or_else(|| cat.map(|c| c.display_name.clone()))
                 .unwrap_or_else(|| format!("sub_{rva:x}"));
             let class_name = cat
                 .and_then(|c| c.class_name.clone())
-                .or_else(|| ev.and_then(|e| e.class_name.clone()));
+                .or_else(|| ev.and_then(|e| e.class_name.clone()))
+                .or_else(|| known.clone().find_map(|k| k.class_name.clone()));
             let size_bytes = cat
                 .map(|c| c.size_bytes)
                 .or_else(|| ev.and_then(|e| e.size_bytes))
+                .or_else(|| known.find_map(|k| k.size_bytes))
                 .unwrap_or(0);
             let insn_count = cat.map(|c| c.insn_count).unwrap_or(0);
             let status = ev.map(|e| e.status).unwrap_or(FinishStatus::Unstarted);
@@ -394,7 +553,8 @@ impl InnerState {
                 map_agent: map.map(|m| m.agent_id.clone()),
                 map_note_count: map.map(|m| m.note_count).unwrap_or(0),
                 status,
-                byte_match: ev.and_then(|e| e.byte_match).or_else(|| status.byte_match()),
+                has_source,
+                byte_match: status.byte_match(),
                 diff_bytes: ev.and_then(|e| e.diff_bytes),
                 diff_insns: ev.and_then(|e| e.diff_insns),
                 diff_cause: ev.and_then(|e| e.diff_cause.clone()),
@@ -419,6 +579,8 @@ impl InnerState {
         let mut by_cause: BTreeMap<String, usize> = BTreeMap::new();
         let mut class_map: BTreeMap<String, ClassRow> = BTreeMap::new();
         let mut total_bytes = 0u64;
+        let mut with_source = 0usize;
+        let mut with_source_bytes = 0u64;
 
         for st in [
             "byte_exact",
@@ -442,6 +604,10 @@ impl InnerState {
         for r in &rows {
             let sz = u64::from(r.size_bytes);
             total_bytes += sz;
+            if r.has_source {
+                with_source += 1;
+                with_source_bytes += sz;
+            }
             let st_key = r.status.as_str().to_string();
             *status_counts.entry(st_key.clone()).or_insert(0) += 1;
             *status_bytes.entry(st_key).or_insert(0) += sz;
@@ -483,9 +649,9 @@ impl InnerState {
                 FinishStatus::ByteExactAsm => cr.byte_exact_asm += 1,
                 FinishStatus::NearMiss
                 | FinishStatus::EquivNonmatching
-                | FinishStatus::BuildError
-                | FinishStatus::Failed => cr.not_byte_exact += 1,
+                | FinishStatus::BuildError => cr.not_byte_exact += 1,
                 FinishStatus::Decompiled => cr.decompiled += 1,
+                FinishStatus::Failed => cr.failed += 1,
                 FinishStatus::InProgress => cr.in_progress += 1,
                 FinishStatus::Unstarted => {}
             }
@@ -493,10 +659,11 @@ impl InnerState {
 
         let mut classes: Vec<ClassRow> = class_map.into_values().collect();
         classes.sort_by(|a, b| {
-            let a_done = a.byte_exact + a.byte_exact_asm + a.not_byte_exact + a.decompiled;
-            let b_done = b.byte_exact + b.byte_exact_asm + b.not_byte_exact + b.decompiled;
-            b_done
-                .cmp(&a_done)
+            let done = |c: &ClassRow| {
+                c.byte_exact + c.byte_exact_asm + c.not_byte_exact + c.decompiled + c.failed
+            };
+            done(b)
+                .cmp(&done(a))
                 .then_with(|| b.total.cmp(&a.total))
                 .then_with(|| a.class_name.cmp(&b.class_name))
         });
@@ -510,11 +677,14 @@ impl InnerState {
                 String::new()
             },
             revision: self.revision,
-            total_events: self.total_events,
+            // Counted from the sources themselves, so a restart gives the same number.
+            total_events: self.log_events + self.c2.len(),
             total_functions: rows.len(),
             total_bytes,
             status_counts,
             status_bytes,
+            with_source,
+            with_source_bytes,
             map_counts,
             map_bytes,
             classes,
@@ -540,12 +710,12 @@ impl InnerState {
         let build_err = ov.status_counts.get("build_error").copied().unwrap_or(0);
         let failed = ov.status_counts.get("failed").copied().unwrap_or(0);
         let unstarted = ov.status_counts.get("unstarted").copied().unwrap_or(0);
-        let checked = exact + near + equiv + build_err + failed;
-        let exact_rate_pct = if checked > 0 {
-            (exact as f64 / checked as f64) * 100.0
-        } else {
-            0.0
-        };
+        // A failed tool compared nothing, so it counts in neither of the byte-match numbers.
+        let checked = exact + near + equiv + build_err;
+        let with_source = ov.with_source;
+        let exact_rate_pct = percent(exact as u64, checked as u64);
+        let drafted_pct = percent(with_source as u64, ov.total_functions as u64);
+        let compared_pct = percent(checked as u64, ov.total_functions as u64);
         let conf = ov.map_counts.get("confirmed").copied().unwrap_or(0);
         let carry = ov.map_counts.get("carried_over").copied().unwrap_or(0);
         let ai = ov.map_counts.get("ai_guess").copied().unwrap_or(0);
@@ -554,24 +724,30 @@ impl InnerState {
             "# CallScope Clean-Room Progress Summary\n\
              - Tracked functions: {}\n\
              - Total code bytes: {}\n\
-             - Byte-exact: {} (with asm/goto: {})\n\
-             - Not byte-exact: {} (near miss: {}, equiv non-matching: {}, build error: {}, failed: {})\n\
-             - Byte-exact rate (of checked): {:.1}%\n\
-             - Drafts ready: {}\n\
+             - With source: {} ({:.1}% of functions)\n\
+             - Compared: {} ({:.1}% of functions)\n\
+             - Byte-exact: {} ({:.1}% of compared; with asm/goto: {})\n\
+             - Not byte-exact: {} (near miss: {}, equiv non-matching: {}, build error: {})\n\
+             - Drafts not compared: {}\n\
+             - Tool failed: {}\n\
              - In progress: {}\n\
              - Unstarted: {}\n\
              - Mapped names: {} (confirmed: {}, carried over: {}, ai_guess: {})\n",
             ov.total_functions,
             ov.total_bytes,
+            with_source,
+            drafted_pct,
+            checked,
+            compared_pct,
             exact,
+            exact_rate_pct,
             exact_asm,
-            near + equiv + build_err + failed,
+            near + equiv + build_err,
             near,
             equiv,
             build_err,
-            failed,
-            exact_rate_pct,
             decomp,
+            failed,
             working,
             unstarted,
             conf + carry + ai,
@@ -582,12 +758,7 @@ impl InnerState {
 
         let mut safe_causes: BTreeMap<String, usize> = BTreeMap::new();
         for (k, &v) in &ov.by_cause {
-            let safe_key = if check_clean_room_leaks(k).is_empty() {
-                k.clone()
-            } else {
-                "other".to_string()
-            };
-            *safe_causes.entry(safe_key).or_insert(0) += v;
+            *safe_causes.entry(shareable_cause(k).to_string()).or_insert(0) += v;
         }
 
         let payload = json!({
@@ -600,6 +771,10 @@ impl InnerState {
             "equiv_nonmatching": equiv,
             "build_error": build_err,
             "failed": failed,
+            "with_source": with_source,
+            "with_source_pct": drafted_pct,
+            "compared": checked,
+            "compared_pct": compared_pct,
             "byte_exact_rate_pct": exact_rate_pct,
             "drafts_ready": decomp,
             "in_progress": working,
@@ -627,6 +802,8 @@ impl InnerState {
 /// Shared state driving the live server endpoints and background polling thread.
 struct SharedServer {
     cfg: LiveViewConfig,
+    /// Header label with the address the page is really served on.
+    badge: String,
     inner: RwLock<InnerState>,
     notifier: (Mutex<u64>, Condvar),
     shutdown: AtomicBool,
@@ -635,6 +812,10 @@ struct SharedServer {
 }
 
 impl SharedServer {
+    fn read_inner(&self) -> std::sync::RwLockReadGuard<'_, InnerState> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn bump_revision(&self) {
         let rev = {
             let mut g = self.inner.write().unwrap_or_else(|e| e.into_inner());
@@ -725,11 +906,38 @@ pub fn build_snapshot_html(
     Ok(render_live_view_html(Some(&snap_json), &title))
 }
 
-/// Start the loopback live-view server and return immediately with its bound address and threads.
+/// Resolve `--bind`, refusing addresses that other computers can reach unless that was allowed.
+fn resolve_bind(cfg: &LiveViewConfig) -> Result<Vec<SocketAddr>, String> {
+    let addrs: Vec<SocketAddr> = (bare_host(&cfg.bind), cfg.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("invalid `--bind` address `{}`: {e}", cfg.bind))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("`--bind` address `{}` was not found", cfg.bind));
+    }
+    if !cfg.allow_lan && addrs.iter().any(|a| !a.ip().is_loopback()) {
+        return Err(format!(
+            "`--bind {}` can be reached by other computers, and the page has no password. Add --allow-lan if that is what you want.",
+            cfg.bind
+        ));
+    }
+    Ok(addrs)
+}
+
+/// `[::1]` and `::1` mean the same address.
+fn bare_host(raw: &str) -> &str {
+    let raw = raw.trim();
+    raw.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw)
+}
+
+/// Start the live-view server and return immediately with its bound address and threads.
 pub fn start_server(
     cfg: LiveViewConfig,
     pe_seed: Option<PeViewSeed>,
 ) -> Result<RunningServer, String> {
+    let bind_addrs = resolve_bind(&cfg)?;
     let (mut inner, init_map_watermark, init_c2_stamp) = InnerState::from_sources(&cfg, pe_seed)?;
     let mut tailer = cfg.progress.as_ref().map(ProgressTailer::new);
     if let Some(t) = tailer.as_mut() {
@@ -740,9 +948,12 @@ pub fn start_server(
         }
     }
 
-    let bind_addr = format!("{}:{}", cfg.bind, cfg.port);
-    let listener = TcpListener::bind(&bind_addr)
-        .map_err(|e| format!("failed to bind live view server on `{bind_addr}`: {e}"))?;
+    let listener = TcpListener::bind(bind_addrs.as_slice()).map_err(|e| {
+        format!(
+            "failed to bind live view server on `{}` port {}: {e}",
+            cfg.bind, cfg.port
+        )
+    })?;
     let addr = listener
         .local_addr()
         .map_err(|e| format!("failed to read bound address: {e}"))?;
@@ -753,6 +964,11 @@ pub fn start_server(
     let init_rev = inner.revision;
     let shared = Arc::new(SharedServer {
         cfg: cfg.clone(),
+        badge: if addr.ip().is_loopback() {
+            format!("LOCAL-ONLY · {}", addr.ip())
+        } else {
+            format!("NETWORK · {addr}")
+        },
         inner: RwLock::new(inner),
         notifier: (Mutex::new(init_rev), Condvar::new()),
         shutdown: AtomicBool::new(false),
@@ -765,6 +981,8 @@ pub fn start_server(
     let watch_thread = thread::spawn(move || {
         let mut last_map_watermark = init_map_watermark;
         let mut last_c2_stamp = init_c2_stamp;
+        let mut last_map_error = String::new();
+        let mut map_was_missing = false;
         let poll_dur = Duration::from_millis(watch_shared.cfg.poll_ms.max(25));
 
         while !watch_shared.shutdown.load(Ordering::Relaxed) {
@@ -793,15 +1011,31 @@ pub fn start_server(
             // 2. Watch c2scope JSON file mtime/len (deduplicates unchanged entries).
             if let Some(c2_path) = &watch_shared.cfg.c2_json {
                 let st = file_stamp(c2_path);
-                if st != last_c2_stamp {
+                if !st.exists && !last_c2_stamp.exists {
+                    // Missing twice in a row: deleted, and not just being replaced.
+                    let mut g = watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
+                    changed |= g.clear_c2();
+                } else if !st.exists {
                     last_c2_stamp = st;
-                    if c2_path.exists() {
-                        let mut g = watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
-                        if let Ok(n) = g.reload_c2(c2_path) {
-                            if n > 0 {
+                } else if st != last_c2_stamp {
+                    let image_base = watch_shared.read_inner().image_base;
+                    match load_c2(c2_path, image_base) {
+                        Ok(Some(next)) => {
+                            last_c2_stamp = st;
+                            let update = watch_shared.read_inner().compare_c2(next);
+                            if !update.changed.is_empty() || update.removed > 0 {
                                 changed = true;
+                                let mut g =
+                                    watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
+                                let old = g.apply_c2(update);
+                                drop(g);
+                                drop(old);
                             }
                         }
+                        // Its writer still holds it: the old stamp makes the next poll try again.
+                        Ok(None) => {}
+                        // Not valid yet. A finished write changes the stamp again.
+                        Err(_) => last_c2_stamp = st,
                     }
                 }
             }
@@ -809,15 +1043,40 @@ pub fn start_server(
             // 3. Poll MapDb cross-connection watermark directly so WAL updates are detected even
             // when file mtime/len stay constant on Windows or Linux.
             if let Some(map_path) = &watch_shared.cfg.map {
-                if map_path.exists() {
-                    if let Ok(db) = MapDb::open_readonly(map_path) {
-                        let wm = db.change_watermark().ok();
-                        drop(db);
-                        if wm != last_map_watermark {
-                            let mut g = watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
-                            if let Ok(new_wm) = g.reload_map(map_path) {
+                if !map_path.exists() {
+                    // As above: gone twice in a row means deleted.
+                    if map_was_missing {
+                        let mut g = watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
+                        changed |= g.clear_map();
+                        last_map_watermark = None;
+                    }
+                    map_was_missing = true;
+                } else if let Ok(db) = MapDb::open_readonly(map_path) {
+                    map_was_missing = false;
+                    let wm = map_watermark(&db);
+                    if wm != last_map_watermark {
+                        let mut g = watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
+                        let base_before = g.image_base;
+                        match g.reload_map(&db) {
+                            Ok(new_wm) => {
                                 last_map_watermark = new_wm;
+                                last_map_error.clear();
                                 changed = true;
+                                // The c2scope rows depend on the image base: read them again.
+                                if g.image_base != base_before {
+                                    last_c2_stamp = FileStamp {
+                                        exists: true,
+                                        len: u64::MAX,
+                                        modified: None,
+                                    };
+                                }
+                            }
+                            Err(e) => {
+                                if e != last_map_error {
+                                    eprintln!("warning: {e}");
+                                    last_map_error = e;
+                                    changed = true;
+                                }
                             }
                         }
                     }
@@ -871,7 +1130,7 @@ pub fn start_server(
     })
 }
 
-/// Start the server, print the `[LOCAL-ONLY]` URL, and block until process exit.
+/// Start the server, print its URL and whether others can reach it, and block until process exit.
 pub fn run_server_blocking(
     cfg: LiveViewConfig,
     pe_seed: Option<PeViewSeed>,
@@ -879,12 +1138,26 @@ pub fn run_server_blocking(
     let open = cfg.open_browser;
     let server = start_server(cfg, pe_seed)?;
     let url = server.url();
-    println!("[LOCAL-ONLY] CallScope Live View listening on {url}");
+    let ip = server.addr.ip();
+    let label = if ip.is_loopback() {
+        "LOCAL-ONLY"
+    } else {
+        eprintln!(
+            "warning: other computers can open this page, and it has no password. It shows function names and addresses."
+        );
+        "NETWORK"
+    };
+    println!("[{label}] CallScope Live View listening on {url}");
     println!("Press Ctrl+C to stop.");
     let _ = io::stdout().flush();
 
     if open {
-        open_in_browser(&url);
+        // 0.0.0.0 and [::] mean "every address" and cannot be opened themselves.
+        if ip.is_unspecified() {
+            open_in_browser(&format!("http://127.0.0.1:{}", server.addr.port()));
+        } else {
+            open_in_browser(&url);
+        }
     }
 
     while !server.shared.shutdown.load(Ordering::Relaxed) {
@@ -910,34 +1183,134 @@ fn open_in_browser(url: &str) {
     }
 }
 
+enum RequestHead {
+    Complete(String),
+    TooLarge,
+    TimedOut,
+    Closed,
+}
+
+/// Read the request line and headers, with one limit on their size and one on the total time.
+fn read_request_head(stream: &mut TcpStream) -> io::Result<RequestHead> {
+    let deadline = Instant::now() + REQUEST_HEAD_DEADLINE;
+    let mut head: Vec<u8> = Vec::with_capacity(1024);
+    let mut buf = [0u8; 2048];
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(RequestHead::TimedOut);
+        }
+        stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+        let n = match stream.read(&mut buf) {
+            Ok(0) => return Ok(RequestHead::Closed),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                return Ok(RequestHead::TimedOut);
+            }
+            Err(e) => return Err(e),
+        };
+        let from = head.len().saturating_sub(2);
+        head.extend_from_slice(&buf[..n]);
+        let tail = &head[from..];
+        let ended = tail.windows(2).any(|w| w == b"\n\n") || tail.windows(3).any(|w| w == b"\n\r\n");
+        if head.len() > MAX_REQUEST_HEAD_BYTES {
+            return Ok(RequestHead::TooLarge);
+        }
+        if ended {
+            return Ok(RequestHead::Complete(
+                String::from_utf8_lossy(&head).into_owned(),
+            ));
+        }
+    }
+}
+
+/// The host part of a `Host` header, without its port. `None` when it is malformed.
+fn host_without_port(raw: &str) -> Option<&str> {
+    let raw = raw.trim();
+    let (host, port) = if raw.starts_with('[') {
+        let end = raw.find(']')?;
+        (&raw[1..end], &raw[end + 1..])
+    } else {
+        let end = raw.find(':').unwrap_or(raw.len());
+        (&raw[..end], &raw[end..])
+    };
+    let port_ok = port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()));
+    (port_ok && !host.is_empty()).then_some(host)
+}
+
+/// Whether the request was meant for this server.
+///
+/// A web page can point its own domain name at this computer (DNS rebinding) and read the answers,
+/// but the browser then still sends that name. So names are refused, except `localhost` and the
+/// one given with `--bind`. Plain addresses other than loopback need `--allow-lan`.
+fn host_is_allowed(head: &str, cfg: &LiveViewConfig) -> bool {
+    let mut hosts = head
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"))
+        .map(|(_, value)| value);
+    let (Some(raw), None) = (hosts.next(), hosts.next()) else {
+        return false;
+    };
+    let Some(host) = host_without_port(raw) else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case(bare_host(&cfg.bind))
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || cfg.allow_lan)
+}
+
 fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result<()> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
-        return Ok(());
-    }
-    // Drain request headers (capped so malicious clients cannot stall).
-    let mut header_count = 0usize;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-        header_count += 1;
-        if header_count > 128 {
+    let head = match read_request_head(&mut stream)? {
+        RequestHead::Complete(head) => head,
+        RequestHead::Closed => return Ok(()),
+        RequestHead::TimedOut => {
             return write_http_response(
+                &mut stream,
+                "408 Request Timeout",
+                "text/plain; charset=utf-8",
+                b"request took too long",
+            );
+        }
+        RequestHead::TooLarge => {
+            write_http_response(
                 &mut stream,
                 "431 Request Header Fields Too Large",
                 "text/plain; charset=utf-8",
-                b"too many headers",
-            );
+                b"request headers too large",
+            )?;
+            // Closing with unread data would reset the connection before the answer arrives.
+            let _ = stream.shutdown(Shutdown::Write);
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+            let mut sink = [0u8; 4096];
+            for _ in 0..64 {
+                if !matches!(stream.read(&mut sink), Ok(n) if n > 0) {
+                    break;
+                }
+            }
+            return Ok(());
         }
+    };
+    if !host_is_allowed(&head, &shared.cfg) {
+        return write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            b"this address is not served here; open the page by its IP address or as localhost",
+        );
     }
 
+    let request_line = head.lines().next().unwrap_or("");
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
@@ -962,7 +1335,7 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result
                 .read()
                 .map(|g| g.binary_name.clone())
                 .unwrap_or_else(|_| "CallScope Live".to_string());
-            let html = render_live_view_html(None, &title);
+            let html = render_live_view_html_with_badge(None, &title, &shared.badge);
             write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes())
         }
         "/api/overview" => {
@@ -1393,7 +1766,6 @@ fn parse_query(raw: &str) -> HashMap<String, String> {
 mod tests {
     use super::*;
     use db::{append_progress_event, MapConfidence, MapEntityKind, SetNameRequest};
-    use std::io::Read as _;
     use std::sync::atomic::AtomicU64;
 
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1574,5 +1946,475 @@ mod tests {
 
         srv.shutdown();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn overview_of(addr: SocketAddr) -> serde_json::Value {
+        serde_json::from_str(&http_get(addr, "/api/overview").1).unwrap()
+    }
+
+    /// Everything on the page that comes from results: the overview and every function row.
+    /// The revision and the times rows were read are left out.
+    fn page_state(addr: SocketAddr) -> (serde_json::Value, serde_json::Value) {
+        let rows = serde_json::from_str(&http_get(addr, "/api/functions?limit=500").1).unwrap();
+        normalized(overview_of(addr), rows)
+    }
+
+    fn normalized(
+        mut ov: serde_json::Value,
+        mut rows: serde_json::Value,
+    ) -> (serde_json::Value, serde_json::Value) {
+        ov.as_object_mut().unwrap().remove("revision");
+        let mut list = rows["rows"].take();
+        for r in list.as_array_mut().unwrap() {
+            r.as_object_mut().unwrap().remove("updated_at_utc");
+        }
+        (ov, list)
+    }
+
+    fn wait_for(addr: SocketAddr, what: &str, ok: impl Fn(&serde_json::Value) -> bool) {
+        for _ in 0..100 {
+            if ok(&overview_of(addr)) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        panic!("page never showed: {what}; last overview {}", overview_of(addr));
+    }
+
+    fn count(ov: &serde_json::Value, status: &str) -> u64 {
+        ov["status_counts"][status].as_u64().unwrap()
+    }
+
+    fn log(path: &Path, rva: u32, status: FinishStatus) {
+        append_progress_event(path, &ProgressEvent::new(rva, status)).unwrap();
+    }
+
+    fn watch_cfg(prog: &Path, c2: Option<&Path>) -> LiveViewConfig {
+        LiveViewConfig {
+            progress: Some(prog.to_path_buf()),
+            c2_json: c2.map(Path::to_path_buf),
+            port: 0,
+            poll_ms: 25,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_draft_or_failed_tool_does_not_erase_a_match_on_the_page() {
+        let dir = temp_dir("draft");
+        let prog = dir.join("p.jsonl");
+        for rva in 1..=4 {
+            log(&prog, rva, FinishStatus::ByteExact);
+        }
+        let srv = start_server(watch_cfg(&prog, None), None).unwrap();
+        log(&prog, 1, FinishStatus::Decompiled);
+        log(&prog, 2, FinishStatus::Failed);
+        log(&prog, 9, FinishStatus::Failed);
+        wait_for(srv.addr(), "7 events", |ov| ov["total_events"] == 7);
+        let ov = overview_of(srv.addr());
+        assert_eq!((count(&ov, "byte_exact"), count(&ov, "failed")), (4, 1));
+
+        // The failed function was never compared, so it is not a miss.
+        let (_, body) = http_get(srv.addr(), "/api/functions?filter=not_byte_exact");
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(list["total"], 0);
+        assert_eq!(ov["classes"][0]["not_byte_exact"], 0);
+        let (_, body) = http_get(srv.addr(), "/api/safe-summary");
+        let safe: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(safe["byte_exact_rate_pct"], 100.0);
+
+        // The draft is still in the function's history.
+        let (_, body) = http_get(srv.addr(), "/api/function/0x1");
+        let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(detail["status"], "byte_exact");
+        assert_eq!(detail["timeline"].as_array().unwrap().len(), 2);
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_restarted_reset_and_snapshot_pages_agree() {
+        let dir = temp_dir("agree");
+        let prog = dir.join("p.jsonl");
+        let c2 = dir.join("c2.json");
+        let write_c2 = |a: &str, b: &str| {
+            fs::write(
+                &c2,
+                format!(r#"{{"1000":{{"size":16,"status":"{a}"}},"2000":{{"size":32,"status":"{b}"}}}}"#),
+            )
+            .unwrap();
+        };
+        write_c2("no match", "does not build");
+        log(&prog, 0x1000, FinishStatus::NearMiss);
+        log(&prog, 0x2000, FinishStatus::ByteExact);
+        log(&prog, 0x3000, FinishStatus::ByteExact);
+
+        let srv = start_server(watch_cfg(&prog, Some(&c2)), None).unwrap();
+        // Results change in both files while the page is open.
+        write_c2("match", "no match");
+        wait_for(srv.addr(), "new c2 result", |ov| {
+            count(ov, "byte_exact") == 2 && count(ov, "near_miss") == 1
+        });
+        log(&prog, 0x1000, FinishStatus::Decompiled);
+        log(&prog, 0x4000, FinishStatus::NearMiss);
+        wait_for(srv.addr(), "new log row", |ov| ov["total_functions"] == 4);
+        let live = page_state(srv.addr());
+
+        let again = start_server(watch_cfg(&prog, Some(&c2)), None).unwrap();
+        assert_eq!(live, page_state(again.addr()), "after a restart");
+        again.shutdown();
+
+        let html = build_snapshot_html(&watch_cfg(&prog, Some(&c2)), None).unwrap();
+        let (_, rest) = html
+            .split_once("id=\"callscope-snapshot\" type=\"application/json\">")
+            .unwrap();
+        let snap: serde_json::Value =
+            serde_json::from_str(rest.split_once("</script>").unwrap().0).unwrap();
+        let rows = json!({ "rows": snap["functions"] });
+        assert_eq!(live, normalized(snap["overview"].clone(), rows), "in a snapshot");
+
+        // The log is replaced by a shorter one with a single row.
+        fs::write(&prog, "").unwrap();
+        wait_for(srv.addr(), "reset log", |ov| ov["total_functions"] == 2);
+        let reset = page_state(srv.addr());
+        let again = start_server(watch_cfg(&prog, Some(&c2)), None).unwrap();
+        assert_eq!(reset, page_state(again.addr()), "after a log reset");
+        again.shutdown();
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rows_removed_from_the_c2_file_leave_the_page() {
+        let dir = temp_dir("removed");
+        let prog = dir.join("p.jsonl");
+        let c2 = dir.join("c2.json");
+        fs::write(&c2, r#"{"1000":{"status":"match"},"2000":{"status":"match"}}"#).unwrap();
+        let srv = start_server(watch_cfg(&prog, Some(&c2)), None).unwrap();
+        let before = overview_of(srv.addr());
+        assert_eq!(count(&before, "byte_exact"), 2);
+
+        fs::write(&c2, r#"{"1000":{"status":"match"}}"#).unwrap();
+        wait_for(srv.addr(), "one c2 row", |ov| count(ov, "byte_exact") == 1);
+        let after = overview_of(srv.addr());
+        assert_eq!(after["total_functions"], 1);
+        assert!(after["revision"].as_u64() > before["revision"].as_u64(), "no update was sent");
+
+        fs::remove_file(&c2).unwrap();
+        wait_for(srv.addr(), "no c2 rows", |ov| ov["total_functions"] == 0);
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_summary_shows_no_cause_text_from_outside() {
+        let dir = temp_dir("causes");
+        let prog = dir.join("p.jsonl");
+        for (rva, cause) in [
+            (1, "reg_alloc"),
+            (2, "MyClass::Update in SomeGame.exe"),
+            (3, "secretname"),
+        ] {
+            let mut ev = ProgressEvent::new(rva, FinishStatus::NearMiss);
+            ev.diff_cause = Some(cause.to_string());
+            append_progress_event(&prog, &ev).unwrap();
+        }
+        let srv = start_server(watch_cfg(&prog, None), None).unwrap();
+        let (hdr, body) = http_get(srv.addr(), "/api/safe-summary");
+        assert!(hdr.starts_with("HTTP/1.1 200 OK"));
+        let safe: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(safe["by_cause"], json!({ "other": 2, "reg_alloc": 1 }));
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn map_with_builds(path: &Path, builds: &[(&str, char, &str)]) {
+        let mut map = if path.exists() {
+            MapDb::open_or_create(path).unwrap()
+        } else {
+            MapDb::init(path, Some("synthetic")).unwrap()
+        };
+        for (label, sha_char, name) in builds {
+            map.set_name(&SetNameRequest {
+                pe_sha256: sha_char.to_string().repeat(64),
+                build_label: Some(label.to_string()),
+                image_base: 0x1_4000_0000,
+                timestamp: 1,
+                size_of_image: 0x8000,
+                rva: 0x1000,
+                kind: MapEntityKind::Function,
+                name: name.to_string(),
+                signature: None,
+                confidence: MapConfidence::Confirmed,
+                agent_id: "t".to_string(),
+                batch_id: "b".to_string(),
+                evidence_ref: "t".to_string(),
+                force: true,
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn names_are_never_taken_from_a_guessed_build() {
+        let dir = temp_dir("builds");
+        let map = dir.join("m.sqlite3");
+        let cfg = LiveViewConfig {
+            map: Some(map.clone()),
+            port: 0,
+            poll_ms: 25,
+            ..Default::default()
+        };
+        // One build: no doubt. A second one added later does not take over the page.
+        map_with_builds(&map, &[("v1", 'a', "Old::Name")]);
+        let srv = start_server(cfg.clone(), None).unwrap();
+        map_with_builds(&map, &[("v2", 'b', "New::Name")]);
+        map_with_builds(&map, &[("v1", 'a', "Newer::Name")]);
+        let shows = |name: &str| http_get(srv.addr(), "/api/functions").1.contains(name);
+        for _ in 0..100 {
+            if shows("Newer::Name") {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(shows("Newer::Name"), "updates of the shown build must still arrive");
+        assert_eq!(overview_of(srv.addr())["build_label"], "v1");
+        srv.shutdown();
+
+        // Two builds and no program: refuse, and say what to do.
+        let err = start_server(cfg.clone(), None).err().expect("must refuse to guess");
+        assert!(err.contains("--pe"), "{err}");
+        assert!(build_snapshot_html(&cfg, None).is_err());
+
+        // Two builds and a known program: use that one.
+        let seed = PeViewSeed {
+            pe_sha256: Some("a".repeat(64)),
+            ..Default::default()
+        };
+        let srv = start_server(cfg, Some(seed)).unwrap();
+        assert_eq!(overview_of(srv.addr())["build_label"], "v1");
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_of_a_replaced_or_deleted_map_leave_the_page() {
+        let dir = temp_dir("mapswap");
+        let map = dir.join("m.sqlite3");
+        map_with_builds(&map, &[("v1", 'a', "Old::Name")]);
+        let cfg = LiveViewConfig {
+            map: Some(map.clone()),
+            port: 0,
+            poll_ms: 25,
+            ..Default::default()
+        };
+        let srv = start_server(cfg, None).unwrap();
+        let remove_map = || {
+            for suffix in ["", "-wal", "-shm"] {
+                let file = dir.join(format!("m.sqlite3{suffix}"));
+                for _ in 0..200 {
+                    if !file.exists() || fs::remove_file(&file).is_ok() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        assert_eq!(overview_of(srv.addr())["map_counts"]["confirmed"], 1);
+        remove_map();
+        map_with_builds(&map, &[("v2", 'b', "New::Name")]);
+        wait_for(srv.addr(), "the new map", |ov| ov["build_label"] == "v2");
+        let (_, rows) = http_get(srv.addr(), "/api/functions");
+        assert!(rows.contains("New::Name") && !rows.contains("Old::Name"), "{rows}");
+        remove_map();
+        wait_for(srv.addr(), "no names", |ov| ov["total_functions"] == 0);
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_c2_file_that_is_locked_while_written_is_read_afterwards() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = temp_dir("c2lock");
+        let c2 = dir.join("c2.json");
+        fs::write(&c2, r#"{"1000":{"status":"no match"}}"#).unwrap();
+        let srv = start_server(watch_cfg(&dir.join("p.jsonl"), Some(&c2)), None).unwrap();
+        let mut writer = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .share_mode(0)
+            .open(&c2)
+            .unwrap();
+        writer
+            .write_all(br#"{"1000":{"status":"match"},"2000":{"status":"match"}}"#)
+            .unwrap();
+        writer.sync_all().unwrap();
+        thread::sleep(Duration::from_millis(300));
+        drop(writer);
+        wait_for(srv.addr(), "both matches", |ov| count(ov, "byte_exact") == 2);
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_changed_size_in_a_doubled_c2_row_is_seen() {
+        let dir = temp_dir("c2size");
+        let c2 = dir.join("c2.json");
+        let write_c2 = |size: u32| {
+            fs::write(
+                &c2,
+                format!(
+                    r#"[{{"va":"1000","size":{size},"status":"match"}},{{"va":"1000","status":"match"}}]"#
+                ),
+            )
+            .unwrap();
+        };
+        write_c2(10);
+        let srv = start_server(watch_cfg(&dir.join("p.jsonl"), Some(&c2)), None).unwrap();
+        assert_eq!(overview_of(srv.addr())["total_bytes"], 10);
+        write_c2(999);
+        wait_for(srv.addr(), "the new size", |ov| ov["total_bytes"] == 999);
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Send raw bytes and return the status line, or an empty string if nothing came back.
+    fn raw_status(addr: SocketAddr, request: &[u8]) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+        let _ = s.write_all(request);
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[test]
+    fn requests_meant_for_another_site_are_refused() {
+        let dir = temp_dir("host");
+        let srv = start_server(watch_cfg(&dir.join("p.jsonl"), None), None).unwrap();
+        let ask = |headers: &str| {
+            raw_status(
+                srv.addr(),
+                format!("GET /api/overview HTTP/1.1\r\n{headers}\r\n").as_bytes(),
+            )
+        };
+        for good in [
+            "Host: 127.0.0.1:7842\r\n",
+            "host: LOCALHOST\r\n",
+            "Host: [::1]:7842\r\n",
+        ] {
+            assert!(ask(good).contains("200"), "{good:?}: {}", ask(good));
+        }
+        for bad in [
+            "Host: evil.example:7842\r\n",
+            "Host: 127.0.0.1.evil.example\r\n",
+            "Host: localhost.evil.example\r\n",
+            "Host: 192.168.1.20:7842\r\n",
+            "Host: 127.0.0.1:x\r\n",
+            "Host: 127.0.0.1\r\nHost: evil.example\r\n",
+            "Host:\r\n",
+            "Accept: */*\r\n",
+        ] {
+            assert!(ask(bad).contains("403"), "{bad:?}: {}", ask(bad));
+        }
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_public_bind_address_is_refused_by_default() {
+        let dir = temp_dir("bind");
+        let mut cfg = watch_cfg(&dir.join("p.jsonl"), None);
+        cfg.bind = "0.0.0.0".to_string();
+        let err = start_server(cfg, None).err().expect("must be refused");
+        assert!(err.contains("--allow-lan"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_and_slow_requests_are_cut_off() {
+        let dir = temp_dir("limits");
+        let srv = start_server(watch_cfg(&dir.join("p.jsonl"), None), None).unwrap();
+        let addr = srv.addr();
+        let big = format!("GET /{} HTTP/1.1\r\nHost: localhost\r\n\r\n", "a".repeat(40_000));
+        let status = raw_status(addr, big.as_bytes());
+        assert!(status.contains("431"), "{status:?}");
+
+        // A client that keeps sending a little does not get more time.
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        let start = std::time::Instant::now();
+        while start.elapsed() < Duration::from_secs(12) {
+            if slow.write_all(b"X: y\r\n").is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        assert!(start.elapsed() < Duration::from_secs(8), "slow client was never cut off");
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allow_lan_shows_the_real_address_instead_of_local_only() {
+        let dir = temp_dir("lan");
+        let mut cfg = watch_cfg(&dir.join("p.jsonl"), None);
+        cfg.bind = "0.0.0.0".to_string();
+        cfg.allow_lan = true;
+        let srv = start_server(cfg, None).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], srv.addr().port()));
+        let (_, html) = http_get(addr, "/");
+        assert!(!html.contains("LOCAL-ONLY"));
+        assert!(html.contains(&format!("[NETWORK · 0.0.0.0:{}]", srv.addr().port())));
+        let ask = |host: &str| {
+            raw_status(addr, format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+        };
+        assert!(ask("192.168.1.20:7842").contains("200"));
+        assert!(ask("evil.example").contains("403"));
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn earlier_names_do_not_beat_names_from_the_program() {
+        let row = |rva, name: Option<&str>| CacheFunctionCatalogRow {
+            primary_rva: rva,
+            name: name.map(str::to_string),
+            display_name: name.map_or_else(|| format!("sub_{rva:x}"), str::to_string),
+            size_bytes: 16,
+            insn_count: 4,
+            is_thunk: false,
+            has_cold_chunks: false,
+            callers_count: 0,
+            callees_count: 0,
+            provenance: "pdata".to_string(),
+            class_name: None,
+        };
+        let seed = PeViewSeed {
+            binary_name: "x.dll".to_string(),
+            functions: vec![row(1, Some("Program::Name")), row(2, None)],
+            ..Default::default()
+        };
+        let (mut state, _, _) =
+            InnerState::from_sources(&LiveViewConfig::default(), Some(seed)).unwrap();
+        for rva in [1, 2, 3] {
+            let mut named = ProgressEvent::new(rva, FinishStatus::NearMiss);
+            named.name = Some("Logged::Name".to_string());
+            named.size_bytes = Some(99);
+            state.record_event(named);
+            state.record_event(ProgressEvent::new(rva, FinishStatus::ByteExact));
+        }
+        let rows: Vec<_> = state
+            .merged_rows()
+            .into_iter()
+            .map(|r| (r.name, r.size_bytes))
+            .collect();
+        let expected = [("Program::Name", 16), ("Logged::Name", 16), ("Logged::Name", 99)];
+        assert_eq!(rows, expected.map(|(n, s)| (n.to_string(), s)));
     }
 }

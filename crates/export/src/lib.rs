@@ -11,7 +11,7 @@ pub mod safe_summary;
 pub use bundle::{CallMapBundle, ExportFunction, CALLMAP_SCHEMA_V1};
 pub use diagrams::{export_dot, export_mermaid_calls, export_mermaid_rtti, DiagramOptions};
 pub use html::{escape_html, escape_json_for_html, export_html};
-pub use live_view::render_live_view_html;
+pub use live_view::{render_live_view_html, render_live_view_html_with_badge};
 pub use safe_summary::{
     check_clean_room_leaks, export_safe_summary_json, export_safe_summary_markdown,
     SafeAddrLibSummary, SafeClassSummary, SafeContractSummary, SafeHookAuditSummary,

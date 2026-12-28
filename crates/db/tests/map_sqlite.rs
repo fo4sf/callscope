@@ -1087,5 +1087,38 @@ fn map_live_snapshot_and_data_version_reflect_wal_updates() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn map_live_snapshot_lists_functions_only() {
+    let dir = temp_dir("live_snapshot_kinds");
+    let map_path = dir.join("kinds.map.sqlite3");
+    let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let mut db = MapDb::init(&map_path, Some("synthetic")).expect("init map");
+    for (rva, kind, name) in [
+        (0x1000, MapEntityKind::Function, "Actor::Tick"),
+        (0x5000, MapEntityKind::Global, "g_actor_count"),
+        (0x6000, MapEntityKind::Vtable, "Actor::vtable"),
+    ] {
+        db.set_name(&SetNameRequest {
+            pe_sha256: sha.to_string(),
+            build_label: Some("build-1".to_string()),
+            image_base: 0x1_4000_0000,
+            timestamp: 1,
+            size_of_image: 0x10_000,
+            rva,
+            kind,
+            name: name.to_string(),
+            signature: None,
+            confidence: MapConfidence::Confirmed,
+            agent_id: "tester".to_string(),
+            batch_id: "b1".to_string(),
+            evidence_ref: "synthetic".to_string(),
+            force: false,
+        })
+        .expect("set_name");
+    }
+    let snap = db.live_snapshot(Some(sha), 10).unwrap().expect("build exists");
+    let names: Vec<&str> = snap.anchors.iter().map(|a| a.name.as_str()).collect();
+    assert_eq!(names, ["Actor::Tick"]);
 
-
+    let _ = fs::remove_dir_all(&dir);
+}

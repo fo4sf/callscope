@@ -457,6 +457,7 @@ pub struct ViewArgs {
     pub c2_json: Option<PathBuf>,
     pub pe: Option<PathBuf>,
     pub bind: String,
+    pub allow_lan: bool,
     pub port: u16,
     pub poll_ms: u64,
     pub open: bool,
@@ -2713,6 +2714,7 @@ fn parse_view(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
     let mut c2_json = None;
     let mut pe = None;
     let mut bind = "127.0.0.1".to_string();
+    let mut allow_lan = false;
     let mut port = 7842u16;
     let mut poll_ms = 500u64;
     let mut open = false;
@@ -2741,6 +2743,12 @@ fn parse_view(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
                 }
                 "--pe" => pe = Some(PathBuf::from(cur.take_value("--pe", inline)?)),
                 "--bind" => bind = cur.take_value("--bind", inline)?,
+                "--allow-lan" => {
+                    if inline.is_some() {
+                        return Err("`--allow-lan` does not accept a value".to_string());
+                    }
+                    allow_lan = true;
+                }
                 "--port" => {
                     let v = cur.take_value("--port", inline)?;
                     port = v
@@ -2786,6 +2794,7 @@ fn parse_view(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
         c2_json,
         pe,
         bind,
+        allow_lan,
         port,
         poll_ms,
         open,
@@ -3225,12 +3234,17 @@ Options:
   --limit <N>                  Cap displayed rows (summary keeps full counts)"
             .to_string(),
         Some("view") => "\
-callscope view [--db <cache.sqlite3>] [--map <game.map.sqlite3>] [--progress <progress.jsonl>] [--c2-json <file.json>] [--pe <game.exe>] [--bind <ip>] [--port <N>] [--poll-ms <MS>] [--open] [--snapshot-html <out.html>]
+callscope view [--db <cache.sqlite3>] [--map <game.map.sqlite3>] [--progress <progress.jsonl>] [--c2-json <file.json>] [--pe <game.exe>] [--bind <ip>] [--allow-lan] [--port <N>] [--poll-ms <MS>] [--open] [--snapshot-html <out.html>]
 
 Start a local-only loopback HTTP + SSE live progress dashboard showing mapping
 confidence, decompilation completions, and whether each finished function is
 byte-for-byte exact or not. Use --snapshot-html to emit a self-contained offline
 HTML file instead of starting a server.
+
+The page shows three separate numbers: decompiled (functions with source), compared
+(functions actually checked), and byte-exact (share of those compared). A draft or a tool
+failure never replaces a check result. Between --progress and --c2-json, a check beats a
+draft; otherwise the --c2-json file wins.
 
 NOTE (D-PIP-34 Tier A / local-only): Binds to 127.0.0.1 by default. Never expose
 raw RVAs or game names publicly; use the Copy Safe Summary button or /api/safe-summary.
@@ -3240,8 +3254,11 @@ Options:
   --map <game.map.sqlite3>     Watch live WAL updates from a callscope.map.v1 annotation map
   --progress <progress.jsonl>  Tail append-only callscope.progress.v1 JSONL events live
   --c2-json <file.json>        Watch a c2scope JSON result file (x64check / lbench64 / now.json)
-  --pe <game.exe>              Load function catalog directly from a PE32+ (when --db is omitted)
+  --pe <game.exe>              Load function catalog directly from a PE32+; with --db, only
+                               identifies the program so that --map uses the right names
   --bind <ip>                  Bind address (default: 127.0.0.1)
+  --allow-lan                  Allow a --bind address that other computers can reach. The page
+                               has no password: anyone who can reach it can read everything
   --port <N>                   Listen port (default: 7842; pass 0 for ephemeral port)
   --poll-ms <MS>               Poll interval in milliseconds (default: 500)
   --open                       Open the dashboard URL in the default browser
@@ -3256,6 +3273,8 @@ Subcommands:
   log <file.jsonl> <rva> <status> [--name <n>] [--class <c>] [--size N]
       [--matched-bytes N] [--diff-bytes N] [--diff-insns N] [--cause <tag>]
       [--tool <t>] [--agent <a>] [--compiler <c2>] [--elapsed-ms MS] [--note <text>]
+      <rva> is always hexadecimal: 1180 and 0x1180 are the same function.
+      Status `unstarted` takes back the results logged so far for that function.
   import-c2 <c2.json> --out <file.jsonl> --image-base <va> [--compiler <c2>] [--tool <t>]
   summary <file.jsonl> [--json]"
             .to_string(),

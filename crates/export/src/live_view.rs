@@ -10,10 +10,19 @@
 
 use crate::html::{escape_html, escape_json_for_html};
 
-/// Render the self-contained CallScope Live View HTML document.
+/// Render the self-contained CallScope Live View HTML document with the `LOCAL-ONLY` label.
 ///
 /// Contains zero external CDN requests, scripts, stylesheets, or network links.
 pub fn render_live_view_html(initial_snapshot_json: Option<&str>, title: &str) -> String {
+    render_live_view_html_with_badge(initial_snapshot_json, title, "LOCAL-ONLY")
+}
+
+/// Same as [`render_live_view_html`], with a header label that says where the page is served.
+pub fn render_live_view_html_with_badge(
+    initial_snapshot_json: Option<&str>,
+    title: &str,
+    badge: &str,
+) -> String {
     let safe_title = escape_html(title);
     let (mode_attr, embedded_json) = match initial_snapshot_json {
         Some(raw) => ("snapshot", escape_json_for_html(raw)),
@@ -35,7 +44,7 @@ pub fn render_live_view_html(initial_snapshot_json: Option<&str>, title: &str) -
     out.push_str("\">\n");
     out.push_str(LIVE_BODY_START);
     out.push_str(&safe_title);
-    out.push_str(LIVE_BODY_END);
+    out.push_str(&LIVE_BODY_END.replacen("{{BADGE}}", &escape_html(badge), 1));
     if !embedded_json.is_empty() {
         out.push_str("<script id=\"callscope-snapshot\" type=\"application/json\">");
         out.push_str(&embedded_json);
@@ -55,7 +64,7 @@ const LIVE_BODY_START: &str = r###"<header class="topbar">
         <h1 id="hdr-title">"###;
 
 const LIVE_BODY_END: &str = r###"</h1>
-        <span class="badge-local">[LOCAL-ONLY &middot; 127.0.0.1]</span>
+        <span class="badge-local">[{{BADGE}}]</span>
         <span class="live-pill" id="conn-pill"><span class="dot"></span><span id="conn-label">Connecting</span></span>
       </div>
       <div class="subtitle" id="hdr-subtitle">Mapping &amp; decompilation progress &middot; Byte-for-byte tracker</div>
@@ -153,6 +162,7 @@ const LIVE_BODY_END: &str = r###"</h1>
               <th class="num">Byte-Exact</th>
               <th class="num">Not Exact</th>
               <th class="num">Decomp</th>
+              <th class="num">Tool Failed</th>
               <th class="num">Mapped</th>
               <th>Completion</th>
             </tr>
@@ -508,6 +518,17 @@ const LIVE_SCRIPT: &str = r###"(function () {
     clearTimeout(toast._tm);
     toast._tm = setTimeout(() => t.classList.remove("show"), 2600);
   }
+  async function copyText(text) {
+    // Browsers offer the clipboard only on localhost and HTTPS, not on a home-network address.
+    if (navigator.clipboard) { await navigator.clipboard.writeText(text); return; }
+    const box = document.createElement("textarea");
+    box.value = text;
+    document.body.appendChild(box);
+    box.select();
+    const ok = document.execCommand("copy");
+    box.remove();
+    if (!ok) throw new Error("the browser refused");
+  }
   function setConn(kind, text) {
     const pill = el("conn-pill");
     pill.className = "live-pill " + kind;
@@ -515,7 +536,7 @@ const LIVE_SCRIPT: &str = r###"(function () {
   }
   function byteMatchCell(st) {
     if (st === "byte_exact" || st === "byte_exact_asm") return '<span class="bm-yes">YES</span>';
-    if (st === "near_miss" || st === "equiv_nonmatching" || st === "build_error" || st === "failed") return '<span class="bm-no">NO</span>';
+    if (st === "near_miss" || st === "equiv_nonmatching" || st === "build_error") return '<span class="bm-no">NO</span>';
     return '<span class="bm-na">—</span>';
   }
   function statusTag(st) {
@@ -525,7 +546,7 @@ const LIVE_SCRIPT: &str = r###"(function () {
   function matchesFilter(row) {
     const f = state.filter;
     if (f === "byte_exact_any" && row.status !== "byte_exact" && row.status !== "byte_exact_asm") return false;
-    if (f === "not_byte_exact" && !["near_miss", "equiv_nonmatching", "build_error", "failed"].includes(row.status)) return false;
+    if (f === "not_byte_exact" && !["near_miss", "equiv_nonmatching", "build_error"].includes(row.status)) return false;
     if (f === "near_miss" && row.status !== "near_miss") return false;
     if (f === "equiv_nonmatching" && row.status !== "equiv_nonmatching") return false;
     if (f === "decompiled" && row.status !== "decompiled") return false;
@@ -557,11 +578,13 @@ const LIVE_SCRIPT: &str = r###"(function () {
     const total = isBytes ? (ov.total_bytes || 0) : (ov.total_functions || 0);
     const exact = isBytes ? ((ov.status_bytes.byte_exact || 0) + (ov.status_bytes.byte_exact_asm || 0))
                           : ((ov.status_counts.byte_exact || 0) + (ov.status_counts.byte_exact_asm || 0));
-    const nonexact = isBytes ? ((ov.status_bytes.near_miss || 0) + (ov.status_bytes.equiv_nonmatching || 0) + (ov.status_bytes.build_error || 0) + (ov.status_bytes.failed || 0))
-                             : ((ov.status_counts.near_miss || 0) + (ov.status_counts.equiv_nonmatching || 0) + (ov.status_counts.build_error || 0) + (ov.status_counts.failed || 0));
+    const nonexact = isBytes ? ((ov.status_bytes.near_miss || 0) + (ov.status_bytes.equiv_nonmatching || 0) + (ov.status_bytes.build_error || 0))
+                             : ((ov.status_counts.near_miss || 0) + (ov.status_counts.equiv_nonmatching || 0) + (ov.status_counts.build_error || 0));
+    const failed = isBytes ? (ov.status_bytes.failed || 0) : (ov.status_counts.failed || 0);
     const decomp = isBytes ? (ov.status_bytes.decompiled || 0) : (ov.status_counts.decompiled || 0);
     const working = isBytes ? (ov.status_bytes.in_progress || 0) : (ov.status_counts.in_progress || 0);
     const checked = exact + nonexact;
+    const withSource = isBytes ? (ov.with_source_bytes || 0) : (ov.with_source || 0);
     const exactPct = checked > 0 ? ((exact / checked) * 100).toFixed(1) + "%" : "—";
     const mapped = isBytes ? ((ov.map_bytes.confirmed || 0) + (ov.map_bytes.carried_over || 0) + (ov.map_bytes.ai_guess || 0))
                            : ((ov.map_counts.confirmed || 0) + (ov.map_counts.carried_over || 0) + (ov.map_counts.ai_guess || 0));
@@ -577,15 +600,18 @@ const LIVE_SCRIPT: &str = r###"(function () {
 
     el("kpi-grid").innerHTML = [
       ["Total", valFmt(total), isBytes ? fmtNum(ov.total_functions) + " funcs" : fmtBytes(ov.total_bytes), ""],
-      ["Byte-Exact", valFmt(exact), checked > 0 ? exactPct + " of checked" : "0 checked", "color:var(--exact)"],
+      ["Decompiled", valFmt(withSource), pctOf(withSource), "color:var(--decomp)"],
+      ["Compared", valFmt(checked), pctOf(checked), "color:var(--accent)"],
+      ["Byte-Exact", valFmt(exact), checked > 0 ? exactPct + " of compared" : "0 compared", "color:var(--exact)"],
       ["Not Byte-Exact", valFmt(nonexact), pctOf(nonexact), "color:var(--near)"],
-      ["Decompiled Drafts", valFmt(decomp), pctOf(decomp), "color:var(--decomp)"],
+      ["Drafts Not Compared", valFmt(decomp), pctOf(decomp), "color:var(--decomp)"],
+      ["Tool Failed", valFmt(failed), pctOf(failed), "color:var(--fail)"],
       ["In Progress", valFmt(working), pctOf(working), "color:var(--working)"],
       ["Mapped Names", valFmt(mapped), pctOf(mapped) + ` (${fmtNum(ov.map_counts.confirmed || 0)} confirmed)`, "color:var(--accent)"]
     ].map(([l, v, s, st]) => `<div class="kpi"><div class="kpi-label">${esc(l)}</div><div class="kpi-val" style="${st}">${esc(v)}</div><div class="kpi-sub">${esc(s)}</div></div>`).join("");
 
     const dSrc = isBytes ? ov.status_bytes : ov.status_counts;
-    el("meta-decomp-bar").textContent = `${valFmt(exact + nonexact + decomp)} finished · ${exactPct} exact rate`;
+    el("meta-decomp-bar").textContent = `${valFmt(withSource)} decompiled · ${valFmt(checked)} compared · ${exactPct} exact`;
     el("bar-decomp").innerHTML = STATUS_META.map(([k, l, c]) => {
       const v = dSrc[k] || 0;
       if (!v || !total) return "";
@@ -628,6 +654,7 @@ const LIVE_SCRIPT: &str = r###"(function () {
         <td class="num bm-yes">${fmtNum(ex)}</td>
         <td class="num bm-no">${fmtNum(ne)}</td>
         <td class="num">${fmtNum(dc)}</td>
+        <td class="num">${fmtNum(c.failed || 0)}</td>
         <td class="num">${fmtNum(c.mapped || 0)}</td>
         <td><div class="mini-bar">
           <div style="width:${(ex/t*100).toFixed(1)}%;background:var(--exact)"></div>
@@ -635,7 +662,7 @@ const LIVE_SCRIPT: &str = r###"(function () {
           <div style="width:${(dc/t*100).toFixed(1)}%;background:var(--decomp)"></div>
         </div></td>
       </tr>`;
-    }).join("") : '<tr><td colspan="7" class="empty">No class metadata yet.</td></tr>';
+    }).join("") : '<tr><td colspan="8" class="empty">No class metadata yet.</td></tr>';
     el("tbody-classes").querySelectorAll("tr[data-cls]").forEach(tr => {
       tr.onclick = () => {
         state.classFilter = state.classFilter === tr.dataset.cls ? "" : tr.dataset.cls;
@@ -966,14 +993,27 @@ const LIVE_SCRIPT: &str = r###"(function () {
       let text = "";
       if (MODE === "snapshot" && state.overview) {
         const ov = state.overview;
-        text = `# CallScope Progress Summary\n- Functions: ${ov.total_functions}\n- Byte-exact: ${(ov.status_counts.byte_exact||0)+(ov.status_counts.byte_exact_asm||0)}\n- Near miss: ${ov.status_counts.near_miss||0}\n- Equiv (non-matching): ${ov.status_counts.equiv_nonmatching||0}\n- Decompiled: ${ov.status_counts.decompiled||0}\n- Failed/Build error: ${(ov.status_counts.failed||0)+(ov.status_counts.build_error||0)}`;
+        const n = k => ov.status_counts[k] || 0;
+        const exact = n("byte_exact") + n("byte_exact_asm");
+        const compared = exact + n("near_miss") + n("equiv_nonmatching") + n("build_error");
+        const pct = (a, b) => (b ? (a / b) * 100 : 0).toFixed(1) + "%";
+        text = [
+          "# CallScope Progress Summary",
+          `- Functions: ${ov.total_functions}`,
+          `- With source: ${ov.with_source || 0} (${pct(ov.with_source || 0, ov.total_functions)} of functions)`,
+          `- Compared: ${compared} (${pct(compared, ov.total_functions)} of functions)`,
+          `- Byte-exact: ${exact} (${pct(exact, compared)} of compared)`,
+          `- Not byte-exact: ${compared - exact} (near miss: ${n("near_miss")}, equiv non-matching: ${n("equiv_nonmatching")}, build error: ${n("build_error")})`,
+          `- Drafts not compared: ${n("decompiled")}`,
+          `- Tool failed: ${n("failed")}`
+        ].join("\n");
       } else {
         const r = await fetch("/api/safe-summary");
         if (!r.ok) throw new Error("HTTP " + r.status);
         const data = await r.json();
         text = data.markdown || JSON.stringify(data, null, 2);
       }
-      await navigator.clipboard.writeText(text);
+      await copyText(text);
       toast("Clean-room summary copied");
     } catch (e) {
       toast("Copy failed: " + e.message);

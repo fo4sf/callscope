@@ -1000,6 +1000,8 @@ pub fn write_cache_db_direct(
     let rtti_summary_json = canonical_json_string(&serde_json::to_value(&rtti_summary)?);
     let image_base = pe.image_base;
     let image_base_hex = format!("0x{image_base:x}");
+    // Lets `view --map` pick the names that belong to this exact program.
+    let pe_sha256 = pe.sha256_hex();
 
     let mut counts = CacheTableCounts::default();
     let mut rows_since_check = 0usize;
@@ -1017,6 +1019,7 @@ pub fn write_cache_db_direct(
                 ("image_base", &image_base.to_string()),
                 ("image_base_hex", &image_base_hex),
                 ("source_bundle", "direct"),
+                ("pe_sha256", &pe_sha256),
                 ("pe_summary_json", &pe_summary_json),
                 ("graph_summary_json", &graph_summary_json),
                 ("rtti_summary_json", &rtti_summary_json),

@@ -2927,8 +2927,8 @@ fn milestone_1b_map_carry_over_overlay_and_dump() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn milestone_2a_native_dump_c_and_both() {
+/// Whether the native decompiler worker was built. Panics when it is required but missing.
+fn native_worker_is_built() -> bool {
     let required = std::env::var("CALLSCOPE_REQUIRE_NATIVE_DECOMP").as_deref() == Ok("1");
     let worker_exe = if cfg!(windows) {
         "callscope-decomp.exe"
@@ -2954,7 +2954,15 @@ fn milestone_2a_native_dump_c_and_both() {
                 wb_dir.display()
             );
         }
-        eprintln!("[cli_e2e] skipping milestone_2a native dump test (worker not built)");
+        eprintln!("[cli_e2e] skipping native dump test (worker not built)");
+        return false;
+    }
+    true
+}
+
+#[test]
+fn milestone_2a_native_dump_c_and_both() {
+    if !native_worker_is_built() {
         return;
     }
 
@@ -4484,3 +4492,66 @@ fn live_view_server_streams_live_updates_e2e() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn dump_c_reports_an_unwritable_progress_log() {
+    if !native_worker_is_built() {
+        return;
+    }
+    let dir = temp_dir("dump_log_error");
+    let v1 = fixture("fixture_v1.dll");
+    let v1_s = v1.to_str().unwrap();
+    let dump = |log: &str| {
+        run_cli(["dump", v1_s, "entry_alpha", "--mode", "c", "--progress-log", log])
+    };
+
+    let good = dir.join("log.jsonl");
+    assert_ok(&dump(good.to_str().unwrap()), "dump with a good log");
+    let row: Value = serde_json::from_str(fs::read_to_string(&good).unwrap().trim()).unwrap();
+    assert_eq!(row["status"].as_str(), Some("decompiled"));
+
+    // A folder cannot be opened as a log: stop before any work.
+    let out = dump(dir.to_str().unwrap());
+    assert!(!out.status.success(), "an unwritable log must fail the run");
+    assert!(out.stdout.is_empty());
+
+    // The disk fills up during the run: keep the output, but fail.
+    if cfg!(target_os = "linux") {
+        let out = dump("/dev/full");
+        assert!(!out.status.success(), "a lost log row must fail the run");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("entry_alpha"));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("progress log"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn view_uses_names_of_the_program_the_database_was_made_from() {
+    let dir = temp_dir("view_builds");
+    let (v1, v2) = (fixture("fixture_v1.dll"), fixture("fixture_v2.dll"));
+    let (v1_s, v2_s) = (v1.to_str().unwrap(), v2.to_str().unwrap());
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (db, map, snap) = (path("v1.sqlite3"), path("m.sqlite3"), path("s.html"));
+
+    assert_ok(&run_cli(["export", v1_s, "--sqlite", &db]), "export v1");
+    assert_ok(&run_cli(["map", "init", "--map", &map]), "map init");
+    for (pe, name) in [(v1_s, "OldBuildName"), (v2_s, "NewBuildName")] {
+        let args = [
+            "map", "set-name", pe, "0x1000", name, "--map", &map, "--confidence", "confirmed",
+            "--agent", "t", "--batch", "b", "--evidence", "t",
+        ];
+        assert_ok(&run_cli(args), "map set-name");
+    }
+
+    // The newest build in the map is v2, but the database was made from v1.
+    let view = ["view", "--db", &db, "--map", &map, "--snapshot-html", &snap];
+    assert_ok(&run_cli(view), "view --db --map");
+    let html = fs::read_to_string(&snap).unwrap();
+    assert!(html.contains("OldBuildName") && !html.contains("NewBuildName"));
+
+    // A program that does not belong to the database is refused.
+    assert!(!run_cli(view.iter().copied().chain(["--pe", v2_s])).status.success());
+    assert_ok(&run_cli(view.iter().copied().chain(["--pe", v1_s])), "view --db --pe");
+
+    let _ = fs::remove_dir_all(&dir);
+}

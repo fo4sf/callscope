@@ -15,10 +15,10 @@ use addrlib::{
     PluginScanReport, ScanOptions,
 };
 use db::{
-    append_progress_event, import_c2scope_json, ingest_bundle_json, read_all_progress_events,
-    summarize_progress, write_cache_db_direct, AddNoteRequest, CacheDb, CacheEdgeBrief,
+    append_progress_event, import_c2scope_json, ingest_bundle_json, parse_u64_addr,
+    read_all_progress_events, summarize_progress, write_cache_db_direct, AddNoteRequest, CacheDb, CacheEdgeBrief,
     CacheFunctionCatalogRow, CarryOverRequest, CarryOverSummary, DbError, FinishStatus,
-    MapConfidence, MapDb, MapEntityKind, ProgressEvent, RosettaSeedRequest, RosettaSeedSummary,
+    MapConfidence, MapDb, MapEntityKind, ProgressEvent, ProgressLogWriter, RosettaSeedRequest, RosettaSeedSummary,
     SetNameRequest,
 };
 use decomp::{
@@ -8262,6 +8262,10 @@ fn cmd_dump(
 
     if mode == "asm" {
         let mut functions = Vec::with_capacity(target_rvas.len());
+        let mut log = match &args.progress_log {
+            Some(path) => Some(ProgressLogWriter::open(path)?),
+            None => None,
+        };
         for &rva in &target_rvas {
             let t0 = std::time::Instant::now();
             let mut dis = disassemble_function(
@@ -8275,14 +8279,14 @@ fn cmd_dump(
             .map_err(|e: DumpError| CommandError::Message(e.to_string()))?;
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             dis.notes = collect_notes(dis.primary_rva)?;
-            if let Some(log_path) = &args.progress_log {
+            if let Some(log) = &mut log {
                 let mut ev = ProgressEvent::new(dis.primary_rva, FinishStatus::Decompiled);
                 ev.name = Some(dis.name.clone());
                 ev.size_bytes = ctx.graph.func(dis.primary_rva).map(|gf| gf.size_bytes);
                 ev.tool = Some("callscope-disasm".to_string());
                 ev.elapsed_ms = Some(elapsed_ms);
                 ev.note = Some("disassembled (asm mode)".to_string());
-                append_progress_event(log_path, &ev)?;
+                log.append(&ev)?;
             }
             functions.push(dis);
         }
@@ -8314,51 +8318,26 @@ fn cmd_dump(
     pool_cfg.adaptive_timeout = !args.fixed_timeout;
     pool_cfg.recycle_after = args.recycle_after;
     pool_cfg.force_packed = args.force_packed;
-    if let Some(log_path) = &args.progress_log {
-        let log_path = log_path.clone();
-        let sizes: std::sync::Arc<HashMap<u32, u32>> = std::sync::Arc::new(
-            ctx.graph
-                .functions
-                .iter()
-                .map(|gf| (gf.primary_rva, gf.size_bytes))
-                .collect(),
-        );
-        let write_lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+    // Open the log before any worker starts, so that an unwritable path stops the run at once.
+    let log_sink = match &args.progress_log {
+        Some(path) => Some(std::sync::Arc::new(ProgressLogSink::new(
+            ProgressLogWriter::open(path)?,
+        ))),
+        None => None,
+    };
+    if let Some(sink) = &log_sink {
+        let sink = std::sync::Arc::clone(sink);
+        let sizes: HashMap<u32, u32> = ctx
+            .graph
+            .functions
+            .iter()
+            .map(|gf| (gf.primary_rva, gf.size_bytes))
+            .collect();
         pool_cfg.on_function_done = Some(std::sync::Arc::new(move |df: &DecompiledFunction| {
-            let (status, cause, note) = match df.status {
-                DecompStatus::Ok => (FinishStatus::Decompiled, None, df.signature.clone()),
-                DecompStatus::DedupedIcf { canonical_rva } => (
-                    FinishStatus::Decompiled,
-                    Some("icf_dedup".to_string()),
-                    Some(format!("ICF twin of 0x{canonical_rva:x}")),
-                ),
-                DecompStatus::TimedOut => (
-                    FinishStatus::Failed,
-                    Some("timeout".to_string()),
-                    df.error.clone(),
-                ),
-                DecompStatus::Crashed => (
-                    FinishStatus::Failed,
-                    Some("crashed".to_string()),
-                    df.error.clone(),
-                ),
-                DecompStatus::Error => (
-                    FinishStatus::Failed,
-                    Some("decomp_error".to_string()),
-                    df.error.clone(),
-                ),
-            };
-            let mut ev = ProgressEvent::new(df.primary_rva, status);
-            ev.name = Some(df.name.clone());
-            ev.size_bytes = sizes.get(&df.primary_rva).copied();
-            ev.diff_cause = cause;
-            ev.tool = Some("callscope-dump".to_string());
-            ev.agent = df.worker_pid.map(|pid| format!("worker-{pid}"));
-            ev.elapsed_ms = Some(df.elapsed_ms);
-            ev.note = note;
-            if let Ok(_g) = write_lock.lock() {
-                let _ = append_progress_event(&log_path, &ev);
-            }
+            sink.append(&decomp_progress_event(
+                df,
+                sizes.get(&df.primary_rva).copied(),
+            ));
         }));
     }
 
@@ -8373,6 +8352,13 @@ fn cmd_dump(
         Some(guard),
     )
     .map_err(map_decomp_err)?;
+
+    // The decompiled output is still printed when the log could not be written, but the run fails.
+    let log_error = log_sink.as_ref().and_then(|s| s.first_error());
+    if let Some(e) = &log_error {
+        eprintln!("error: some results are missing from the progress log: {e}");
+    }
+    let finish = |output: String| CommandOutcome::with_code(output, u8::from(log_error.is_some()));
 
     let discovered_candidates = if args.discover {
         Some(filter_discovered_functions(
@@ -8394,7 +8380,7 @@ fn cmd_dump(
                 functions: decompiled,
                 discovered_candidates,
             };
-            return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+            return Ok(finish(to_pretty_json(&payload)?));
         }
         let mut out = String::new();
         for (i, f) in decompiled.iter().enumerate() {
@@ -8424,7 +8410,7 @@ fn cmd_dump(
                 let _ = writeln!(out, "//   {} ({})", c.rva_hex, c.first_insn);
             }
         }
-        return Ok(CommandOutcome::ok(out));
+        return Ok(finish(out));
     }
 
     // `mode == "both"`
@@ -8456,7 +8442,7 @@ fn cmd_dump(
             functions: entries,
             discovered_candidates,
         };
-        return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+        return Ok(finish(to_pretty_json(&payload)?));
     }
 
     let mut out = String::new();
@@ -8492,7 +8478,7 @@ fn cmd_dump(
             let _ = writeln!(out, "//   {} ({})", c.rva_hex, c.first_insn);
         }
     }
-    Ok(CommandOutcome::ok(out))
+    Ok(finish(out))
 }
 
 // ============================================================================
@@ -9454,6 +9440,69 @@ fn cmd_papyrus(
     Ok(CommandOutcome::ok(out))
 }
 
+/// Progress log used by `dump --mode c|both`. Workers append from several threads, and cannot
+/// return an error themselves, so the first one is kept for the end of the run.
+struct ProgressLogSink {
+    state: std::sync::Mutex<(ProgressLogWriter, Option<String>)>,
+}
+
+impl ProgressLogSink {
+    fn new(writer: ProgressLogWriter) -> Self {
+        Self {
+            state: std::sync::Mutex::new((writer, None)),
+        }
+    }
+
+    fn append(&self, ev: &ProgressEvent) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (writer, first_error) = &mut *state;
+        if let Err(e) = writer.append(ev) {
+            first_error.get_or_insert_with(|| e.to_string());
+        }
+    }
+
+    fn first_error(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
+    }
+}
+
+/// Describe one finished decompiler job as a progress row.
+fn decomp_progress_event(df: &DecompiledFunction, size_bytes: Option<u32>) -> ProgressEvent {
+    let (status, cause, note) = match df.status {
+        DecompStatus::Ok => (FinishStatus::Decompiled, None, df.signature.clone()),
+        DecompStatus::DedupedIcf { canonical_rva } if df.c_code.is_some() => (
+            FinishStatus::Decompiled,
+            Some("icf_dedup"),
+            Some(format!("ICF twin of 0x{canonical_rva:x}")),
+        ),
+        // The original of this group of identical functions failed, so there is no code here either.
+        DecompStatus::DedupedIcf { canonical_rva } => (
+            FinishStatus::Failed,
+            Some("icf_source_failed"),
+            Some(format!(
+                "ICF twin of 0x{canonical_rva:x}, which failed: {}",
+                df.error.as_deref().unwrap_or("no code was produced")
+            )),
+        ),
+        DecompStatus::TimedOut => (FinishStatus::Failed, Some("timeout"), df.error.clone()),
+        DecompStatus::Crashed => (FinishStatus::Failed, Some("crashed"), df.error.clone()),
+        DecompStatus::Error => (FinishStatus::Failed, Some("decomp_error"), df.error.clone()),
+    };
+    let mut ev = ProgressEvent::new(df.primary_rva, status);
+    ev.name = Some(df.name.clone());
+    ev.size_bytes = size_bytes;
+    ev.diff_cause = cause.map(ToOwned::to_owned);
+    ev.tool = Some("callscope-dump".to_string());
+    ev.agent = df.worker_pid.map(|pid| format!("worker-{pid}"));
+    ev.elapsed_ms = Some(df.elapsed_ms);
+    ev.note = note;
+    ev
+}
+
 fn build_pe_view_seed(
     pe_path: &Path,
     global: &GlobalOpts,
@@ -9561,13 +9610,20 @@ fn cmd_view(
     global: &GlobalOpts,
     guard: &MemoryGuard,
 ) -> Result<CommandOutcome, CommandError> {
+    // With `--db`, the function list comes from the database and `--pe` only says which program it is.
+    let pe_sha256 = match (&args.db, &args.pe) {
+        (Some(_), Some(pe_path)) => Some(read_pe_build_meta(pe_path, None)?.sha256),
+        _ => None,
+    };
     let cfg = LiveViewConfig {
         db: args.db.clone(),
         map: args.map.clone(),
         progress: args.progress.clone(),
         c2_json: args.c2_json.clone(),
         pe: args.pe.clone(),
+        pe_sha256,
         bind: args.bind.clone(),
+        allow_lan: args.allow_lan,
         port: args.port,
         poll_ms: args.poll_ms,
         open_browser: args.open,
@@ -9628,7 +9684,9 @@ fn cmd_progress(
             elapsed_ms,
             note,
         } => {
-            let parsed_rva = parse_u32_auto(rva, "<rva>")?;
+            // Hexadecimal with or without `0x`, like `dump`, the log file and `import-c2`.
+            let parsed_rva = u32::try_from(parse_u64_addr(rva, true)?)
+                .map_err(|_| format!("`<rva>` {rva} does not fit in 32 bits"))?;
             let parsed_status = FinishStatus::parse(status)?;
             let mut ev = ProgressEvent::new(parsed_rva, parsed_status);
             ev.name = name.clone();
@@ -9674,8 +9732,9 @@ fn cmd_progress(
                 compiler.as_deref(),
                 tool.as_deref(),
             )?;
+            let mut log = ProgressLogWriter::open(out_file)?;
             for ev in &events {
-                append_progress_event(out_file, ev)?;
+                log.append(ev)?;
             }
             let summary = summarize_progress(&events);
             if global.json {
@@ -9697,8 +9756,15 @@ fn cmd_progress(
             )))
         }
         ProgressArgs::Summary { file } => {
-            let events = read_all_progress_events(file)?;
-            let summary = summarize_progress(&events);
+            let (events, skipped_lines) = read_all_progress_events(file)?;
+            if events.is_empty() && skipped_lines > 0 {
+                return Err(CommandError::Message(format!(
+                    "`{}` is not a readable progress log: none of its {skipped_lines} lines could be used",
+                    file.display()
+                )));
+            }
+            let mut summary = summarize_progress(&events);
+            summary.skipped_lines = skipped_lines;
             if global.json {
                 return Ok(CommandOutcome::ok(to_pretty_json(&summary)?));
             }
@@ -9706,10 +9772,27 @@ fn cmd_progress(
             write_section(&mut out, "Progress Summary");
             write_kv(&mut out, "File", file.display().to_string());
             write_kv(&mut out, "Total Events", summary.total_events.to_string());
+            if skipped_lines > 0 {
+                write_kv(
+                    &mut out,
+                    "Skipped Lines",
+                    format!("{skipped_lines} (unreadable, not counted below)"),
+                );
+            }
             write_kv(
                 &mut out,
                 "Tracked Functions",
                 summary.tracked_functions.to_string(),
+            );
+            write_kv(
+                &mut out,
+                "Decompiled",
+                format!("{} ({:.1}% of tracked)", summary.with_source, summary.drafted_pct),
+            );
+            write_kv(
+                &mut out,
+                "Compared",
+                format!("{} ({:.1}% of tracked)", summary.match_checked, summary.compared_pct),
             );
             write_kv(
                 &mut out,
@@ -9724,20 +9807,20 @@ fn cmd_progress(
                 &mut out,
                 "Not Byte-Exact",
                 format!(
-                    "{} (near={} equiv={} build={} failed={})",
+                    "{} (near={} equiv={} build={})",
                     summary.not_byte_exact,
                     summary.near_miss,
                     summary.equiv_nonmatching,
-                    summary.build_error,
-                    summary.failed
+                    summary.build_error
                 ),
             );
             write_kv(
                 &mut out,
-                "Exact Rate (checked)",
+                "Exact Rate (compared)",
                 format!("{:.1}%", summary.byte_exact_rate_pct),
             );
-            write_kv(&mut out, "Decompiled Drafts", summary.decompiled.to_string());
+            write_kv(&mut out, "Drafts Not Compared", summary.decompiled.to_string());
+            write_kv(&mut out, "Tool Failed", summary.failed.to_string());
             write_kv(&mut out, "In Progress", summary.in_progress.to_string());
             Ok(CommandOutcome::ok(out))
         }
@@ -9761,5 +9844,103 @@ mod tests {
         assert_eq!(parse_strategy_str("inline_14b").unwrap(), StrategyKind::InlineDetour14B);
         assert_eq!(parse_strategy_str("iat").unwrap(), StrategyKind::IatHook);
         assert!(parse_strategy_str("bogus").is_err());
+    }
+
+    fn temp_file(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("callscope_cmd_{}_{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("log.jsonl")
+    }
+
+    fn run_args(args: &[&str]) -> Result<CommandOutcome, CommandError> {
+        let crate::args::CliAction::Run { global, command } =
+            crate::args::parse_args(args.iter().copied()).unwrap()
+        else {
+            panic!("expected a command");
+        };
+        execute(*command, &global, &MemoryGuard::from_spec(pe64::MemoryLimitSpec::Auto, Some(1)))
+    }
+
+    #[test]
+    fn progress_log_reads_bare_addresses_as_hex() {
+        let path = temp_file("hex");
+        let p = path.to_str().unwrap();
+        for rva in ["1180", "0x1180", "1a"] {
+            assert!(run_args(&["progress", "log", p, rva, "byte_exact"]).is_ok());
+        }
+        assert!(run_args(&["progress", "log", p, "0x100000000", "byte_exact"]).is_err());
+        let text = fs::read_to_string(&path).unwrap();
+        let rvas: Vec<u64> = text
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["rva"].as_u64().unwrap())
+            .collect();
+        assert_eq!(rvas, [0x1180, 0x1180, 0x1a]);
+    }
+
+    #[test]
+    fn progress_summary_counts_unreadable_lines_instead_of_stopping() {
+        let path = temp_file("bad");
+        let p = path.to_str().unwrap();
+        fs::write(&path, "{\"rva\":\"0x10\",\"status\":\"byte_exact\"}\n{broken\nnot json\n").unwrap();
+        let json = run_args(&["progress", "summary", p, "--json"]).expect("summary").output;
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!((v["byte_exact"].as_u64(), v["skipped_lines"].as_u64()), (Some(1), Some(2)));
+        let text = run_args(&["progress", "summary", p]).expect("summary").output;
+        assert!(text.contains("Skipped Lines"), "{text}");
+        fs::write(&path, "not a log\nat all\n").unwrap();
+        assert!(run_args(&["progress", "summary", p]).is_err(), "nothing was readable");
+    }
+
+    fn finished(status: DecompStatus, c_code: Option<&str>) -> DecompiledFunction {
+        DecompiledFunction {
+            primary_rva: 0x2000,
+            primary_rva_hex: "0x2000".to_string(),
+            va: 0x1_4000_2000,
+            va_hex: "0x140002000".to_string(),
+            name: "sub_2000".to_string(),
+            status,
+            c_code: c_code.map(ToOwned::to_owned),
+            signature: None,
+            param_count: None,
+            discovered_callees: Vec::new(),
+            switch_tables: Vec::new(),
+            warnings: Vec::new(),
+            elapsed_ms: 1,
+            deduped_from_rva: None,
+            worker_pid: None,
+            error: c_code.is_none().then(|| "timed out after 5 s".to_string()),
+        }
+    }
+
+    #[test]
+    fn copies_of_a_failed_function_are_logged_as_failed() {
+        let twin = DecompStatus::DedupedIcf { canonical_rva: 0x1000 };
+        let ok = decomp_progress_event(&finished(twin.clone(), Some("int f();")), Some(8));
+        assert_eq!(ok.status, FinishStatus::Decompiled);
+        assert_eq!(ok.diff_cause.as_deref(), Some("icf_dedup"));
+
+        let failed = decomp_progress_event(&finished(twin, None), Some(8));
+        assert_eq!(failed.status, FinishStatus::Failed);
+        assert_eq!(failed.diff_cause.as_deref(), Some("icf_source_failed"));
+        let note = failed.note.unwrap();
+        assert!(note.contains("0x1000") && note.contains("timed out"), "{note}");
+    }
+
+    #[test]
+    fn progress_log_sink_reports_write_errors() {
+        let path = temp_file("sink");
+        let dir = path.parent().unwrap();
+        assert!(ProgressLogWriter::open(dir).is_err(), "a folder is not a log");
+
+        let sink = ProgressLogSink::new(ProgressLogWriter::open(&path).expect("open"));
+        sink.append(&ProgressEvent::new(1, FinishStatus::Decompiled));
+        assert!(sink.first_error().is_none());
+
+        // A file that can only be read stands in for a disk that fills up.
+        let read_only = fs::File::open(&path).unwrap();
+        let sink = ProgressLogSink::new(ProgressLogWriter::from_file(&path, read_only));
+        sink.append(&ProgressEvent::new(2, FinishStatus::Decompiled));
+        assert!(sink.first_error().is_some());
     }
 }

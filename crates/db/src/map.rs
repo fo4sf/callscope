@@ -2010,6 +2010,16 @@ impl MapDb {
         Ok(wm)
     }
 
+    /// Hashes and registration times of all builds. Tells two map files apart that happen to have
+    /// the same watermark.
+    pub fn builds_identity(&self) -> Result<Vec<(String, String)>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT pe_sha256, created_at_utc FROM builds ORDER BY build_id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Look up an entity detail by `(build_id, rva)` anchor, returning `None` if absent.
     pub fn show_by_build_anchor(
         &self,
@@ -2030,7 +2040,8 @@ impl MapDb {
         }
     }
 
-    /// Read active anchors, claims, note counts, and recent claim history for live-view polling.
+    /// Read active function anchors, claims, note counts, and recent claim history for live-view
+    /// polling. Named globals, vtables and classes are left out: they are not functions.
     ///
     /// Matches `pe_sha256` when provided; otherwise selects the most recently registered build.
     pub fn live_snapshot(
@@ -2084,6 +2095,7 @@ impl MapDb {
                     (SELECT COUNT(*) FROM notes n WHERE n.entity_id = a.entity_id AND n.status = 'active') AS note_count
              FROM build_anchors a
              JOIN entity_claims c ON c.entity_id = a.entity_id
+             JOIN entities e ON e.entity_id = a.entity_id AND e.kind = 'function'
              WHERE a.build_id = ? AND a.status = 'active' AND c.status = 'active'
              ORDER BY a.rva",
         )?;
