@@ -122,6 +122,9 @@ struct ClassRow {
     byte_exact_asm: usize,
     not_byte_exact: usize,
     decompiled: usize,
+    disassembled: usize,
+    with_disassembly: usize,
+    with_c_output: usize,
     failed: usize,
     in_progress: usize,
     mapped: usize,
@@ -147,6 +150,8 @@ struct MergedFunctionRow {
     map_note_count: usize,
     status: FinishStatus,
     has_source: bool,
+    has_disassembly: bool,
+    has_c_output: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     byte_match: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -179,6 +184,10 @@ struct OverviewPayload {
     status_bytes: BTreeMap<String, u64>,
     with_source: usize,
     with_source_bytes: u64,
+    with_disassembly: usize,
+    with_disassembly_bytes: u64,
+    with_c_output: usize,
+    with_c_output_bytes: u64,
     map_counts: BTreeMap<String, usize>,
     map_bytes: BTreeMap<String, u64>,
     classes: Vec<ClassRow>,
@@ -852,7 +861,10 @@ impl InnerState {
         } else {
             [c2_fp, log_fp]
         };
+        // A winning check does not erase output recorded by a draft or the other input.
         let has_source = known.iter().flatten().any(|k| k.has_source);
+        let has_disassembly = known.iter().flatten().any(|k| k.has_disassembly);
+        let has_c_output = known.iter().flatten().any(|k| k.has_c_output);
         let mut known = known.iter().flatten();
 
         let name = map
@@ -894,6 +906,8 @@ impl InnerState {
             map_note_count: map.map(|m| m.note_count).unwrap_or(0),
             status,
             has_source,
+            has_disassembly,
+            has_c_output,
             byte_match: status.byte_match(),
             diff_bytes: ev.and_then(|e| e.diff_bytes),
             diff_insns: ev.and_then(|e| e.diff_insns),
@@ -938,6 +952,10 @@ impl InnerState {
         let mut total_bytes = 0u64;
         let mut with_source = 0usize;
         let mut with_source_bytes = 0u64;
+        let mut with_disassembly = 0usize;
+        let mut with_disassembly_bytes = 0u64;
+        let mut with_c_output = 0usize;
+        let mut with_c_output_bytes = 0u64;
 
         for st in [
             "byte_exact",
@@ -945,6 +963,7 @@ impl InnerState {
             "equiv_nonmatching",
             "near_miss",
             "decompiled",
+            "disassembled",
             "in_progress",
             "build_error",
             "failed",
@@ -992,6 +1011,16 @@ impl InnerState {
             });
             cr.total += 1;
             cr.total_bytes += sz;
+            if r.has_disassembly {
+                cr.with_disassembly += 1;
+                with_disassembly += 1;
+                with_disassembly_bytes += sz;
+            }
+            if r.has_c_output {
+                cr.with_c_output += 1;
+                with_c_output += 1;
+                with_c_output_bytes += sz;
+            }
             if r.map_confidence.is_some() {
                 cr.mapped += 1;
             }
@@ -1002,6 +1031,7 @@ impl InnerState {
                 | FinishStatus::EquivNonmatching
                 | FinishStatus::BuildError => cr.not_byte_exact += 1,
                 FinishStatus::Decompiled => cr.decompiled += 1,
+                FinishStatus::Disassembled => cr.disassembled += 1,
                 FinishStatus::Failed => cr.failed += 1,
                 FinishStatus::InProgress => cr.in_progress += 1,
                 FinishStatus::Unstarted => {}
@@ -1011,7 +1041,12 @@ impl InnerState {
         let mut classes: Vec<ClassRow> = class_map.into_values().collect();
         classes.sort_by(|a, b| {
             let done = |c: &ClassRow| {
-                c.byte_exact + c.byte_exact_asm + c.not_byte_exact + c.decompiled + c.failed
+                c.byte_exact
+                    + c.byte_exact_asm
+                    + c.not_byte_exact
+                    + c.decompiled
+                    + c.disassembled
+                    + c.failed
             };
             done(b)
                 .cmp(&done(a))
@@ -1036,6 +1071,10 @@ impl InnerState {
             status_bytes,
             with_source,
             with_source_bytes,
+            with_disassembly,
+            with_disassembly_bytes,
+            with_c_output,
+            with_c_output_bytes,
             map_counts,
             map_bytes,
             classes,
@@ -1061,6 +1100,7 @@ impl InnerState {
             .copied()
             .unwrap_or(0);
         let decomp = ov.status_counts.get("decompiled").copied().unwrap_or(0);
+        let disassembled = ov.status_counts.get("disassembled").copied().unwrap_or(0);
         let working = ov.status_counts.get("in_progress").copied().unwrap_or(0);
         let build_err = ov.status_counts.get("build_error").copied().unwrap_or(0);
         let failed = ov.status_counts.get("failed").copied().unwrap_or(0);
@@ -1092,10 +1132,13 @@ impl InnerState {
              - Tracked functions: {}\n\
              - Total code bytes: {}\n\
              - With source: {} ({:.1}% of functions)\n\
+             - With assembly output: {} ({} code bytes)\n\
+             - With C output: {} ({} code bytes)\n\
              - Compared: {} ({:.1}% of functions)\n\
              - Byte-exact: {} ({:.1}% of compared; with asm/goto: {})\n\
              - Not byte-exact: {} (near miss: {}, equiv non-matching: {}, build error: {})\n\
              - Drafts not compared: {}\n\
+             - Current assembly results: {}\n\
              - Tool failed: {}\n\
              - In progress: {}\n\
              - Unstarted: {}\n\
@@ -1104,6 +1147,10 @@ impl InnerState {
             format_u64_commas(ov.total_bytes),
             with_source,
             drafted_pct,
+            ov.with_disassembly,
+            format_u64_commas(ov.with_disassembly_bytes),
+            ov.with_c_output,
+            format_u64_commas(ov.with_c_output_bytes),
             checked,
             compared_pct,
             exact,
@@ -1114,6 +1161,7 @@ impl InnerState {
             equiv,
             build_err,
             decomp,
+            disassembled,
             failed,
             working,
             unstarted,
@@ -1137,6 +1185,11 @@ impl InnerState {
             "failed": failed,
             "with_source": with_source,
             "with_source_pct": drafted_pct,
+            "with_disassembly": ov.with_disassembly,
+            "with_disassembly_bytes": ov.with_disassembly_bytes,
+            "with_c_output": ov.with_c_output,
+            "with_c_output_bytes": ov.with_c_output_bytes,
+            "current_assembly": disassembled,
             "compared": checked,
             "compared_pct": compared_pct,
             "byte_exact_rate_pct": exact_rate_pct,
@@ -1275,6 +1328,8 @@ pub fn build_snapshot_html(
         for row in all_rows {
             let untouched_unstarted = row.status == FinishStatus::Unstarted
                 && !row.has_source
+                && !row.has_disassembly
+                && !row.has_c_output
                 && row.map_confidence.is_none()
                 && row.map_note_count == 0;
             if untouched_unstarted {
@@ -2134,6 +2189,9 @@ fn handle_api_functions(shared: &SharedServer, query: &HashMap<String, String>) 
             "near_miss" => r.status == FinishStatus::NearMiss,
             "equiv_nonmatching" => r.status == FinishStatus::EquivNonmatching,
             "decompiled" => r.status == FinishStatus::Decompiled,
+            "disassembled" => r.status == FinishStatus::Disassembled,
+            "asm_output" => r.has_disassembly,
+            "c_output" => r.has_c_output,
             "in_progress" => r.status == FinishStatus::InProgress,
             "failed" => r.status == FinishStatus::Failed,
             "build_error" => r.status == FinishStatus::BuildError,
@@ -2279,6 +2337,9 @@ fn handle_api_function_detail(shared: &SharedServer, rva: u32) -> (&'static str,
         "map_agent": row.map_agent,
         "map_history_count": map_history_len,
         "status": row.status,
+        "has_source": row.has_source,
+        "has_disassembly": row.has_disassembly,
+        "has_c_output": row.has_c_output,
         "byte_match": row.byte_match,
         "diff_bytes": row.diff_bytes,
         "diff_insns": row.diff_insns,
@@ -2821,6 +2882,86 @@ mod tests {
         assert_eq!(count(&snap["overview"], "byte_exact"), 1);
         let rows = json!({ "rows": snap["functions"] });
         assert_eq!(live, normalized(snap["overview"].clone(), rows));
+    }
+
+    #[test]
+    fn output_evidence_survives_a_winning_check_in_live_filters_and_snapshots() {
+        let dir = temp_dir("output_evidence");
+        let prog = dir.join("p.jsonl");
+        let c2 = dir.join("c2.json");
+        log(&prog, 0x1000, FinishStatus::Decompiled);
+        let mut asm = ProgressEvent::new(0x2000, FinishStatus::Disassembled);
+        asm.size_bytes = Some(32);
+        append_progress_event(&prog, &asm).unwrap();
+        log(&prog, 0x4000, FinishStatus::ByteExactAsm);
+        fs::write(
+            &c2,
+            r#"{"3000":{"size":48,"status":"match"},"5000":{"verdict":"agrees"}}"#,
+        )
+        .unwrap();
+        let cfg = watch_cfg(&prog, Some(&c2));
+        let srv = start_server(cfg.clone(), None).unwrap();
+        let addr = srv.addr();
+        let before = overview_of(addr);
+        // Neither generic drafts nor a check tagged asm/goto prove a dump was produced.
+        assert_eq!(before["with_c_output"], 0);
+        assert_eq!(before["with_disassembly"], 1);
+        assert_eq!(before["with_source"], 4);
+
+        let mut both = ProgressEvent::new(0x3000, FinishStatus::Decompiled);
+        both.asm_output = true;
+        both.c_output = true;
+        append_progress_event(&prog, &both).unwrap();
+        wait_for(addr, "output under the winning c2 result", |ov| ov["with_c_output"] == 1);
+        let get = |path: &str| -> serde_json::Value {
+            serde_json::from_str(&http_get(addr, path).1).unwrap()
+        };
+        let filtered = |filter: &str| {
+            let page = get(&format!("/api/functions?filter={filter}"));
+            page["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["rva"].as_u64().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(filtered("decompiled"), [0x1000, 0x5000]);
+        assert_eq!(filtered("st_disassembled"), [0x2000]);
+        assert_eq!(filtered("disassembled"), [0x2000]);
+        assert_eq!(filtered("asm_output"), [0x2000, 0x3000]);
+        assert_eq!(filtered("c_output"), [0x3000]);
+        let detail = get("/api/function/0x3000");
+        assert_eq!(detail["status"], "byte_exact");
+        assert_eq!(detail["has_disassembly"], true);
+        assert_eq!(detail["has_c_output"], true);
+
+        let safe = get("/api/safe-summary");
+        let live = page_state(addr);
+        srv.shutdown();
+        for summary in [&live.0, &safe] {
+            assert_eq!(summary["with_disassembly"], 2);
+            assert_eq!(summary["with_disassembly_bytes"], 80);
+            assert_eq!(summary["with_c_output"], 1);
+            assert_eq!(summary["with_c_output_bytes"], 48);
+            assert_eq!(summary["with_source"], 4);
+        }
+        assert_eq!(safe["compared"], 2);
+        assert_eq!(safe["byte_exact"], 2);
+        assert_eq!(safe["current_assembly"], 1);
+        assert_eq!(live.0["classes"][0]["disassembled"], 1);
+        assert_eq!(live.0["classes"][0]["with_disassembly"], 2);
+        assert_eq!(live.0["classes"][0]["with_c_output"], 1);
+
+        let html = build_snapshot_html(&cfg, None).unwrap();
+        let (_, rest) = html
+            .split_once("id=\"callscope-snapshot\" type=\"application/json\">")
+            .unwrap();
+        let snap: serde_json::Value =
+            serde_json::from_str(rest.split_once("</script>").unwrap().0).unwrap();
+        assert_eq!(snap["safe_summary_md"], safe["markdown"]);
+        let rows = json!({ "rows": snap["functions"] });
+        assert_eq!(live, normalized(snap["overview"].clone(), rows));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

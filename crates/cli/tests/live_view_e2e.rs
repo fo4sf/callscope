@@ -61,6 +61,47 @@ fn assert_json_ok(out: &Output, label: &str) -> Value {
         .unwrap_or_else(|e| panic!("{label} returned invalid JSON: {e}\n{text}"))
 }
 
+// The MSVC linker can discard the static C printer registration even when
+// the worker starts and prints a version. Exercise it on the CLI's own PE.
+#[cfg(windows)]
+#[test]
+fn windows_native_worker_emits_c_and_assembly() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/worker-build");
+    let Some(worker) = [dir.join("Release/callscope-decomp.exe"), dir.join("callscope-decomp.exe")]
+        .into_iter()
+        .find(|p| p.is_file())
+    else {
+        assert_ne!(std::env::var("CALLSCOPE_REQUIRE_NATIVE_DECOMP").as_deref(), Ok("1"));
+        eprintln!("native worker not built, skipping Windows worker test");
+        return;
+    };
+    let out = temp_dir("native_output");
+    let log = out.join("progress.jsonl");
+    let sleigh = dir.join("sleigh");
+    let result = assert_json_ok(
+        &run_cli([
+            "dump", bin(), "--all", "--limit", "3", "--mode", "both", "--workers", "1",
+            "--worker", worker.to_str().unwrap(), "--sleigh-dir", sleigh.to_str().unwrap(),
+            "--progress-log", log.to_str().unwrap(), "--json",
+        ]),
+        "Windows native C printer",
+    );
+    let rows = result["functions"].as_array().unwrap();
+    let produced = rows.iter().filter(|r| {
+        r["decomp"]["c_code"].as_str().is_some_and(|c| !c.trim().is_empty())
+    }).count();
+    assert!(produced > 0);
+    let counts = assert_json_ok(
+        &run_cli(["progress", "summary", log.to_str().unwrap(), "--json"]),
+        "combined progress",
+    );
+    assert_eq!(counts["total_events"], rows.len());
+    assert_eq!(counts["with_c_output"], produced);
+    assert_eq!(counts["with_disassembly"], rows.len());
+    assert_eq!(counts["match_checked"], 0);
+    let _ = fs::remove_dir_all(out);
+}
+
 fn http_raw(addr: SocketAddr, req: &[u8]) -> String {
     let mut s = TcpStream::connect(addr).expect("connect to live server");
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();

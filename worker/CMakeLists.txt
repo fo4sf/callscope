@@ -254,6 +254,9 @@ if(MSVC)
     set_property(TARGET callscope-decomp PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
     target_compile_options(callscope-decomp PRIVATE /EHsc /O2 /W3)
     target_compile_definitions(callscope-decomp PRIVATE NOMINMAX)
+    # MSVC can satisfy the PrintC dynamic_cast with RTTI alone, dropping
+    # printc.obj and its static language registration from the archive.
+    target_link_options(callscope-decomp PRIVATE "/WHOLEARCHIVE:$<TARGET_FILE:ghidra_decomp_core>")
     target_link_libraries(callscope-decomp PRIVATE psapi)
 else()
     target_compile_options(callscope-decomp PRIVATE -O2 -Wall -Wextra -Wno-sign-compare)

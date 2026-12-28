@@ -2961,6 +2961,53 @@ fn native_worker_is_built() -> bool {
 }
 
 #[test]
+fn native_dump_reuses_scoped_functions_with_the_same_basename() {
+    if !native_worker_is_built() {
+        return;
+    }
+
+    let manifest = load_manifest();
+    let alpha = manifest_rva(&manifest, "v1", "exports", "entry_alpha");
+    let gamma = manifest_rva(&manifest, "v1", "exports", "leaf_gamma");
+    let symbols = temp_dir("scoped_dump").join("symbols.json");
+    let overlay = serde_json::json!({
+        (format!("0x{alpha:x}")): "Demo::Update",
+        (format!("0x{gamma:x}")): "Other::Update",
+    });
+    fs::write(&symbols, overlay.to_string()).unwrap();
+
+    // One worker registers both names before decompiling either target.
+    let out = run_cli([
+        "dump",
+        fixture("fixture_v1.dll").to_str().unwrap(),
+        "Demo::Update",
+        "Other::Update",
+        "--symbols",
+        symbols.to_str().unwrap(),
+        "--mode",
+        "c",
+        "--workers",
+        "1",
+        "--json",
+    ]);
+    let dump = assert_json_ok(&out, "dump scoped symbols");
+    assert_eq!(dump["summary"]["succeeded"], 2);
+    // A successful dump can still carry an overlap warning in the emitted C.
+    for stream in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("overlaps object"));
+    }
+    let functions = dump["functions"].as_array().unwrap();
+    for (rva, name) in [(alpha, "Demo::Update"), (gamma, "Other::Update")] {
+        let f = functions.iter().find(|f| f["primary_rva"] == rva).unwrap();
+        assert_eq!(f["name"], name);
+        let code = f["c_code"].as_str().expect("native C output");
+        let (declaration, body) = code.split_once('{').expect("function definition");
+        assert!(declaration.contains("Update"));
+        assert!(!body.trim_end().trim_end_matches('}').trim().is_empty());
+    }
+}
+
+#[test]
 fn milestone_2a_native_dump_c_and_both() {
     if !native_worker_is_built() {
         return;
@@ -4202,7 +4249,8 @@ fn live_view_progress_dump_and_snapshot_e2e() {
     assert!(
         dump_rows
             .iter()
-            .all(|r| r["status"].as_str() == Some("decompiled")
+            .all(|r| r["status"].as_str() == Some("disassembled")
+                && r["asm_output"] == true && r["c_output"] != true
                 && r["schema"].as_str() == Some("callscope.progress.v1")),
         "unexpected dump progress rows: {dump_rows:?}"
     );
@@ -4560,6 +4608,18 @@ fn dump_c_reports_an_unwritable_progress_log() {
     assert_ok(&dump(good.to_str().unwrap()), "dump with a good log");
     let row: Value = serde_json::from_str(fs::read_to_string(&good).unwrap().trim()).unwrap();
     assert_eq!(row["status"].as_str(), Some("decompiled"));
+    assert_eq!(row["c_output"], true);
+    assert_ne!(row["asm_output"], true);
+
+    let both = dir.join("both.jsonl");
+    assert_ok(
+        &run_cli(["dump", v1_s, "entry_alpha", "--mode", "both", "--progress-log", both.to_str().unwrap()]),
+        "combined dump",
+    );
+    let row: Value = serde_json::from_str(fs::read_to_string(both).unwrap().trim()).unwrap();
+    assert_eq!(row["asm_output"], true);
+    assert_eq!(row["c_output"], true);
+    assert!(row["byte_match"].is_null());
 
     // A folder cannot be opened as a log: stop before any work.
     let out = dump(dir.to_str().unwrap());

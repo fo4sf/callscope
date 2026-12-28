@@ -445,6 +445,12 @@ Actions:
 - `import-c2 <c2.json> --out <file.jsonl> --image-base <va> [--compiler <c2>] [--tool <t>]` — Import `c2scope` verification JSON (`x64check.py`, `lbench64.py`, or `liftprogress.py` `now.json`).
 - `summary <file.jsonl> [--json]` — Print folded counts and rates using the same precedence rule as `callscope view`.
 
+**Reading output coverage.** `dump --mode asm` records `disassembled` when it emits instructions. A successful C job must return nonempty code to set `c_output`. In `--mode both`, the worker finishes the C batch before the CLI logs one combined event per disassembly. A failed C job can still have `asm_output`. The output flags record production, not semantic correctness or a byte comparison.
+
+`with_disassembly` and `with_c_output` count distinct functions with that evidence since reset. A function can count in both. The corresponding `_bytes` fields sum known function sizes once per category, including when a dump was truncated. They do not measure the length of the text produced. The current status and the latest comparison result remain separate from these totals. A check can explicitly report output flags. A verdict by itself supplies neither.
+
+Older `decompiled` events from `callscope-disasm` are read as assembly without rewriting the log. Generic drafts, including older C jobs without an explicit output flag, remain drafts of unknown output type. Rebuild older snapshots from the ledger to display the new fields. Older readers may skip the new `disassembled` status.
+
 ```bash
 callscope progress log out/progress.jsonl 0x1000 byte_exact --name "MyClass::Update" --diff-insns 0
 callscope progress import-c2 lbench64.json --out out/progress.jsonl --image-base 0x140000000 --compiler 19.29
@@ -456,9 +462,9 @@ Flags: `[--db <cache.sqlite3>] [--map <game.map.sqlite3>] [--progress <progress.
 
 Serves a pure-Rust, zero-dependency loopback HTTP + SSE dashboard (bound to `127.0.0.1:7842` by default, rejecting cross-site `Host` headers against DNS rebinding; non-loopback `--bind` requires explicit `--allow-lan` and switches the header badge to `[NETWORK · <addr>]`) or writes a self-contained offline HTML snapshot via `--snapshot-html` (omitting untouched `unstarted` rows by default to keep large snapshots compact; pass `--snapshot-include-unstarted` to embed every catalog row).
 
-- **Three separate rates:** displays **Decompiled** (functions with source / total), **Compared** (byte-match checked functions / total), and **Byte-Exact** (byte-exact / compared), keeping tool failures (`failed`) out of "Not Byte-Exact".
+- **Output and verification:** filter by **ASM output** or **C output** to inspect overlapping coverage. **With source** includes generic drafts and check results. **Compared** counts checked functions and **Byte-Exact** is the share of those checks that matched. A tool failure alone is unverified.
 - **Which result wins (shared across `progress summary`, live view, restart, log reset, and snapshots):**
-  1. A draft or tool event (`decompiled`, `in_progress`, `failed`) never replaces a verification result (`byte_exact`, `byte_exact_asm`, `near_miss`, `equiv_nonmatching`, `build_error`).
+  1. A draft or tool event (`disassembled`, `decompiled`, `in_progress`, `failed`) never replaces a verification result (`byte_exact`, `byte_exact_asm`, `near_miss`, `equiv_nonmatching`, `build_error`).
   2. Within one source, the latest verification result wins; `unstarted` retracts results logged so far for that function.
   3. Between `--progress` and `--c2-json`, a verification result beats a draft and a draft beats `unstarted`; otherwise `--c2-json` wins because it represents the checker's current state without per-row timestamps.
 
