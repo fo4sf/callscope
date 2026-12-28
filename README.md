@@ -463,7 +463,9 @@ Serves a pure-Rust, zero-dependency loopback HTTP + SSE dashboard (bound to `127
   3. Between `--progress` and `--c2-json`, a verification result beats a draft and a draft beats `unstarted`; otherwise `--c2-json` wins because it represents the checker's current state without per-row timestamps.
 
 ```bash
-# Start live dashboard (binds 127.0.0.1:7842 only)
+# Start live dashboard (binds 127.0.0.1:7842 only).
+# On Windows, double-clicking callscope.exe does this for the progress.jsonl next to it, and
+# dropping files onto it (.jsonl, .json, a callscope database or map, the program) shows those.
 callscope view --db out/game.sqlite3 --map out/game.map.sqlite3 --progress out/progress.jsonl --c2-json lbench64.json --open
 
 # Emit a standalone offline HTML snapshot

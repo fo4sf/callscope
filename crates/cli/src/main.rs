@@ -5,6 +5,7 @@
 mod args;
 mod commands;
 mod format;
+mod launch;
 mod server;
 
 use std::env;
@@ -81,8 +82,16 @@ fn resolve_runtime_guard(global: &args::GlobalOpts) -> Result<MemoryGuard, Strin
     Ok(MemoryGuard::from_options(spec, disk_spec, threads, low_ram))
 }
 
-fn run() -> Result<ExitCode, CommandError> {
-    let action = parse_args(env::args().skip(1)).map_err(CommandError::Message)?;
+fn run(from_explorer: bool) -> Result<ExitCode, CommandError> {
+    let mut args: Vec<String> = env::args().skip(1).collect();
+    if from_explorer {
+        let page = launch::page_command(&args, &launch::exe_dir()).map_err(CommandError::Message)?;
+        if let Some(cmd) = page {
+            println!("Opening the live page in your browser. Closing this window stops the page.");
+            args = cmd;
+        }
+    }
+    let action = parse_args(args).map_err(CommandError::Message)?;
     match action {
         CliAction::Help(topic) => {
             println!("{}", format_help(topic.as_deref()));
@@ -129,7 +138,16 @@ fn run() -> Result<ExitCode, CommandError> {
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let from_explorer = launch::started_from_explorer();
+    let code = report(run(from_explorer));
+    if from_explorer {
+        launch::wait_for_enter();
+    }
+    code
+}
+
+fn report(result: Result<ExitCode, CommandError>) -> ExitCode {
+    match result {
         Ok(code) => code,
         Err(CommandError::Message(msg)) => {
             eprintln!("error: {msg}");

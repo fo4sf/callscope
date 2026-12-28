@@ -3301,6 +3301,8 @@ callscope {version} — Win64 PE32+ call-graph, RTTI, hook-audit, relocation, un
 
 USAGE:
   callscope [global options] <subcommand> [args...]
+  On Windows, double-click callscope.exe to open the live page for the progress.jsonl next to
+  it, or drop files onto it (.jsonl, .json, a callscope database or map, the program).
 
 GLOBAL OPTIONS:
   --symbols <file>           Load symbol overlay (JSON/JSONL/CSV/TSV/c2builds; repeatable)
