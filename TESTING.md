@@ -30,6 +30,7 @@ When testing `v0.1.10`, specifically verify these fixes, performance improvement
 | **Bracketed disambiguation & tighter `InlinedIntoCallers`** | Added `post_wave3_bracketed_exact_tiebreaker` for unique masked-code matches inside small address-ordered brackets between matched neighbors. Skipped `InlinedIntoCallers` when a strong standalone candidate (`>= 0.85`) exists, filtered `absorbed_constants` to IDF weight `>= 2.0`, and tightened no-growth inlining acceptance. | Separated identical twins between matched anchors relocate cleanly while side-by-side twins stay `Ambiguous`; functions still present standalone are not falsely flagged `InlinedIntoCallers`. |
 | **PR submission prompts & author credit** | Strengthened AI-agent contributor prompts in `README.md` and `TESTING.md` to explicitly run `gh pr create` instead of stopping at a fork push, and credited `mauselol` for PR #2 and `improve/vcall-accuracy-and-speed`. | All Rust workspace tests, Clippy, and Python `scripts/test_scripts.py` tests pass; release binary reports `callscope 0.1.10`. |
 | **Post-`v0.1.10` SQLite, map, native decompiler & Rosetta (unreleased)** | Added `export --sqlite`, `callscope db`, version-portable WAL `callscope map` + `reloc --carry-over`, `callscope dump --mode asm\|c\|both` backed by native C++ `callscope-decomp` (`Ghidra_12.2_build`, zero Java/Python/GPL), Ghidra-C D-PIP-34 leak rules, and cross-game `callscope rosetta`. | Build `worker/` with CMake (`cmake -S worker -B target/worker-build -DCMAKE_BUILD_TYPE=Release && cmake --build target/worker-build`), run `CALLSCOPE_REQUIRE_NATIVE_DECOMP=1 cargo test --workspace`, and test `dump --mode c` + `rosetta` on your own builds (never post raw dumps). |
+| **Post-`v0.1.10` Live Progress View & Ledger (`view`, `progress`, `dump --progress-log`)** | Added pure-Rust loopback HTTP+SSE live progress dashboard (`callscope view`, `--allow-lan`, `--snapshot-html`, `--snapshot-include-unstarted`), append-only `callscope.progress.v1` JSONL ledger & `c2scope` importer (`callscope progress log\|import-c2\|summary`), `dump --progress-log`, 3 separate rates (decompiled / compared / byte-exact), "which result wins" precedence across live/snapshot/restart, DNS-rebinding `Host` checks, D-PIP-34 `/api/safe-summary` + snapshot `Copy Safe Summary`, and fixture-free Windows E2E (`live_view_e2e`). | Run `cargo test --workspace --lib --bins` + `cargo test -p callscope --test live_view_e2e` on Windows (or full `cargo test --workspace` on Linux); verify live SSE updates, snapshot offline sorting/filtering, `[OFFLINE SNAPSHOT]` / `[LOCAL-ONLY]` / `[NETWORK]` badges, and zero leaks from **Copy Safe Summary** / `/api/safe-summary`. |
 
 ---
 
@@ -65,7 +66,7 @@ cargo build --release --bin callscope
 ./target/release/callscope --help
 ```
 
-*(If running on Windows without `clang`/`ld`, substitute `cargo test --workspace --lib` for step 2 and skip step 1.)*
+*(If running on Windows without `clang`/`ld`, skip step 1 and substitute `cargo test --workspace --lib --bins`, `cargo test -p decomp --test pool_mock`, and `cargo test -p callscope --test live_view_e2e` for step 2.)*
 
 ---
 
@@ -209,7 +210,7 @@ Steps:
    - Do NOT commit any game binaries, crash dumps, exported bundles/reports, raw hex addresses/RVAs, byte patterns, or local paths (e.g. `C:\Users\...`).
    - Do NOT bump the crate version in `Cargo.toml` (maintainers cut release tags after merging).
 3. Run verification and fix any warnings:
-   - `cargo test --workspace` (or `cargo test --workspace --lib` on Windows without clang/ld)
+   - `cargo test --workspace` (or `cargo test --workspace --lib --bins`, `cargo test -p decomp --test pool_mock`, and `cargo test -p callscope --test live_view_e2e` on Windows without clang/ld)
    - `cargo clippy --workspace --all-targets -- -D warnings`
    - `python -m unittest discover -s scripts -v`
 4. Fork `fo4sf/callscope` to your GitHub account (e.g. `gh repo fork fo4sf/callscope --remote=true`) and push your branch to your fork.

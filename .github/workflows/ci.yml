@@ -46,16 +46,32 @@ jobs:
       - name: Run Rust workspace tests (requiring native worker)
         env:
           CALLSCOPE_REQUIRE_NATIVE_DECOMP: "1"
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
       - name: Run Clippy with -D warnings
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Verify embedded live-view JS syntax
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, subprocess, tempfile
+          src = pathlib.Path("crates/export/src/live_view.rs").read_text(encoding="utf-8")
+          m = re.search(r'const LIVE_SCRIPT: &str = r###"(.*?)"###;', src, re.S)
+          assert m, "LIVE_SCRIPT block not found"
+          with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+              tf.write(m.group(1))
+              js_path = pathlib.Path(tf.name)
+          try:
+              subprocess.run(["node", "--check", str(js_path)], check=True)
+          finally:
+              js_path.unlink(missing_ok=True)
+          PY
 
       - name: Run Python companion script tests
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
 
       - name: Build release binary
-        run: cargo build --release --bin callscope
+        run: cargo build --release --locked --bin callscope
 
       - name: Smoke test release binary and native decompiler
         run: |
@@ -92,65 +108,95 @@ jobs:
           cmake --build target/worker-build --config Release --parallel
           .\target\worker-build\Release\callscope-decomp.exe --version
 
-      - name: Verify zero MSVC dynamic runtime imports on callscope-decomp.exe
+      - name: Run Rust workspace unit tests, bins, pool_mock & live_view_e2e
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $check = '
-          import struct, sys
-          data = open(sys.argv[1], "rb").read()
-          pe = struct.unpack_from("<I", data, 0x3c)[0]
-          nsect = struct.unpack_from("<H", data, pe + 6)[0]
-          optsz = struct.unpack_from("<H", data, pe + 20)[0]
-          opt = pe + 24
-          imp_rva, imp_sz = struct.unpack_from("<II", data, opt + 120)
-          sects = [struct.unpack_from("<8sIIII", data, opt + optsz + i * 40) for i in range(nsect)]
-          def rva2off(r):
-              for _, vs, va, rs, rp in sects:
-                  if va <= r < va + max(vs, rs):
-                      return rp + (r - va)
-              raise ValueError(f"unmapped rva {hex(r)}")
-          dlls = []
-          if imp_rva and imp_sz:
-              off = rva2off(imp_rva)
-              while True:
-                  orig, ts, fwd, name_rva, ft = struct.unpack_from("<5I", data, off)
-                  if name_rva == 0:
-                      break
-                  noff = rva2off(name_rva)
-                  end = data.index(b"\0", noff)
-                  dlls.append(data[noff:end].decode("ascii", "replace"))
-                  off += 20
-          print(sys.argv[1], "imported DLLs:", dlls)
-          bad = [
-              d for d in dlls
-              if any(tok in d.lower() for tok in ("vcruntime", "msvcp", "concrt", "vcomp"))
-          ]
-          if bad:
-              sys.exit(f"ERROR: unexpected MSVC runtime dynamic import(s) in {sys.argv[1]}: {bad}")
-          '
-          python -c $check target\worker-build\Release\callscope-decomp.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Run Rust workspace unit tests and pool_mock
-        run: |
-          cargo test --workspace --lib
-          cargo test -p decomp --test pool_mock
+          cargo test --locked --workspace --lib --bins
+          cargo test --locked -p decomp --test pool_mock
+          cargo test --locked -p callscope --test live_view_e2e
 
       - name: Run Clippy with -D warnings
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Verify embedded live-view JS syntax
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          @'
+          import pathlib, re, subprocess, tempfile
+          src = pathlib.Path("crates/export/src/live_view.rs").read_text(encoding="utf-8")
+          m = re.search(r'const LIVE_SCRIPT: &str = r###"(.*?)"###;', src, re.S)
+          assert m, "LIVE_SCRIPT block not found"
+          with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+              tf.write(m.group(1))
+              js_path = pathlib.Path(tf.name)
+          try:
+              subprocess.run(["node", "--check", str(js_path)], check=True)
+          finally:
+              js_path.unlink(missing_ok=True)
+          '@ | python -
 
       - name: Run Python companion script tests
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $env:PYTHONDONTWRITEBYTECODE = "1"
           python -m unittest scripts/test_scripts.py -v
 
-      - name: Build release binary
-        run: cargo build --release --bin callscope
+      - name: Build release binary (static CRT — no VCRUNTIME140.dll dependency)
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release --locked --target x86_64-pc-windows-msvc --bin callscope
 
-      - name: Smoke test release binary
+      - name: Smoke test & verify zero MSVC dynamic runtime imports on BOTH executables
         shell: pwsh
         run: |
-          .\target\release\callscope.exe --version
-          .\target\release\callscope.exe --help | Out-Null
+          $PSNativeCommandUseErrorActionPreference = $true
+          $exe = "target\x86_64-pc-windows-msvc\release\callscope.exe"
+          $worker = "target\worker-build\Release\callscope-decomp.exe"
+          & $exe --version
+          & $exe --help | Out-Null
+          & $worker --version
+          $check = '
+          import struct, sys
+          for path in sys.argv[1:]:
+              data = open(path, "rb").read()
+              pe = struct.unpack_from("<I", data, 0x3c)[0]
+              nsect = struct.unpack_from("<H", data, pe + 6)[0]
+              optsz = struct.unpack_from("<H", data, pe + 20)[0]
+              opt = pe + 24
+              imp_rva, imp_sz = struct.unpack_from("<II", data, opt + 120)
+              sects = [struct.unpack_from("<8sIIII", data, opt + optsz + i * 40) for i in range(nsect)]
+              def rva2off(r):
+                  for _, vs, va, rs, rp in sects:
+                      if va <= r < va + max(vs, rs):
+                          return rp + (r - va)
+                  raise ValueError(f"unmapped rva {hex(r)}")
+              dlls = []
+              if imp_rva and imp_sz:
+                  off = rva2off(imp_rva)
+                  while True:
+                      orig, ts, fwd, name_rva, ft = struct.unpack_from("<5I", data, off)
+                      if name_rva == 0:
+                          break
+                      noff = rva2off(name_rva)
+                      end = data.index(b"\0", noff)
+                      dlls.append(data[noff:end].decode("ascii", "replace"))
+                      off += 20
+              print(path, "imported DLLs:", dlls)
+              bad = [
+                  d for d in dlls
+                  if any(tok in d.lower() for tok in ("vcruntime", "msvcp", "concrt", "vcomp"))
+              ]
+              if bad:
+                  sys.exit(f"ERROR: unexpected MSVC runtime dynamic import(s) in {path}: {bad}")
+          '
+          python -c $check $exe $worker
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
