@@ -1,5 +1,5 @@
 //! Multi-worker decompilation pool with timeouts, crash recovery, recycling,
-//! exact-ICF deduplication, and child-inclusive `MemoryGuard` RSS accounting.
+//! same-entry deduplication, and child-inclusive `MemoryGuard` RSS accounting.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -25,7 +25,7 @@ const DEFAULT_MAX_WORKER_RSS_BYTES: u64 = 512 * MIB;
 const LOW_RAM_MAX_WORKER_RSS_BYTES: u64 = 256 * MIB;
 const EST_RAM_PER_WORKER_BYTES: u64 = 256 * MIB;
 
-/// Optional thread-safe callback fired as each function finishes decompilation (and for ICF clones).
+/// Optional thread-safe callback fired as each function finishes decompilation.
 pub type ProgressCallback = Arc<dyn Fn(&DecompiledFunction) + Send + Sync>;
 
 /// Scheduler and safety configuration for [`DecompPool::decompile_batch`].
@@ -303,8 +303,8 @@ fn map_dump_err(err: DumpError) -> DecompError {
 impl DecompPool {
     /// Decompile `target_rvas` across a managed pool of native `callscope-decomp` workers.
     ///
-    /// Enforces fail-closed packed checks before spawning any worker, deduplicates exact-ICF
-    /// twins, recycles workers on count/RSS limits, recovers from timeouts/crashes, and tracks
+    /// Enforces fail-closed packed checks before spawning any worker, deduplicates repeated
+    /// requests for the same entry, recycles workers on count/RSS limits, recovers from timeouts/crashes, and tracks
     /// combined parent + child worker RSS against `guard`.
     #[allow(clippy::too_many_arguments)]
     pub fn decompile_batch(
@@ -344,41 +344,16 @@ impl DecompPool {
                 .or_insert_with(|| display_label_for_rva(primary, pe, rtti, symbols));
         }
 
-        // 2. Exact-ICF canonical deduplication: dispatch only the lowest RVA per ICF group.
-        let mut icf_canonical: HashMap<usize, u32> = HashMap::new();
-        let mut canonical_for_pos: Vec<u32> = Vec::with_capacity(resolved_primaries.len());
-        let mut unique_queue = VecDeque::new();
-        let mut queued_set = HashSet::new();
-        for &primary in &resolved_primaries {
-            let canonical = if let Some(gid) = graph.func(primary).and_then(|f| f.icf_group_id) {
-                let entry = icf_canonical.entry(gid).or_insert(primary);
-                if primary < *entry {
-                    *entry = primary;
-                }
-                *entry
-            } else {
-                primary
-            };
-            canonical_for_pos.push(canonical);
-            if queued_set.insert(canonical) {
-                unique_queue.push_back(canonical);
-            }
-        }
-        // If a later element lowered the canonical RVA, normalize canonical_for_pos + queue.
-        let mut normalized_queue = VecDeque::new();
-        let mut normalized_seen = HashSet::new();
-        for (i, &orig_primary) in resolved_primaries.iter().enumerate() {
-            let canonical = if let Some(gid) = graph.func(orig_primary).and_then(|f| f.icf_group_id) {
-                *icf_canonical.get(&gid).unwrap_or(&orig_primary)
-            } else {
-                orig_primary
-            };
-            canonical_for_pos[i] = canonical;
-            if normalized_seen.insert(canonical) {
-                normalized_queue.push_back(canonical);
-            }
-        }
-        unique_queue = normalized_queue;
+        // A byte match is not a cache key. Identical relative operands can
+        // refer to different targets, and even pure leaves have individual
+        // names, prototypes, warnings and source ranges. Only share one job
+        // between requests for the same primary address in this image.
+        let mut queued = HashSet::new();
+        let unique_queue: VecDeque<u32> = resolved_primaries
+            .iter()
+            .copied()
+            .filter(|&rva| queued.insert(rva))
+            .collect();
 
         let max_worker_rss = if guard.is_some_and(|g| g.select_profile() == MemoryProfile::LowRam) {
             cfg.max_worker_rss_bytes.min(LOW_RAM_MAX_WORKER_RSS_BYTES)
@@ -645,14 +620,13 @@ impl DecompPool {
             return Err(spawn_err);
         }
 
-        // 3. Reassemble in the exact requested order, cloning canonical results for ICF twins.
+        // Reassemble in input order, including repeated requests.
         let map_guard = results_map
             .lock()
             .map_err(|_| DecompError::Message("worker result mutex poisoned".to_string()))?;
         let mut ordered = Vec::with_capacity(resolved_primaries.len());
-        for (i, &primary) in resolved_primaries.iter().enumerate() {
-            let canonical = canonical_for_pos[i];
-            let Some(base) = map_guard.get(&canonical) else {
+        for &primary in &resolved_primaries {
+            let Some(base) = map_guard.get(&primary) else {
                 summary.errors += 1;
                 let missing = DecompiledFunction {
                     primary_rva: primary,
@@ -683,73 +657,14 @@ impl DecompPool {
                 continue;
             };
 
-            if primary == canonical {
-                // Canonical function (or duplicate of it in target_rvas): never self-dedup.
-                match base.status {
-                    DecompStatus::Ok => summary.succeeded += 1,
-                    DecompStatus::TimedOut => summary.timed_out += 1,
-                    DecompStatus::Crashed => summary.crashed += 1,
-                    DecompStatus::Error => summary.errors += 1,
-                    DecompStatus::DedupedIcf { .. } => summary.deduped_icf += 1,
-                }
-                ordered.push(base.clone());
-            } else if base.status == DecompStatus::Ok {
-                summary.deduped_icf += 1;
-                let mut cloned = base.clone();
-                cloned.primary_rva = primary;
-                cloned.primary_rva_hex = format!("0x{primary:x}");
-                cloned.va = pe.rva_to_va(primary);
-                cloned.va_hex = format!("0x{:x}", cloned.va);
-                cloned.name = names_by_rva
-                    .get(&primary)
-                    .cloned()
-                    .unwrap_or_else(|| format!("sub_{primary:x}"));
-                cloned.status = DecompStatus::DedupedIcf {
-                    canonical_rva: canonical,
-                };
-                cloned.deduped_from_rva = Some(canonical);
-                // No worker analyzed this twin. The ranges belong to the canonical RVA.
-                cloned.c_ranges.clear();
-                cloned.elapsed_ms = 0;
-                if let Some(cb) = &cfg.on_function_done {
-                    cb(&cloned);
-                }
-                ordered.push(cloned);
-            } else {
-                // Canonical function failed: propagate its failure status instead of falsely
-                // reporting the ICF twin as a successful ICF deduplication.
-                match base.status {
-                    DecompStatus::TimedOut => summary.timed_out += 1,
-                    DecompStatus::Crashed => summary.crashed += 1,
-                    DecompStatus::Error | DecompStatus::Ok | DecompStatus::DedupedIcf { .. } => {
-                        summary.errors += 1;
-                    }
-                }
-                let mut cloned = base.clone();
-                cloned.primary_rva = primary;
-                cloned.primary_rva_hex = format!("0x{primary:x}");
-                cloned.va = pe.rva_to_va(primary);
-                cloned.va_hex = format!("0x{:x}", cloned.va);
-                cloned.name = names_by_rva
-                    .get(&primary)
-                    .cloned()
-                    .unwrap_or_else(|| format!("sub_{primary:x}"));
-                cloned.status = base.status.clone();
-                cloned.c_code = None;
-                cloned.deduped_from_rva = Some(canonical);
-                cloned.elapsed_ms = 0;
-                let base_err = base
-                    .error
-                    .as_deref()
-                    .unwrap_or("canonical function failed");
-                cloned.error = Some(format!(
-                    "ICF twin of canonical 0x{canonical:x} which failed: {base_err}"
-                ));
-                if let Some(cb) = &cfg.on_function_done {
-                    cb(&cloned);
-                }
-                ordered.push(cloned);
+            match base.status {
+                DecompStatus::Ok => summary.succeeded += 1,
+                DecompStatus::TimedOut => summary.timed_out += 1,
+                DecompStatus::Crashed => summary.crashed += 1,
+                DecompStatus::Error => summary.errors += 1,
+                DecompStatus::DedupedIcf { .. } => summary.deduped_icf += 1,
             }
+            ordered.push(base.clone());
         }
 
         summary.worker_recycles = recycles.load(Ordering::Relaxed);

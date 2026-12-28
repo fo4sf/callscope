@@ -376,7 +376,7 @@ fn main() {
     assert!(matches!(res_cr[1].status, DecompStatus::Ok));
     println!("test pool_mock::crash_recovery ... ok");
 
-    // 5. Exact-ICF canonical deduplication dispatches only one representative.
+    // 5. A shared byte-group ID must never transfer the first function's C or signature.
     std::env::set_var("CALLSCOPE_MOCK_MODE", "normal");
     let fake_gid = 99_999usize;
     for gf in &mut graph.functions {
@@ -389,16 +389,18 @@ fn main() {
     let (res_icf, sum_icf) =
         DecompPool::decompile_batch(&pe, &pe_path, &graph, &rtti, &symbols, &[twin, canon], &cfg, None)
             .expect("icf batch");
-    assert_eq!(sum_icf.succeeded, 1);
-    assert_eq!(sum_icf.deduped_icf, 1);
-    assert_eq!(res_icf[0].primary_rva, twin);
-    assert_eq!(res_icf[0].status, DecompStatus::DedupedIcf { canonical_rva: canon });
-    assert_eq!(res_icf[0].deduped_from_rva, Some(canon));
+    assert_eq!(sum_icf.succeeded, 2);
+    assert_eq!(sum_icf.deduped_icf, 0);
+    for (row, (rva, name)) in res_icf.iter().zip([(twin, "leaf_gamma"), (canon, "entry_alpha")]) {
+        assert_eq!(row.primary_rva, rva);
+        assert_eq!(row.status, DecompStatus::Ok);
+        assert_eq!(row.deduped_from_rva, None);
+        assert!(row.c_code.as_deref().unwrap().contains(name));
+        assert!(row.signature.as_deref().unwrap().contains(name));
+    }
     assert!(res_icf[0].c_ranges.is_empty());
     assert_eq!(res_icf[1].c_ranges, res[0].c_ranges);
-    assert_eq!(res_icf[1].primary_rva, canon);
-    assert_eq!(res_icf[1].status, DecompStatus::Ok);
-    println!("test pool_mock::exact_icf_dedup ... ok");
+    println!("test pool_mock::distinct_icf_results ... ok");
 
     // 6. Adaptive timeout scales with function size; small functions and fixed mode stay at base timeout.
     std::env::set_var("CALLSCOPE_MOCK_MODE", "sleep_400ms");
@@ -446,8 +448,7 @@ fn main() {
     );
     println!("test pool_mock::adaptive_timeout_scales_with_size ... ok");
 
-    // 7. on_function_done callback fires for success, failure/timeout, and ICF twin of a failed
-    //    canonical function (which propagates TimedOut rather than DedupedIcf).
+    // 7. A timeout on one address must not poison another group member.
     std::env::set_var("CALLSCOPE_MOCK_MODE", "timeout_once");
     for gf in &mut graph.functions {
         if gf.primary_rva == dispatch {
@@ -479,27 +480,15 @@ fn main() {
         None,
     )
     .expect("failed ICF twin callback batch");
-    assert_eq!(sum_cb.succeeded, 1, "expected dispatch to succeed: {sum_cb:?}");
-    assert_eq!(
-        sum_cb.timed_out, 2,
-        "expected both canonical and ICF twin to count as timed_out: {sum_cb:?}"
-    );
-    assert_eq!(
-        sum_cb.deduped_icf, 0,
-        "failed ICF twin must not increment deduped_icf: {sum_cb:?}"
-    );
+    assert_eq!(sum_cb.succeeded, 2);
+    assert_eq!(sum_cb.timed_out, 1);
+    assert_eq!(sum_cb.deduped_icf, 0);
     assert_eq!(res_cb[0].primary_rva, twin);
-    assert_eq!(res_cb[0].status, DecompStatus::TimedOut);
-    assert!(res_cb[0].c_code.is_none());
-    assert_eq!(res_cb[0].deduped_from_rva, Some(canon));
-    assert!(
-        res_cb[0]
-            .error
-            .as_deref()
-            .is_some_and(|e| e.contains(&format!("0x{canon:x}")) && e.contains("timed out")),
-        "expected failed ICF twin error to include canonical RVA and cause, got {:?}",
-        res_cb[0].error
-    );
+    assert_eq!(res_cb[0].status, DecompStatus::Ok);
+    assert!(res_cb[0].c_code.as_deref().unwrap().contains("leaf_gamma"));
+    assert!(res_cb[0].deduped_from_rva.is_none());
+    assert!(res_cb[0].error.is_none());
+    assert!(res_cb[1].error.as_deref().is_some_and(|err| err.contains("timed out")));
     assert_eq!(res_cb[1].primary_rva, canon);
     assert_eq!(res_cb[1].status, DecompStatus::TimedOut);
     assert_eq!(res_cb[2].primary_rva, dispatch);
@@ -515,10 +504,8 @@ fn main() {
     );
     assert!(
         events.iter().any(|(rva, st, from, err)| *rva == twin
-            && *st == DecompStatus::TimedOut
-            && *from == Some(canon)
-            && err.as_deref().is_some_and(|e| e.contains("timed out"))),
-        "expected ICF twin TimedOut callback: {events:?}"
+            && *st == DecompStatus::Ok && from.is_none() && err.is_none()),
+        "expected independent twin callback: {events:?}"
     );
     assert!(
         events
@@ -526,7 +513,7 @@ fn main() {
             .any(|(rva, st, from, _)| *rva == dispatch && *st == DecompStatus::Ok && from.is_none()),
         "expected dispatch Ok callback: {events:?}"
     );
-    println!("test pool_mock::on_function_done_and_failed_icf_twin ... ok");
+    println!("test pool_mock::on_function_done_and_isolated_timeout ... ok");
 
     // 8. Duplicate RVA in target_rvas does not self-dedup as an ICF twin of itself.
     std::env::set_var("CALLSCOPE_MOCK_MODE", "normal");
