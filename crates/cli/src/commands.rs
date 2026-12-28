@@ -10002,8 +10002,7 @@ mod tests {
         let missing = temp_file("missing_summary");
         let _ = fs::remove_file(&missing);
         let err = run_args(&["progress", "summary", missing.to_str().unwrap()])
-            .err()
-            .expect("missing log must fail");
+            .expect_err("missing log must fail");
         match err {
             CommandError::Message(msg) => assert!(msg.contains("does not exist"), "{msg}"),
             other => panic!("expected CommandError::Message, got {other:?}"),
