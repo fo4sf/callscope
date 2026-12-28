@@ -1295,3 +1295,72 @@ fn native_invoke_both_keeps_declared_passthrough_argument() {
     assert!(first.contains("Wrap(v+") && first.contains(",mode)"), "{code}");
     assert!(second.starts_with("v-") && second.contains(",mode+1)"), "{code}");
 }
+
+#[test]
+fn dump_cli_bounds_throws_by_import_identity() {
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("throws");
+    let path = dir.join("throws.dll");
+    let mut pe = build_minimal_synthetic_pe64();
+    // Two callers, each with a sentinel function immediately after its last
+    // call and padding. One uses a JMP thunk and the other calls the IAT.
+    pe[0x200..0x20a].copy_from_slice(&[0x48, 0x83, 0xec, 0x28, 0xe8, 0x37, 0, 0, 0, 0x90]);
+    pe[0x220..0x22a].copy_from_slice(&[0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 0x46, 1, 0, 0]);
+    pe[0x240..0x246].copy_from_slice(&[0xff, 0x25, 0x2a, 1, 0, 0]);
+    for off in [0x20a, 0x22a] {
+        pe[off..off + 6].copy_from_slice(&[0xb8, 0x45, 0x23, 1, 0, 0xc3]);
+    }
+    let exception = 0x98 + 112 + 3 * 8;
+    pe[exception..exception + 4].copy_from_slice(&0x1100u32.to_le_bytes());
+    pe[exception + 4..exception + 8].copy_from_slice(&48u32.to_le_bytes());
+    let entries = [
+        0x1000u32, 0x100a, 0x1130, 0x100a, 0x1010, 0x1138,
+        0x1020, 0x102a, 0x1130, 0x102a, 0x1030, 0x1138,
+    ];
+    for (word, value) in pe[0x300..0x330].as_chunks_mut::<4>().0.iter_mut().zip(entries) {
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    pe[0x330..0x338].copy_from_slice(&[1, 4, 1, 0, 4, 0x42, 0, 0]);
+    pe[0x338..0x33c].copy_from_slice(&[1, 0, 0, 0]);
+    pe[0x340..0x3c0].fill(0);
+    let imports = 0x98 + 112 + 8;
+    pe[imports..imports + 4].copy_from_slice(&0x1140u32.to_le_bytes());
+    pe[imports + 4..imports + 8].copy_from_slice(&40u32.to_le_bytes());
+    for (off, value) in [(0x340, 0x1180u32), (0x34c, 0x1190), (0x350, 0x1170)] {
+        pe[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for off in [0x370, 0x380] {
+        pe[off..off + 8].copy_from_slice(&0x11a0u64.to_le_bytes());
+    }
+    for (dll, symbol, throws) in [
+        ("MSVCR110.dll", "_CxxThrowException", true),
+        ("Synthetic.dll", "_CxxThrowException", false),
+        ("msvcr110.dll", "OrdinaryCall", false),
+    ] {
+        pe[0x390..0x3c0].fill(0);
+        pe[0x390..0x390 + dll.len()].copy_from_slice(dll.as_bytes());
+        pe[0x3a2..0x3a2 + symbol.len()].copy_from_slice(symbol.as_bytes());
+        fs::write(&path, &pe).unwrap();
+        let out = run_cli([
+            "dump", path.to_str().unwrap(), "0x1000", "0x1020", "0x100a", "--mode", "c",
+            "--workers", "1", "--json", "--worker", worker.bin_path.to_str().unwrap(),
+            "--sleigh-dir", worker.sleigh_dir.to_str().unwrap(),
+        ]);
+        let result = assert_json_ok(&out, "import flow");
+        let rows = result["functions"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (row, limit) in rows[..2].iter().zip([0x100a, 0x102a]) {
+            assert_eq!(row["status"], "ok", "{row}");
+            let c = row["c_code"].as_str().unwrap();
+            assert!(c.contains('('), "{row}");
+            assert_eq!(c.contains("0x12345"), !throws, "{dll} {symbol}: {row}");
+            if throws {
+                let ranges = row["c_ranges"].as_array().unwrap();
+                assert!(!ranges.is_empty());
+                assert!(ranges.iter().all(|r| r["end_rva"].as_u64().unwrap() <= limit), "{row}");
+            }
+        }
+        assert!(rows[2]["c_code"].as_str().unwrap().contains("0x12345"));
+    }
+    let _ = fs::remove_dir_all(dir);
+}

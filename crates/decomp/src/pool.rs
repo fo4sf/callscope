@@ -184,6 +184,15 @@ fn display_label_for_rva(rva: u32, pe: &Pe64, rtti: &RttiIndex, symbols: &Symbol
     format!("sub_{rva:x}")
 }
 
+// Only a resolved PE import carries this contract. An overlay label, a
+// terminal CALL, padding or the end of .pdata alone proves nothing.
+fn throws_without_return(dll: &str, name: Option<&str>) -> bool {
+    name == Some("_CxxThrowException")
+        && ["msvcr100.dll", "msvcr110.dll", "msvcr120.dll", "vcruntime140.dll"]
+            .iter()
+            .any(|crt| dll.eq_ignore_ascii_case(crt))
+}
+
 fn build_symbols_payload(
     pe: &Pe64,
     graph: &CallGraph,
@@ -194,21 +203,49 @@ fn build_symbols_payload(
     let mut seen_funcs = HashSet::new();
 
     for gf in &graph.functions {
-        if let Some(name) = symbols.name_at(gf.primary_rva) {
+        let noreturn = matches!(
+            &gf.thunk_target,
+            Some(graph::ThunkTarget::Import(imp))
+                if throws_without_return(&imp.dll, imp.name.as_deref())
+        );
+        let label = symbols.name_at(gf.primary_rva);
+        if noreturn || label.is_some() {
             seen_funcs.insert(gf.primary_rva);
             payload.funcs.push(SymbolFuncEntry {
                 va: pe.rva_to_va(gf.primary_rva),
-                name: name.to_string(),
-                noreturn: false,
+                name: label.map_or_else(|| format!("sub_{:x}", gf.primary_rva), str::to_owned),
+                noreturn,
             });
         }
     }
+    // Ghidra resolves direct IAT references too late for flow recovery.
+    // Supply the exact call sites only for confirmed no-return imports.
+    let mut no_return_slots = HashMap::new();
     for (idx, imp) in pe.imports.iter().enumerate() {
+        let noreturn = throws_without_return(&imp.dll, imp.name.as_deref());
+        if noreturn {
+            no_return_slots.insert(imp.iat_rva, idx);
+        }
         payload.imports.push(SymbolImportEntry {
             iat_va: pe.rva_to_va(imp.iat_rva),
             ref_va: SYNTHETIC_IMPORT_BASE_VA + (idx as u64) * 0x10,
             name: imp.display_name(),
+            noreturn,
+            sites: Vec::new(),
         });
+    }
+    if !no_return_slots.is_empty() {
+        for edge in &graph.call_edges {
+            if edge.kind != graph::CallKind::ImportCall || edge.via_thunk {
+                continue;
+            }
+            if let Some(&idx) = no_return_slots.get(&edge.raw_target_rva) {
+                payload.imports[idx].sites.push(crate::worker::ImportSite {
+                    caller_va: pe.rva_to_va(edge.caller_rva),
+                    site_va: pe.rva_to_va(edge.site_rva),
+                });
+            }
+        }
     }
 
     let mut seen_data = HashSet::new();

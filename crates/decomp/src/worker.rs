@@ -188,6 +188,16 @@ pub struct SymbolImportEntry {
     pub iat_va: u64,
     pub ref_va: u64,
     pub name: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub noreturn: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sites: Vec<ImportSite>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportSite {
+    pub caller_va: u64,
+    pub site_va: u64,
 }
 
 /// Bulk data/vtable symbol entry sent once to a newly spawned worker.

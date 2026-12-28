@@ -273,7 +273,8 @@ void CallscopeArchitecture::finishFunctionBatch() {
 void CallscopeArchitecture::registerImport(
     uint64_t iat_va,
     uint64_t synthetic_ref_va,
-    const std::string &name) {
+    const std::string &name,
+    bool is_noreturn) {
     ghidra::AddrSpace *spc = getDefaultCodeSpace();
     ghidra::Address iat_addr(spc, iat_va);
     ghidra::Address ref_addr(spc, synthetic_ref_va);
@@ -284,12 +285,17 @@ void CallscopeArchitecture::registerImport(
             ghidra::FunctionSymbol *fs = glob->addFunction(ref_addr, clean_name);
             if (fs != nullptr && fs->getFunction() != nullptr) {
                 fs->getFunction()->setNoCode(true);
+                if (is_noreturn) fs->getFunction()->getFuncProto().setNoReturn(true);
             }
         }
         glob->addExternalRef(iat_addr, ref_addr, "__imp_" + clean_name);
     } catch (const ghidra::LowlevelError &e) {
         warnings_.push_back(std::string("registerImport failed for ") + clean_name + ": " + e.explain);
     }
+}
+
+void CallscopeArchitecture::registerImportSite(uint64_t caller, uint64_t site, uint64_t ref) {
+    if (caller && site && ref) import_sites_[caller][site] = ref;
 }
 
 void CallscopeArchitecture::registerDataSymbol(
@@ -397,6 +403,12 @@ DecompileResult CallscopeArchitecture::decompileFunction(
     try {
         if (fd->isProcStarted()) {
             clearAnalysis(fd);
+        }
+        // Immutable PE import bindings are local to the owning function.
+        if (auto sites = import_sites_.find(va); sites != import_sites_.end()) {
+            for (const auto &[site, ref] : sites->second) {
+                fd->getOverride().insertDeindirect(ghidra::Address(spc, site), ghidra::Address(spc, ref));
+            }
         }
         allacts.setCurrent("decompile");
         ghidra::Action *root = allacts.getCurrent();

@@ -46,7 +46,9 @@ public:
 
     void registerFunction(uint64_t va, const std::string &name, bool is_noreturn);
     void finishFunctionBatch();
-    void registerImport(uint64_t iat_va, uint64_t synthetic_ref_va, const std::string &name);
+    void registerImport(uint64_t iat_va, uint64_t synthetic_ref_va, const std::string &name,
+                        bool is_noreturn);
+    void registerImportSite(uint64_t caller, uint64_t site, uint64_t ref);
     void registerDataSymbol(uint64_t va, const std::string &name, uint32_t size, bool is_readonly);
     void registerCDeclarations(const std::string &c_decls, std::vector<std::string> &warnings);
 
@@ -66,6 +68,7 @@ protected:
 
 private:
     std::map<ghidra::Scope *, ghidra::RangeList> pending_ranges_;
+    std::map<uint64_t, std::map<uint64_t, uint64_t>> import_sites_;
     PeMemoryLoadImage *pe_loader_ = nullptr; // owned by Architecture::loader
     mutable std::vector<std::string> warnings_;
 };

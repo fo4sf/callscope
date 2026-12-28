@@ -204,7 +204,15 @@ int main(int argc, char **argv) {
                         uint64_t ref_va = imp.get_u64("ref_va");
                         std::string name = imp.get_string("name");
                         if (iat_va != 0 && ref_va != 0 && !name.empty()) {
-                            arch->registerImport(iat_va, ref_va, name);
+                            const bool noreturn = imp.get_bool("noreturn", false);
+                            arch->registerImport(iat_va, ref_va, name, noreturn);
+                            const auto *sites = imp.get("sites");
+                            if (noreturn && sites && sites->kind == callscope::json::Value::Kind::Array) {
+                                for (const auto &site : sites->arr_val) {
+                                    arch->registerImportSite(site.get_u64("caller_va"),
+                                                             site.get_u64("site_va"), ref_va);
+                                }
+                            }
                             ++imports_added;
                         }
                     }
