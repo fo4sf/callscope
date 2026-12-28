@@ -1,8 +1,33 @@
-# callscope
+# CallScope
 
-**`callscope`** is a standalone Win64 PE32+ static, hybrid, and native decompilation toolkit organized as an **11-crate Rust workspace** plus an optional zero-Java, zero-Python **native C++ decompiler worker** (`callscope-decomp`, built from pinned `Ghidra_12.2_build`), paired with zero-dependency Python 3.12 companion scripts for interoperability with [`NoahBPeterson/c2scope`](https://github.com/NoahBPeterson/c2scope) and [`chaosen3/open-decomp-library`](https://github.com/chaosen3/open-decomp-library) (`odl`).
+Explore a 64-bit Windows executable or DLL, follow a call into its implementation, and track what you have verified. CallScope reads the file locally without launching it. The Rust CLI indexes functions and prints annotated assembly. The optional native Ghidra 12.2 worker adds C output without a Java runtime.
 
-It recovers `.pdata`/`.xdata` functions (including non-contiguous `UNW_FLAG_CHAININFO` cold chunks and inferred leaf functions), builds static call graphs and cross-references, reconstructs MSVC x64 RTTI class hierarchies and primary/secondary multiple-inheritance vtables, audits inline/vtable/callsite/IAT hook safety, relocates functions and hook portfolios across builds, matches functions across divergent games/engines via structural "Rosetta Stone" anchoring (`rosetta`, e.g. Fallout 4 -> Creation Kit / Starfield), unwinds Win64 minidumps, merges dynamic runtime call traces, validates Address Library v2/v5 mappings with fail-closed declarative contracts, stores indexed pure-Rust SQLite caches (`export --sqlite` + `db`) and version-portable clean-room WAL annotation maps (`map` + `reloc --carry-over`), emits labeled `iced-x86` disassembly and native C++ Ghidra 12.2 decompilation (`dump --mode asm|c|both`), and exports interactive single-file HTML5 explorers, Graphviz DOT, Mermaid diagrams, and zero-address redacted summaries (policy `D-PIP-34`).
+[Releases](https://github.com/fo4sf/callscope/releases) · [Build from source](#option-2--build-from-source) · [Testing](TESTING.md) · [License](LICENSE)
+
+| What you want to do | Where to start |
+| --- | --- |
+| Find a function and see what calls it | `info`, `funcs`, `callers`, `callees`, `path` and `xrefs` |
+| Inspect class layouts, virtual calls and code | `rtti`, `vcall` and `dump --mode both` |
+| Carry names between builds | Preview a batch with `map import-symbols --dry-run`, then inspect `reloc` and `rosetta` candidates |
+| Review progress | `view` opens a local dashboard or saves an HTML snapshot. `progress summary` reports the same evidence from a log. |
+
+The CLI can also unwind Windows minidumps, combine runtime traces with static call graphs, verify Address Library mappings and export graphs as DOT or Mermaid.
+
+### Try one function
+
+With the CLI and native worker available, replace `demo.dll` and `entry_alpha` with a local file and an exported name. Use a separate log for each binary.
+
+```sh
+callscope dump demo.dll entry_alpha --mode both --progress-log progress.jsonl
+callscope progress summary progress.jsonl --json
+callscope view --progress progress.jsonl --snapshot-html progress.html
+```
+
+Open `progress.html` to inspect the result, or run `callscope view --progress progress.jsonl --open` for live updates. On Windows you can also double-click `callscope.exe` to watch the log next to it, or drop supported files onto the executable. These commands describe the current main branch. Older releases may have fewer options.
+
+**How to read the counts.** A function can have both disassembly and C output. An unchecked function contributes to neither matches nor mismatches. For example, a successful first dump can show `with_disassembly = 1`, `with_c_output = 1` and `match_checked = 0`. Supply compatible checker results through `progress import-c2` or `view --c2-json` to track comparisons. Check the compiler and relocation evidence before recording a byte-exact result.
+
+C output can follow a jump into another function. Compare it with the instruction range when reviewing a wrapper. Keep raw dumps, logs, maps and HTML snapshots local. Use the redacted summary options for sharing.
 
 ---
 
