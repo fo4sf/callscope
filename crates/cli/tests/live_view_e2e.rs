@@ -677,3 +677,338 @@ fn live_server_http_security_sse_and_safe_summary_e2e() {
     drop(guard);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Build a minimal valid Win64 PE32+ image (DOS + NT + PE32+ Optional + 1 `.text` section)
+/// with `ImageBase = 0x140000000`, `SizeOfImage = 0x2000`, and `.text` at RVA `0x1000..0x1200`.
+fn build_minimal_synthetic_pe64() -> Vec<u8> {
+    let e_lfanew = 0x80usize;
+    let opt_size = 240usize; // 112 + 16 * 8
+    let headers_size = 0x200usize;
+    let text_raw_size = 0x200usize;
+    let mut buf = vec![0u8; headers_size + text_raw_size];
+
+    // DOS header ("MZ" + e_lfanew)
+    buf[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+    buf[0x3C..0x40].copy_from_slice(&(e_lfanew as u32).to_le_bytes());
+
+    // PE signature ("PE\0\0")
+    buf[e_lfanew..e_lfanew + 4].copy_from_slice(&0x0000_4550u32.to_le_bytes());
+
+    // COFF header (20 bytes)
+    let coff = e_lfanew + 4;
+    buf[coff..coff + 2].copy_from_slice(&0x8664u16.to_le_bytes()); // AMD64
+    buf[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+    buf[coff + 4..coff + 8].copy_from_slice(&0x6500_0001u32.to_le_bytes()); // TimeDateStamp
+    buf[coff + 16..coff + 18].copy_from_slice(&(opt_size as u16).to_le_bytes());
+    buf[coff + 18..coff + 20].copy_from_slice(&0x2022u16.to_le_bytes()); // Characteristics
+
+    // PE32+ Optional header (240 bytes)
+    let opt = e_lfanew + 24;
+    buf[opt..opt + 2].copy_from_slice(&0x020Bu16.to_le_bytes()); // PE32+ magic
+    buf[opt + 16..opt + 20].copy_from_slice(&0x1000u32.to_le_bytes()); // AddressOfEntryPoint
+    buf[opt + 24..opt + 32].copy_from_slice(&0x1_4000_0000u64.to_le_bytes()); // ImageBase
+    buf[opt + 32..opt + 36].copy_from_slice(&0x1000u32.to_le_bytes()); // SectionAlignment
+    buf[opt + 36..opt + 40].copy_from_slice(&0x200u32.to_le_bytes()); // FileAlignment
+    buf[opt + 56..opt + 60].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+    buf[opt + 60..opt + 64].copy_from_slice(&(headers_size as u32).to_le_bytes()); // SizeOfHeaders
+    buf[opt + 68..opt + 70].copy_from_slice(&3u16.to_le_bytes()); // Subsystem: CUI
+    buf[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
+
+    // Single `.text` section header (40 bytes at opt + 240)
+    let sec = opt + opt_size;
+    buf[sec..sec + 5].copy_from_slice(b".text");
+    buf[sec + 8..sec + 12].copy_from_slice(&(text_raw_size as u32).to_le_bytes()); // VirtualSize
+    buf[sec + 12..sec + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
+    buf[sec + 16..sec + 20].copy_from_slice(&(text_raw_size as u32).to_le_bytes()); // SizeOfRawData
+    buf[sec + 20..sec + 24].copy_from_slice(&(headers_size as u32).to_le_bytes()); // PointerToRawData
+    // IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ
+    buf[sec + 36..sec + 40].copy_from_slice(&0x6000_0020u32.to_le_bytes());
+
+    // Fill `.text` with int3 padding and tiny `ret` stubs at 0x20-byte offsets.
+    buf[headers_size..].fill(0xCC);
+    for off in (0..0x100).step_by(0x20) {
+        buf[headers_size + off] = 0xC3;
+    }
+    buf
+}
+
+#[test]
+fn map_import_symbols_synthetic_pe_and_rollback_e2e() {
+    let dir = temp_dir("map_import_synthetic_pe");
+    let pe_path = dir.join("synthetic.dll");
+    let pe_s = pe_path.to_str().unwrap();
+    fs::write(&pe_path, build_minimal_synthetic_pe64()).expect("write synthetic PE32+");
+
+    let map_path = dir.join("synthetic.map.sqlite3");
+    let map_s = map_path.to_str().unwrap();
+    let dry_only_map = dir.join("dry_only.map.sqlite3");
+    let dry_only_s = dry_only_map.to_str().unwrap();
+    let snap_path = dir.join("snapshot.html");
+    let snap_s = snap_path.to_str().unwrap();
+
+    // 1. Pre-set a `confirmed` name at 0x1000.
+    assert_json_ok(
+        &run_cli([
+            "map",
+            "set-name",
+            pe_s,
+            "0x1000",
+            "PreConfirmed::Init",
+            "--map",
+            map_s,
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "reviewer",
+            "--batch",
+            "seed-0",
+            "--evidence",
+            "manual",
+            "--json",
+        ]),
+        "pre-set confirmed entry on synthetic PE",
+    );
+
+    // 2. Write a UTF-8 BOM JSON symbol file mixing VAs, RVAs, real names, placeholders, and OOR.
+    let sym_json = dir.join("symbols_bom.json");
+    let sym_json_s = sym_json.to_str().unwrap();
+    let mut bom_json = vec![0xEF, 0xBB, 0xBF];
+    bom_json.extend_from_slice(
+        br#"{
+  "0x140001000": "AttemptedOverwrite",
+  "0x1020": "Player::Tick",
+  "0x140001040": "Actor::Damage",
+  "0x1060": "sub_menu",
+  "0x1080": "FUN_140001080",
+  "0x10a0": "sub_10a0",
+  "0x10c0": "nullsub_42",
+  "0x9000": "OutOfRange::Func"
+}"#,
+    );
+    fs::write(&sym_json, &bom_json).expect("write UTF-8 BOM JSON symbols");
+
+    // Dry-run against non-existent map path leaves disk untouched.
+    let dry_new = assert_json_ok(
+        &run_cli([
+            "map",
+            "import-symbols",
+            pe_s,
+            sym_json_s,
+            "--map",
+            dry_only_s,
+            "--dry-run",
+            "--json",
+        ]),
+        "dry-run new map",
+    );
+    assert_eq!(dry_new["dry_run"].as_bool(), Some(true));
+    assert_eq!(dry_new["inserted"].as_u64(), Some(4));
+    assert!(!dry_only_map.exists(), "--dry-run must not create map file");
+
+    // An existing placeholder must stay empty, including schema and journal setup.
+    fs::write(&dry_only_map, []).unwrap();
+    let dry_empty = assert_json_ok(
+        &run_cli([
+            "map",
+            "import-symbols",
+            pe_s,
+            sym_json_s,
+            "--map",
+            dry_only_s,
+            "--dry-run",
+            "--json",
+        ]),
+        "dry-run empty map",
+    );
+    assert_eq!(dry_empty["inserted"], dry_new["inserted"]);
+    assert_eq!(fs::metadata(&dry_only_map).unwrap().len(), 0);
+
+    // Dry-run against existing map reports exact counts and does not modify the DB.
+    let dry_j = assert_json_ok(
+        &run_cli([
+            "map",
+            "import-symbols",
+            pe_s,
+            sym_json_s,
+            "--map",
+            map_s,
+            "--confidence",
+            "carried_over",
+            "--batch",
+            "bulk-win",
+            "--dry-run",
+            "--json",
+        ]),
+        "import-symbols --dry-run",
+    );
+    assert_eq!(dry_j["dry_run"].as_bool(), Some(true));
+    assert_eq!(dry_j["total_input"].as_u64(), Some(8));
+    assert_eq!(dry_j["inserted"].as_u64(), Some(3));
+    assert_eq!(dry_j["skipped_placeholders"].as_u64(), Some(3));
+    assert_eq!(dry_j["skipped_higher_confidence"].as_u64(), Some(1));
+    assert_eq!(dry_j["skipped_out_of_range"].as_u64(), Some(1));
+
+    let list_dry = assert_json_ok(
+        &run_cli(["map", "list", "--map", map_s, "--pe", pe_s, "--json"]),
+        "map list after dry-run",
+    );
+    assert_eq!(list_dry.as_array().map(Vec::len), Some(1));
+
+    // 3. Execute real import + CSV import.
+    let imp_j = assert_json_ok(
+        &run_cli([
+            "map",
+            "import-symbols",
+            pe_s,
+            sym_json_s,
+            "--map",
+            map_s,
+            "--confidence",
+            "carried_over",
+            "--batch",
+            "bulk-win",
+            "--json",
+        ]),
+        "import-symbols JSON",
+    );
+    assert_eq!(imp_j["dry_run"].as_bool(), Some(false));
+    assert_eq!(imp_j["inserted"].as_u64(), Some(3));
+    assert_eq!(imp_j["skipped_placeholders"].as_u64(), Some(3));
+    assert_eq!(imp_j["skipped_higher_confidence"].as_u64(), Some(1));
+    assert_eq!(imp_j["skipped_out_of_range"].as_u64(), Some(1));
+
+    let csv_path = dir.join("extra.csv");
+    let csv_s = csv_path.to_str().unwrap();
+    fs::write(
+        &csv_path,
+        "rva,name\n0x10e0,CsvImported::Hook\n0x1020,Player::Tick\n",
+    )
+    .expect("write CSV symbols");
+    let csv_out = assert_ok(
+        &run_cli([
+            "map",
+            "import-symbols",
+            pe_s,
+            csv_s,
+            "--map",
+            map_s,
+            "--confidence",
+            "carried_over",
+            "--batch",
+            "bulk-win",
+        ]),
+        "import-symbols CSV text output",
+    );
+    assert!(
+        csv_out.contains("Rollback with: callscope map rollback --map"),
+        "missing rollback hint:\n{csv_out}"
+    );
+
+    // 4. Verify `map list` and `view --pe ... --map ... --snapshot-html ...`.
+    let list_j = assert_json_ok(
+        &run_cli(["map", "list", "--map", map_s, "--pe", pe_s, "--json"]),
+        "map list",
+    );
+    let names: Vec<&str> = list_j
+        .as_array()
+        .expect("list array")
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert_eq!(names.len(), 5, "names={names:?}");
+    for expected in [
+        "PreConfirmed::Init",
+        "Player::Tick",
+        "Actor::Damage",
+        "sub_menu",
+        "CsvImported::Hook",
+    ] {
+        assert!(names.contains(&expected), "missing `{expected}` in {names:?}");
+    }
+
+    assert_ok(
+        &run_cli([
+            "view",
+            "--pe",
+            pe_s,
+            "--map",
+            map_s,
+            "--snapshot-html",
+            snap_s,
+        ]),
+        "view --pe synthetic.dll --map --snapshot-html",
+    );
+    let html = fs::read_to_string(&snap_path).expect("read snapshot html");
+    assert!(html.contains("OFFLINE SNAPSHOT"));
+    for expected in [
+        "PreConfirmed::Init",
+        "Player::Tick",
+        "Actor::Damage",
+        "sub_menu",
+        "CsvImported::Hook",
+    ] {
+        assert!(html.contains(expected), "snapshot missing `{expected}`");
+    }
+    for forbidden in ["FUN_140001080", "sub_10a0", "nullsub_42", "OutOfRange::Func"] {
+        assert!(!html.contains(forbidden), "snapshot leaked `{forbidden}`");
+    }
+    let (_, after_tag) = html
+        .split_once("id=\"callscope-snapshot\" type=\"application/json\">")
+        .expect("snapshot JSON script");
+    let snap: Value =
+        serde_json::from_str(after_tag.split_once("</script>").unwrap().0).expect("snapshot JSON");
+    assert_eq!(snap["overview"]["map_loaded"].as_bool(), Some(true));
+    assert_eq!(snap["overview"]["map_counts"]["confirmed"].as_u64(), Some(1));
+    assert_eq!(
+        snap["overview"]["map_counts"]["carried_over"].as_u64(),
+        Some(4)
+    );
+    let safe_md = snap["safe_summary_md"]
+        .as_str()
+        .expect("safe_summary_md string");
+    assert_eq!(check_clean_room_leaks(safe_md), Vec::<String>::new());
+
+    // Verify Tier B -> Tier C clean-room export carries default evidence (`symbol-import`),
+    // never embedding the local symbol file path.
+    let clean_jsonl = assert_ok(
+        &run_cli(["map", "export-jsonl", "--map", map_s, "--clean-room"]),
+        "map export-jsonl --clean-room",
+    );
+    assert!(clean_jsonl.contains("Player::Tick"), "{clean_jsonl}");
+    assert!(clean_jsonl.contains("symbol-import"), "{clean_jsonl}");
+    assert!(
+        !clean_jsonl.contains("symbols_bom.json"),
+        "Tier B/C export must never embed local symbol file path: {clean_jsonl}"
+    );
+    assert_eq!(check_clean_room_leaks(&clean_jsonl), Vec::<String>::new());
+
+    // 5. Roll back `bulk-win` and verify only `PreConfirmed::Init` remains.
+    let rb_j = assert_json_ok(
+        &run_cli([
+            "map",
+            "rollback",
+            "--map",
+            map_s,
+            "--batch",
+            "bulk-win",
+            "--json",
+        ]),
+        "map rollback bulk-win",
+    );
+    assert_eq!(rb_j["claims_reverted"].as_u64(), Some(4));
+    assert_eq!(rb_j["anchors_reverted"].as_u64(), Some(4));
+
+    let list_after = assert_json_ok(
+        &run_cli(["map", "list", "--map", map_s, "--pe", pe_s, "--json"]),
+        "map list after rollback",
+    );
+    let remaining: Vec<&str> = list_after
+        .as_array()
+        .expect("list array")
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert_eq!(remaining, vec!["PreConfirmed::Init"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

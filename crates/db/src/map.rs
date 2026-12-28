@@ -5,7 +5,7 @@
 //! history, and human/agent notes) in WAL-mode SQLite for safe multi-agent updates.
 //! Never stores game bytes, disassembly, decompiled C, jump-table ranges, or binary strings.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -259,6 +259,62 @@ fn normalize_sha(pe_sha256: &str) -> Result<String, DbError> {
     Ok(norm)
 }
 
+/// Returns `true` for empty/whitespace-only names and unmistakable disassembler/decompiler
+/// auto-generated placeholder names (such as `FUN_140001000`, `sub_1000`, `nullsub_42`,
+/// `thunk_FUN_140001000`, `j_sub_1200`, `fcn.140001000`, `DAT_140002000`, `loc_1004`, etc.).
+///
+/// Preserves real symbol names such as `sub_menu`, `sub_total`, `byte_count`, `word_wrap`,
+/// `fun_fact`, `data_ptr`, `label_text`, and `Player::Update`.
+pub fn is_placeholder_symbol_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    const PLACEHOLDER_PREFIXES: &[&str] = &[
+        "thunk_fun_",
+        "j_nullsub_",
+        "nullsub_",
+        "xmmword_",
+        "ymmword_",
+        "locret_",
+        "j_sub_",
+        "j_fun_",
+        "dword_",
+        "qword_",
+        "byte_",
+        "word_",
+        "fun_",
+        "sub_",
+        "fcn_",
+        "fcn.",
+        "loc_",
+        "dat_",
+        "lab_",
+        "unk_",
+        "off_",
+    ];
+    let is_hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+    for prefix in PLACEHOLDER_PREFIXES {
+        if trimmed
+            .as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        {
+            let rest = &trimmed[prefix.len()..];
+            if is_hex(rest) {
+                return true;
+            }
+            if let Some((addr, suffix)) = rest.split_once('_') {
+                if is_hex(addr) && (is_hex(suffix) || suffix.eq_ignore_ascii_case("cold")) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    false
+}
+
 /// Registered build identity in `callscope.map.v1`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildRecord {
@@ -475,6 +531,39 @@ pub struct RosettaSeedSummary {
     pub skipped_unnamed: usize,
 }
 
+/// Parameters for [`MapDb::import_symbols`].
+#[derive(Debug, Clone)]
+pub struct ImportSymbolsRequest {
+    pub pe_sha256: String,
+    pub build_label: Option<String>,
+    pub image_base: u64,
+    pub timestamp: u32,
+    pub size_of_image: u32,
+    pub kind: MapEntityKind,
+    pub confidence: MapConfidence,
+    pub agent_id: String,
+    pub batch_id: String,
+    pub evidence_ref: String,
+    pub force: bool,
+    pub dry_run: bool,
+}
+
+/// Summary returned by [`MapDb::import_symbols`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportSymbolsSummary {
+    pub build_id: String,
+    pub batch_id: String,
+    pub dry_run: bool,
+    pub total_input: usize,
+    pub inserted: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub skipped_placeholders: usize,
+    pub skipped_higher_confidence: usize,
+    pub skipped_out_of_range: usize,
+    pub skipped_duplicates: usize,
+}
+
 /// Handle to a clean-room portable `callscope.map.v1` SQLite database.
 pub struct MapDb {
     conn: Connection,
@@ -493,6 +582,33 @@ impl MapDb {
         }
         check_safe_db_target(path)?;
         let conn = Connection::open(path)?;
+        Self::initialize(conn)
+    }
+
+    /// Preview imports on a private SQLite snapshot. Opening the source for writing
+    /// would change its schema and journal mode before the import transaction begins.
+    pub fn open_import_preview(path: &Path) -> Result<Self, DbError> {
+        use rusqlite::backup::{Backup, StepResult};
+
+        let mut snapshot = Connection::open_in_memory()?;
+        if path.try_exists().map_err(|source| DbError::Io {
+            path: path.to_path_buf(),
+            source,
+        })? {
+            // Include committed WAL rows without checkpointing the source or
+            // taking a writer lock. Refuse partial snapshots under contention.
+            let source = Self::open_readonly(path)?;
+            let backup = Backup::new(&source.conn, &mut snapshot)?;
+            if !matches!(backup.step(-1)?, StepResult::Done) {
+                return Err(DbError::Message(
+                    "map busy, retry the symbol import preview".to_string(),
+                ));
+            }
+        }
+        Self::initialize(snapshot)
+    }
+
+    fn initialize(conn: Connection) -> Result<Self, DbError> {
         // Always set busy_timeout before journal_mode=WAL for multi-agent open safety.
         conn.execute_batch(
             "PRAGMA busy_timeout = 10000;
@@ -1259,7 +1375,7 @@ impl MapDb {
             Option<String>,
         );
         let claim_hist: Vec<ClaimHistRow> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT id, entity_id, prev_name, new_name, prev_signature, prev_confidence, new_confidence, prev_status \
                  FROM claim_history WHERE batch_id = ? AND action != 'rollback' ORDER BY id DESC",
             )?;
@@ -1278,67 +1394,60 @@ impl MapDb {
             mapped.collect::<Result<Vec<_>, _>>()?
         };
 
-        for (hist_id, eid, prev_name, cur_name, prev_sig, prev_conf, cur_conf, prev_status) in
-            claim_hist
         {
-            match prev_status.as_deref() {
-                None => {
-                    tx.execute(
-                        "UPDATE entity_claims SET status = 'retracted', agent_id = ?, batch_id = ?, evidence_ref = ?, updated_at_utc = ? \
-                         WHERE entity_id = ?",
-                        params![
-                            agent_id,
-                            rb_batch,
-                            format!("rollback_of_claim_history:{hist_id}"),
-                            now,
-                            eid
-                        ],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO claim_history(
-                            entity_id, prev_name, new_name, prev_signature, new_signature,
-                            prev_confidence, new_confidence, prev_status, new_status,
-                            action, agent_id, batch_id, evidence_ref, recorded_at_utc
-                        ) VALUES (?, ?, ?, NULL, NULL, ?, ?, 'active', 'retracted', 'rollback', ?, ?, ?, ?)",
-                        params![
-                            eid,
-                            cur_name,
-                            cur_name,
-                            cur_conf,
-                            cur_conf,
-                            agent_id,
-                            rb_batch,
-                            format!("rollback_of_claim_history:{hist_id}"),
+            let mut stmt_retract_claim = tx.prepare_cached(
+                "UPDATE entity_claims SET status = 'retracted', agent_id = ?, batch_id = ?, evidence_ref = ?, updated_at_utc = ? \
+                 WHERE entity_id = ?",
+            )?;
+            let mut stmt_hist_retract_claim = tx.prepare_cached(
+                "INSERT INTO claim_history(
+                    entity_id, prev_name, new_name, prev_signature, new_signature,
+                    prev_confidence, new_confidence, prev_status, new_status,
+                    action, agent_id, batch_id, evidence_ref, recorded_at_utc
+                ) VALUES (?, ?, ?, NULL, NULL, ?, ?, 'active', 'retracted', 'rollback', ?, ?, ?, ?)",
+            )?;
+            let mut stmt_restore_claim = tx.prepare_cached(
+                "UPDATE entity_claims SET name = ?, signature = ?, confidence = ?, status = ?, \
+                 agent_id = ?, batch_id = ?, evidence_ref = ?, updated_at_utc = ? \
+                 WHERE entity_id = ?",
+            )?;
+            let mut stmt_hist_restore_claim = tx.prepare_cached(
+                "INSERT INTO claim_history(
+                    entity_id, prev_name, new_name, prev_signature, new_signature,
+                    prev_confidence, new_confidence, prev_status, new_status,
+                    action, agent_id, batch_id, evidence_ref, recorded_at_utc
+                ) VALUES (?, ?, ?, NULL, ?, ?, ?, 'active', ?, 'rollback', ?, ?, ?, ?)",
+            )?;
+
+            for (hist_id, eid, prev_name, cur_name, prev_sig, prev_conf, cur_conf, prev_status) in
+                claim_hist
+            {
+                let ev = format!("rollback_of_claim_history:{hist_id}");
+                match prev_status.as_deref() {
+                    None => {
+                        stmt_retract_claim.execute(params![
+                            agent_id, rb_batch, ev, now, eid
+                        ])?;
+                        stmt_hist_retract_claim.execute(params![
+                            eid, cur_name, cur_name, cur_conf, cur_conf, agent_id, rb_batch, ev,
                             now
-                        ],
-                    )?;
-                }
-                Some(pst) => {
-                    let restored_name = prev_name.unwrap_or_else(|| cur_name.clone());
-                    let restored_conf = prev_conf.unwrap_or(cur_conf);
-                    tx.execute(
-                        "UPDATE entity_claims SET name = ?, signature = ?, confidence = ?, status = ?, \
-                         agent_id = ?, batch_id = ?, evidence_ref = ?, updated_at_utc = ? \
-                         WHERE entity_id = ?",
-                        params![
+                        ])?;
+                    }
+                    Some(pst) => {
+                        let restored_name = prev_name.unwrap_or_else(|| cur_name.clone());
+                        let restored_conf = prev_conf.unwrap_or(cur_conf);
+                        stmt_restore_claim.execute(params![
                             restored_name,
                             prev_sig,
                             restored_conf,
                             pst,
                             agent_id,
                             rb_batch,
-                            format!("rollback_of_claim_history:{hist_id}"),
+                            ev,
                             now,
                             eid
-                        ],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO claim_history(
-                            entity_id, prev_name, new_name, prev_signature, new_signature,
-                            prev_confidence, new_confidence, prev_status, new_status,
-                            action, agent_id, batch_id, evidence_ref, recorded_at_utc
-                        ) VALUES (?, ?, ?, NULL, ?, ?, ?, 'active', ?, 'rollback', ?, ?, ?, ?)",
-                        params![
+                        ])?;
+                        stmt_hist_restore_claim.execute(params![
                             eid,
                             cur_name,
                             restored_name,
@@ -1348,13 +1457,13 @@ impl MapDb {
                             pst,
                             agent_id,
                             rb_batch,
-                            format!("rollback_of_claim_history:{hist_id}"),
+                            ev,
                             now
-                        ],
-                    )?;
+                        ])?;
+                    }
                 }
+                summary.claims_reverted += 1;
             }
-            summary.claims_reverted += 1;
         }
 
         // 2. Revert anchor_history rows in reverse order.
@@ -1369,7 +1478,7 @@ impl MapDb {
             Option<String>,
         );
         let anchor_hist: Vec<AnchorHistRow> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare_cached(
                 "SELECT id, build_id, rva, entity_id, prev_entity_id, prev_confidence, new_confidence, prev_status \
                  FROM anchor_history WHERE batch_id = ? AND action != 'rollback' ORDER BY id DESC",
             )?;
@@ -1388,57 +1497,55 @@ impl MapDb {
             mapped.collect::<Result<Vec<_>, _>>()?
         };
 
-        for (hist_id, build_id, rva, eid, prev_eid, prev_conf, cur_conf, prev_status) in anchor_hist {
-            match prev_status.as_deref() {
-                None => {
-                    tx.execute(
-                        "DELETE FROM build_anchors WHERE build_id = ? AND rva = ?",
-                        params![build_id, rva],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO anchor_history(
-                            build_id, rva, entity_id, prev_entity_id, prev_confidence, new_confidence,
-                            prev_status, new_status, action, agent_id, batch_id, evidence_ref, recorded_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'active', 'retracted', 'rollback', ?, ?, ?, ?)",
-                        params![
-                            build_id,
-                            rva,
-                            eid,
-                            eid,
-                            cur_conf,
-                            cur_conf,
-                            agent_id,
-                            rb_batch,
-                            format!("rollback_of_anchor_history:{hist_id}"),
+        {
+            let mut stmt_delete_anchor = tx.prepare_cached(
+                "DELETE FROM build_anchors WHERE build_id = ? AND rva = ?",
+            )?;
+            let mut stmt_hist_delete_anchor = tx.prepare_cached(
+                "INSERT INTO anchor_history(
+                    build_id, rva, entity_id, prev_entity_id, prev_confidence, new_confidence,
+                    prev_status, new_status, action, agent_id, batch_id, evidence_ref, recorded_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, 'active', 'retracted', 'rollback', ?, ?, ?, ?)",
+            )?;
+            let mut stmt_restore_anchor = tx.prepare_cached(
+                "UPDATE build_anchors SET entity_id = ?, confidence = ?, status = ?, \
+                 agent_id = ?, batch_id = ?, evidence_ref = ?, updated_at_utc = ? \
+                 WHERE build_id = ? AND rva = ?",
+            )?;
+            let mut stmt_hist_restore_anchor = tx.prepare_cached(
+                "INSERT INTO anchor_history(
+                    build_id, rva, entity_id, prev_entity_id, prev_confidence, new_confidence,
+                    prev_status, new_status, action, agent_id, batch_id, evidence_ref, recorded_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 'rollback', ?, ?, ?, ?)",
+            )?;
+
+            for (hist_id, build_id, rva, eid, prev_eid, prev_conf, cur_conf, prev_status) in
+                anchor_hist
+            {
+                let ev = format!("rollback_of_anchor_history:{hist_id}");
+                match prev_status.as_deref() {
+                    None => {
+                        stmt_delete_anchor.execute(params![build_id, rva])?;
+                        stmt_hist_delete_anchor.execute(params![
+                            build_id, rva, eid, eid, cur_conf, cur_conf, agent_id, rb_batch, ev,
                             now
-                        ],
-                    )?;
-                }
-                Some(pst) => {
-                    let restored_eid = prev_eid.unwrap_or(eid);
-                    let restored_conf = prev_conf.unwrap_or(cur_conf);
-                    tx.execute(
-                        "UPDATE build_anchors SET entity_id = ?, confidence = ?, status = ?, \
-                         agent_id = ?, batch_id = ?, evidence_ref = ?, updated_at_utc = ? \
-                         WHERE build_id = ? AND rva = ?",
-                        params![
+                        ])?;
+                    }
+                    Some(pst) => {
+                        let restored_eid = prev_eid.unwrap_or(eid);
+                        let restored_conf = prev_conf.unwrap_or(cur_conf);
+                        stmt_restore_anchor.execute(params![
                             restored_eid,
                             restored_conf,
                             pst,
                             agent_id,
                             rb_batch,
-                            format!("rollback_of_anchor_history:{hist_id}"),
+                            ev,
                             now,
                             build_id,
                             rva
-                        ],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO anchor_history(
-                            build_id, rva, entity_id, prev_entity_id, prev_confidence, new_confidence,
-                            prev_status, new_status, action, agent_id, batch_id, evidence_ref, recorded_at_utc
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 'rollback', ?, ?, ?, ?)",
-                        params![
+                        ])?;
+                        stmt_hist_restore_anchor.execute(params![
                             build_id,
                             rva,
                             restored_eid,
@@ -1448,13 +1555,13 @@ impl MapDb {
                             pst,
                             agent_id,
                             rb_batch,
-                            format!("rollback_of_anchor_history:{hist_id}"),
+                            ev,
                             now
-                        ],
-                    )?;
+                        ])?;
+                    }
                 }
+                summary.anchors_reverted += 1;
             }
-            summary.anchors_reverted += 1;
         }
 
         // 3. Retract notes created by batch_id.
@@ -1843,6 +1950,470 @@ impl MapDb {
         Ok(summary)
     }
 
+    /// Bulk-import `(rva, name)` symbols into a build inside a single `BEGIN IMMEDIATE`
+    /// transaction with placeholder filtering, out-of-range/duplicate accounting,
+    /// confidence-tier protection, dry-run rollback, and full [`MapDb::rollback_batch`] support.
+    pub fn import_symbols(
+        &mut self,
+        req: &ImportSymbolsRequest,
+        symbols: &[(u32, String)],
+    ) -> Result<ImportSymbolsSummary, DbError> {
+        let sha = normalize_sha(&req.pe_sha256)?;
+        let batch_id = req.batch_id.trim();
+        if batch_id.is_empty() {
+            return Err(DbError::Message("batch_id cannot be empty".to_string()));
+        }
+        let agent_id = req.agent_id.trim();
+        if agent_id.is_empty() {
+            return Err(DbError::Message("agent_id cannot be empty".to_string()));
+        }
+        let fallback_label = req
+            .build_label
+            .clone()
+            .unwrap_or_else(|| build_id_for_sha(&sha));
+        let now = now_utc_iso();
+        let conf_i = req.confidence.as_i64();
+        let kind_str = req.kind.as_str();
+        let evidence_ref = req.evidence_ref.as_str();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let build = Self::upsert_build_in_tx(
+            &tx,
+            &fallback_label,
+            &sha,
+            req.image_base,
+            req.timestamp,
+            req.size_of_image,
+        )?;
+
+        let mut summary = ImportSymbolsSummary {
+            build_id: build.build_id.clone(),
+            batch_id: batch_id.to_string(),
+            dry_run: req.dry_run,
+            ..ImportSymbolsSummary::default()
+        };
+
+        {
+            let mut stmt_find_anchor = tx.prepare_cached(
+                "SELECT entity_id, confidence, status FROM build_anchors WHERE build_id = ? AND rva = ?",
+            )?;
+            let mut stmt_find_claim = tx.prepare_cached(
+                "SELECT name, signature, confidence, status FROM entity_claims WHERE entity_id = ?",
+            )?;
+            let mut stmt_insert_entity = tx.prepare_cached(
+                "INSERT INTO entities(kind, canonical_key, created_at_utc) VALUES (?, NULL, ?)",
+            )?;
+            let mut stmt_upsert_claim = tx.prepare_cached(
+                "INSERT INTO entity_claims(
+                    entity_id, name, signature, confidence, status, agent_id, batch_id, evidence_ref, updated_at_utc
+                ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                 ON CONFLICT(entity_id) DO UPDATE SET
+                    name = excluded.name,
+                    signature = excluded.signature,
+                    confidence = excluded.confidence,
+                    status = 'active',
+                    agent_id = excluded.agent_id,
+                    batch_id = excluded.batch_id,
+                    evidence_ref = excluded.evidence_ref,
+                    updated_at_utc = excluded.updated_at_utc",
+            )?;
+            let mut stmt_insert_claim_hist = tx.prepare_cached(
+                "INSERT INTO claim_history(
+                    entity_id, prev_name, new_name, prev_signature, new_signature,
+                    prev_confidence, new_confidence, prev_status, new_status,
+                    action, agent_id, batch_id, evidence_ref, recorded_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)",
+            )?;
+            let mut stmt_upsert_anchor = tx.prepare_cached(
+                "INSERT INTO build_anchors(
+                    build_id, rva, entity_id, confidence, status, agent_id, batch_id, evidence_ref, updated_at_utc
+                ) VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?)
+                 ON CONFLICT(build_id, rva) DO UPDATE SET
+                    entity_id = excluded.entity_id,
+                    confidence = excluded.confidence,
+                    status = 'active',
+                    agent_id = excluded.agent_id,
+                    batch_id = excluded.batch_id,
+                    evidence_ref = excluded.evidence_ref,
+                    updated_at_utc = excluded.updated_at_utc",
+            )?;
+            let mut stmt_insert_anchor_hist = tx.prepare_cached(
+                "INSERT INTO anchor_history(
+                    build_id, rva, entity_id, prev_entity_id, prev_confidence, new_confidence,
+                    prev_status, new_status, action, agent_id, batch_id, evidence_ref, recorded_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)",
+            )?;
+
+            let mut seen_rvas: HashSet<u32> = HashSet::with_capacity(symbols.len());
+
+            for (rva, raw_name) in symbols {
+                summary.total_input += 1;
+                let name = raw_name.trim();
+                if is_placeholder_symbol_name(name) {
+                    summary.skipped_placeholders += 1;
+                    continue;
+                }
+                if *rva == 0 || (req.size_of_image > 0 && *rva >= req.size_of_image) {
+                    summary.skipped_out_of_range += 1;
+                    continue;
+                }
+                if !seen_rvas.insert(*rva) {
+                    summary.skipped_duplicates += 1;
+                    continue;
+                }
+
+                let rva_i = *rva as i64;
+                let existing_anchor: Option<(i64, i64, String)> = stmt_find_anchor
+                    .query_row(params![build.build_id.as_str(), rva_i], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .optional()?;
+
+                match existing_anchor {
+                    None => {
+                        stmt_insert_entity.execute(params![kind_str, now.as_str()])?;
+                        let entity_id = tx.last_insert_rowid();
+                        stmt_upsert_claim.execute(params![
+                            entity_id,
+                            name,
+                            None::<&str>,
+                            conf_i,
+                            agent_id,
+                            batch_id,
+                            evidence_ref,
+                            now.as_str(),
+                        ])?;
+                        stmt_insert_claim_hist.execute(params![
+                            entity_id,
+                            None::<&str>,
+                            name,
+                            None::<&str>,
+                            None::<&str>,
+                            None::<i64>,
+                            conf_i,
+                            None::<&str>,
+                            "import_symbols",
+                            agent_id,
+                            batch_id,
+                            evidence_ref,
+                            now.as_str(),
+                        ])?;
+                        stmt_upsert_anchor.execute(params![
+                            build.build_id.as_str(),
+                            rva_i,
+                            entity_id,
+                            conf_i,
+                            agent_id,
+                            batch_id,
+                            evidence_ref,
+                            now.as_str(),
+                        ])?;
+                        stmt_insert_anchor_hist.execute(params![
+                            build.build_id.as_str(),
+                            rva_i,
+                            entity_id,
+                            None::<i64>,
+                            None::<i64>,
+                            conf_i,
+                            None::<&str>,
+                            "import_symbols",
+                            agent_id,
+                            batch_id,
+                            evidence_ref,
+                            now.as_str(),
+                        ])?;
+                        summary.inserted += 1;
+                    }
+                    Some((entity_id, prev_anchor_conf_i, prev_anchor_status))
+                        if prev_anchor_status != "active" =>
+                    {
+                        let existing_claim: Option<(String, Option<String>, i64, String)> =
+                            stmt_find_claim
+                                .query_row([entity_id], |r| {
+                                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                                })
+                                .optional()?;
+
+                        let mut write_claim = true;
+                        let mut claim_action = "import_reactivate";
+                        let mut new_sig: Option<&str> = None;
+
+                        if let Some((
+                            ref prev_name,
+                            ref prev_sig,
+                            prev_claim_conf_i,
+                            ref prev_claim_status,
+                        )) = existing_claim
+                        {
+                            if prev_claim_status == "active" {
+                                let prev_claim_conf = MapConfidence::from_i64(prev_claim_conf_i)?;
+                                if prev_name == name
+                                    && prev_claim_conf >= req.confidence
+                                    && (!req.force || prev_claim_conf == req.confidence)
+                                {
+                                    write_claim = false;
+                                } else if prev_claim_conf > req.confidence && !req.force {
+                                    summary.skipped_higher_confidence += 1;
+                                    continue;
+                                } else {
+                                    if prev_name == name {
+                                        new_sig = prev_sig.as_deref();
+                                    }
+                                    if req.force && prev_claim_conf > req.confidence {
+                                        claim_action = "import_force";
+                                    }
+                                }
+                            }
+                        }
+
+                        if write_claim {
+                            let (prev_name, prev_sig, prev_conf, prev_status) =
+                                match &existing_claim {
+                                    Some((n, s, c, st)) => (
+                                        Some(n.as_str()),
+                                        s.as_deref(),
+                                        Some(*c),
+                                        Some(st.as_str()),
+                                    ),
+                                    None => (None, None, None, None),
+                                };
+                            stmt_upsert_claim.execute(params![
+                                entity_id,
+                                name,
+                                new_sig,
+                                conf_i,
+                                agent_id,
+                                batch_id,
+                                evidence_ref,
+                                now.as_str(),
+                            ])?;
+                            stmt_insert_claim_hist.execute(params![
+                                entity_id,
+                                prev_name,
+                                name,
+                                prev_sig,
+                                new_sig,
+                                prev_conf,
+                                conf_i,
+                                prev_status,
+                                claim_action,
+                                agent_id,
+                                batch_id,
+                                evidence_ref,
+                                now.as_str(),
+                            ])?;
+                        }
+
+                        stmt_upsert_anchor.execute(params![
+                            build.build_id.as_str(),
+                            rva_i,
+                            entity_id,
+                            conf_i,
+                            agent_id,
+                            batch_id,
+                            evidence_ref,
+                            now.as_str(),
+                        ])?;
+                        stmt_insert_anchor_hist.execute(params![
+                            build.build_id.as_str(),
+                            rva_i,
+                            entity_id,
+                            Some(entity_id),
+                            Some(prev_anchor_conf_i),
+                            conf_i,
+                            Some(prev_anchor_status.as_str()),
+                            "import_reactivate",
+                            agent_id,
+                            batch_id,
+                            evidence_ref,
+                            now.as_str(),
+                        ])?;
+                        summary.inserted += 1;
+                    }
+                    Some((entity_id, prev_anchor_conf_i, prev_anchor_status)) => {
+                        let prev_anchor_conf = MapConfidence::from_i64(prev_anchor_conf_i)?;
+                        let existing_claim: Option<(String, Option<String>, i64, String)> =
+                            stmt_find_claim
+                                .query_row([entity_id], |r| {
+                                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                                })
+                                .optional()?;
+
+                        match existing_claim {
+                            Some((prev_name, prev_sig, prev_claim_conf_i, prev_claim_status))
+                                if prev_claim_status == "active" =>
+                            {
+                                let prev_claim_conf = MapConfidence::from_i64(prev_claim_conf_i)?;
+                                let eff_conf = prev_anchor_conf.min(prev_claim_conf);
+                                let max_conf = prev_anchor_conf.max(prev_claim_conf);
+
+                                if prev_name == name
+                                    && eff_conf >= req.confidence
+                                    && (!req.force
+                                        || (prev_anchor_conf == req.confidence
+                                            && prev_claim_conf == req.confidence))
+                                {
+                                    summary.unchanged += 1;
+                                    continue;
+                                }
+                                if max_conf > req.confidence && !req.force {
+                                    summary.skipped_higher_confidence += 1;
+                                    continue;
+                                }
+
+                                let action = if req.force && max_conf > req.confidence {
+                                    "import_force"
+                                } else if req.confidence > eff_conf {
+                                    "import_upgrade"
+                                } else {
+                                    "import_replace"
+                                };
+
+                                if prev_name != name || prev_claim_conf != req.confidence {
+                                    let new_sig = if prev_name == name {
+                                        prev_sig.as_deref()
+                                    } else {
+                                        None
+                                    };
+                                    stmt_upsert_claim.execute(params![
+                                        entity_id,
+                                        name,
+                                        new_sig,
+                                        conf_i,
+                                        agent_id,
+                                        batch_id,
+                                        evidence_ref,
+                                        now.as_str(),
+                                    ])?;
+                                    stmt_insert_claim_hist.execute(params![
+                                        entity_id,
+                                        Some(prev_name.as_str()),
+                                        name,
+                                        prev_sig.as_deref(),
+                                        new_sig,
+                                        Some(prev_claim_conf_i),
+                                        conf_i,
+                                        Some(prev_claim_status.as_str()),
+                                        action,
+                                        agent_id,
+                                        batch_id,
+                                        evidence_ref,
+                                        now.as_str(),
+                                    ])?;
+                                }
+
+                                if prev_anchor_conf != req.confidence {
+                                    stmt_upsert_anchor.execute(params![
+                                        build.build_id.as_str(),
+                                        rva_i,
+                                        entity_id,
+                                        conf_i,
+                                        agent_id,
+                                        batch_id,
+                                        evidence_ref,
+                                        now.as_str(),
+                                    ])?;
+                                    stmt_insert_anchor_hist.execute(params![
+                                        build.build_id.as_str(),
+                                        rva_i,
+                                        entity_id,
+                                        Some(entity_id),
+                                        Some(prev_anchor_conf_i),
+                                        conf_i,
+                                        Some(prev_anchor_status.as_str()),
+                                        action,
+                                        agent_id,
+                                        batch_id,
+                                        evidence_ref,
+                                        now.as_str(),
+                                    ])?;
+                                }
+
+                                summary.updated += 1;
+                            }
+                            other_claim => {
+                                let (prev_name, prev_sig, prev_conf, prev_status, claim_action) =
+                                    match &other_claim {
+                                        Some((n, s, c, st)) => (
+                                            Some(n.as_str()),
+                                            s.as_deref(),
+                                            Some(*c),
+                                            Some(st.as_str()),
+                                            "import_reactivate",
+                                        ),
+                                        None => (None, None, None, None, "import_symbols"),
+                                    };
+                                stmt_upsert_claim.execute(params![
+                                    entity_id,
+                                    name,
+                                    None::<&str>,
+                                    conf_i,
+                                    agent_id,
+                                    batch_id,
+                                    evidence_ref,
+                                    now.as_str(),
+                                ])?;
+                                stmt_insert_claim_hist.execute(params![
+                                    entity_id,
+                                    prev_name,
+                                    name,
+                                    prev_sig,
+                                    None::<&str>,
+                                    prev_conf,
+                                    conf_i,
+                                    prev_status,
+                                    claim_action,
+                                    agent_id,
+                                    batch_id,
+                                    evidence_ref,
+                                    now.as_str(),
+                                ])?;
+
+                                if req.confidence > prev_anchor_conf {
+                                    stmt_upsert_anchor.execute(params![
+                                        build.build_id.as_str(),
+                                        rva_i,
+                                        entity_id,
+                                        conf_i,
+                                        agent_id,
+                                        batch_id,
+                                        evidence_ref,
+                                        now.as_str(),
+                                    ])?;
+                                    stmt_insert_anchor_hist.execute(params![
+                                        build.build_id.as_str(),
+                                        rva_i,
+                                        entity_id,
+                                        Some(entity_id),
+                                        Some(prev_anchor_conf_i),
+                                        conf_i,
+                                        Some(prev_anchor_status.as_str()),
+                                        "import_upgrade",
+                                        agent_id,
+                                        batch_id,
+                                        evidence_ref,
+                                        now.as_str(),
+                                    ])?;
+                                }
+
+                                summary.inserted += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if req.dry_run {
+            tx.rollback()?;
+        } else {
+            tx.commit()?;
+        }
+        Ok(summary)
+    }
+
     /// Return active `(rva, name, effective_confidence)` overlays for `pe_sha256`.
     pub fn symbols_for_build(
         &self,
@@ -2176,5 +2747,202 @@ pub struct MapLiveSnapshot {
     pub data_version: i64,
     pub anchors: Vec<MapLiveAnchor>,
     pub recent_claims: Vec<ClaimHistoryRow>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{
+        is_placeholder_symbol_name, ImportSymbolsRequest, MapConfidence, MapDb, MapEntityKind,
+    };
+
+    static UNIT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn unit_temp_dir(label: &str) -> std::path::PathBuf {
+        let n = UNIT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "callscope_map_unit_{}_{}_{}",
+            std::process::id(),
+            n,
+            label
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create unit temp dir");
+        dir
+    }
+
+    #[test]
+    fn placeholder_symbol_name_detection() {
+        for placeholder in [
+            "",
+            "   ",
+            "\t\n",
+            "FUN_140001000",
+            "fun_140001000",
+            "FUN_140001000_1",
+            "sub_1000",
+            "SUB_14000ABCD",
+            "sub_1000_0",
+            "sub_1000_cold",
+            "fcn_140001000",
+            "fcn.140001000",
+            "nullsub_42",
+            "thunk_FUN_140001000",
+            "j_sub_1200",
+            "j_FUN_140001000",
+            "j_nullsub_7",
+            "loc_1004",
+            "locret_1050",
+            "DAT_140002000",
+            "LAB_140001020",
+            "unk_140002000",
+            "off_140002000",
+            "byte_140002000",
+            "word_140002002",
+            "dword_140002004",
+            "qword_140002008",
+            "xmmword_140002010",
+            "ymmword_140002020",
+            "  FUN_140001000  ",
+        ] {
+            assert!(
+                is_placeholder_symbol_name(placeholder),
+                "expected `{placeholder}` to be detected as placeholder"
+            );
+        }
+
+        for real in [
+            "sub_menu",
+            "sub_total",
+            "byte_count",
+            "word_wrap",
+            "fun_fact",
+            "data_ptr",
+            "label_text",
+            "Player::Update",
+            "sub_1000_init",
+            "FUN_140001000_helper",
+            "sub_",
+            "FUN_140001000_",
+            "offset_table",
+            "loc_manager",
+        ] {
+            assert!(
+                !is_placeholder_symbol_name(real),
+                "expected real symbol `{real}` NOT to be treated as placeholder"
+            );
+        }
+    }
+
+    #[test]
+    fn import_symbols_validates_inputs_and_reactivates_retracted_anchors() {
+        let dir = unit_temp_dir("reactivate");
+        let map_path = dir.join("unit.map.sqlite3");
+        let sha = "1111111111111111111111111111111111111111111111111111111111111111";
+        let mut db = MapDb::init(&map_path, Some("unit")).expect("init map");
+
+        let bad_batch = db.import_symbols(
+            &ImportSymbolsRequest {
+                pe_sha256: sha.to_string(),
+                build_label: Some("v1".to_string()),
+                image_base: 0x1_4000_0000,
+                timestamp: 1,
+                size_of_image: 0x10_000,
+                kind: MapEntityKind::Function,
+                confidence: MapConfidence::AiGuess,
+                agent_id: "tester".to_string(),
+                batch_id: "   ".to_string(),
+                evidence_ref: "symbol-import".to_string(),
+                force: false,
+                dry_run: false,
+            },
+            &[(0x1000, "Actor::Tick".to_string())],
+        );
+        assert!(bad_batch.is_err());
+
+        let bad_agent = db.import_symbols(
+            &ImportSymbolsRequest {
+                pe_sha256: sha.to_string(),
+                build_label: Some("v1".to_string()),
+                image_base: 0x1_4000_0000,
+                timestamp: 1,
+                size_of_image: 0x10_000,
+                kind: MapEntityKind::Function,
+                confidence: MapConfidence::AiGuess,
+                agent_id: "".to_string(),
+                batch_id: "b1".to_string(),
+                evidence_ref: "symbol-import".to_string(),
+                force: false,
+                dry_run: false,
+            },
+            &[(0x1000, "Actor::Tick".to_string())],
+        );
+        assert!(bad_agent.is_err());
+
+        // Seed an anchor + claim, then mark both retracted to test inactive-anchor reactivation.
+        let seed_req = ImportSymbolsRequest {
+            pe_sha256: sha.to_string(),
+            build_label: Some("v1".to_string()),
+            image_base: 0x1_4000_0000,
+            timestamp: 1,
+            size_of_image: 0x10_000,
+            kind: MapEntityKind::Function,
+            confidence: MapConfidence::AiGuess,
+            agent_id: "tester".to_string(),
+            batch_id: "seed".to_string(),
+            evidence_ref: "symbol-import".to_string(),
+            force: false,
+            dry_run: false,
+        };
+        let s1 = db
+            .import_symbols(&seed_req, &[(0x1000, "OldName".to_string())])
+            .expect("seed import");
+        assert_eq!(s1.inserted, 1);
+
+        db.conn
+            .execute("UPDATE build_anchors SET status = 'retracted' WHERE rva = 4096", [])
+            .expect("retract anchor");
+        db.conn
+            .execute("UPDATE entity_claims SET status = 'retracted'", [])
+            .expect("retract claim");
+        assert!(db
+            .symbols_for_build(sha, MapConfidence::AiGuess)
+            .unwrap()
+            .is_empty());
+
+        let react_req = ImportSymbolsRequest {
+            batch_id: "reactivate-1".to_string(),
+            confidence: MapConfidence::CarriedOver,
+            ..seed_req
+        };
+        let s2 = db
+            .import_symbols(&react_req, &[(0x1000, "ReactivatedName".to_string())])
+            .expect("reactivate import");
+        assert_eq!(s2.inserted, 1);
+        assert_eq!(s2.updated, 0);
+        assert_eq!(
+            db.symbols_for_build(sha, MapConfidence::AiGuess).unwrap(),
+            vec![(
+                0x1000,
+                "ReactivatedName".to_string(),
+                MapConfidence::CarriedOver
+            )]
+        );
+
+        // Rolling back reactivation restores retracted status cleanly.
+        let rb = db
+            .rollback_batch("reactivate-1", "undo")
+            .expect("rollback reactivation");
+        assert_eq!(rb.claims_reverted, 1);
+        assert_eq!(rb.anchors_reverted, 1);
+        assert!(db
+            .symbols_for_build(sha, MapConfidence::AiGuess)
+            .unwrap()
+            .is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 

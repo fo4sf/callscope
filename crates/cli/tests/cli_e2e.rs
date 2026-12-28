@@ -4667,3 +4667,305 @@ fn view_uses_names_of_the_program_the_database_was_made_from() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn map_import_symbols_and_rollback_e2e() {
+    let dir = temp_dir("map_import_symbols");
+    let v1 = fixture("fixture_v1.dll");
+    let v1_s = v1.to_str().unwrap();
+    let map_path = dir.join("game.map.sqlite3");
+    let map_s = map_path.to_str().unwrap();
+    let dry_only_map = dir.join("never_created.map.sqlite3");
+    let dry_only_s = dry_only_map.to_str().unwrap();
+    let snap_path = dir.join("import_snapshot.html");
+    let snap_s = snap_path.to_str().unwrap();
+
+    // Collect distinct valid function RVAs from fixture_v1.dll.
+    let funcs_j = assert_json_ok(&run_cli(["funcs", v1_s, "--json"]), "funcs fixture_v1");
+    let rvas: Vec<u32> = funcs_j["functions"]
+        .as_array()
+        .expect("functions array")
+        .iter()
+        .map(|f| f["primary_rva"].as_u64().expect("primary_rva") as u32)
+        .collect();
+    assert!(rvas.len() >= 10, "expected >= 10 functions in fixture_v1");
+
+    // 1. Pre-set one `confirmed` entry via `map set-name`.
+    assert_json_ok(
+        &run_cli([
+            "map",
+            "set-name",
+            v1_s,
+            &format!("0x{:x}", rvas[0]),
+            "PreConfirmed::Root",
+            "--map",
+            map_s,
+            "--confidence",
+            "confirmed",
+            "--agent",
+            "reviewer",
+            "--batch",
+            "seed-confirmed",
+            "--evidence",
+            "verified-export",
+            "--json",
+        ]),
+        "pre-set confirmed name",
+    );
+
+    // 2. Write a UTF-8 BOM JSON symbol file containing:
+    //    - rvas[0]: attempt to overwrite higher-confidence Confirmed name
+    //    - rvas[1..4]: 3 real names (`Player::Tick`, `Actor::Damage`, `sub_menu`)
+    //    - rvas[4..7]: 3 placeholders (`FUN_140001000`, `sub_1000`, `nullsub_42`)
+    //    - 0x7fff0000: out-of-range RVA
+    let bom_json_path = dir.join("bom_symbols.json");
+    let bom_json_s = bom_json_path.to_str().unwrap();
+    let mut sym_map = serde_json::Map::new();
+    for (rva, name) in [
+        (rvas[0], "AttemptedLowerOverwrite"),
+        (rvas[1], "Player::Tick"),
+        (rvas[2], "Actor::Damage"),
+        (rvas[3], "sub_menu"),
+        (rvas[4], "FUN_140001000"),
+        (rvas[5], "sub_1000"),
+        (rvas[6], "nullsub_42"),
+        (0x7fff_0000, "OutOfRange::Func"),
+    ] {
+        sym_map.insert(format!("0x{rva:x}"), Value::String(name.to_string()));
+    }
+    let json_body = serde_json::to_string_pretty(&sym_map).unwrap();
+    let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+    bom_bytes.extend_from_slice(json_body.as_bytes());
+    fs::write(&bom_json_path, &bom_bytes).expect("write UTF-8 BOM JSON");
+
+    // Dry-run against a non-existent map must not create the file on disk.
+    let dry_new = assert_json_ok(
+        &run_cli([
+            "map",
+            "import-symbols",
+            v1_s,
+            bom_json_s,
+            "--map",
+            dry_only_s,
+            "--dry-run",
+            "--json",
+        ]),
+        "dry-run on non-existent map",
+    );
+    assert_eq!(dry_new["dry_run"].as_bool(), Some(true));
+    assert_eq!(dry_new["inserted"].as_u64(), Some(4));
+    assert_eq!(dry_new["skipped_placeholders"].as_u64(), Some(3));
+    assert_eq!(dry_new["skipped_out_of_range"].as_u64(), Some(1));
+    assert!(
+        !dry_only_map.exists(),
+        "--dry-run must not create a new map file on disk"
+    );
+
+    // 3. Dry-run against the populated map -> verify counts and zero mutations.
+    let dry_j = assert_json_ok(
+        &run_cli([
+            "map",
+            "import-symbols",
+            v1_s,
+            bom_json_s,
+            "--map",
+            map_s,
+            "--confidence",
+            "carried_over",
+            "--batch",
+            "bulk-1",
+            "--dry-run",
+            "--json",
+        ]),
+        "map import-symbols --dry-run",
+    );
+    assert_eq!(dry_j["dry_run"].as_bool(), Some(true));
+    assert_eq!(dry_j["batch_id"].as_str(), Some("bulk-1"));
+    assert_eq!(dry_j["total_input"].as_u64(), Some(8));
+    assert_eq!(dry_j["inserted"].as_u64(), Some(3));
+    assert_eq!(dry_j["updated"].as_u64(), Some(0));
+    assert_eq!(dry_j["unchanged"].as_u64(), Some(0));
+    assert_eq!(dry_j["skipped_placeholders"].as_u64(), Some(3));
+    assert_eq!(dry_j["skipped_higher_confidence"].as_u64(), Some(1));
+    assert_eq!(dry_j["skipped_out_of_range"].as_u64(), Some(1));
+    assert_eq!(dry_j["skipped_duplicates"].as_u64(), Some(0));
+
+    let list_after_dry = assert_json_ok(
+        &run_cli(["map", "list", "--map", map_s, "--pe", v1_s, "--json"]),
+        "map list after dry-run",
+    );
+    assert_eq!(list_after_dry.as_array().map(Vec::len), Some(1));
+    assert_eq!(list_after_dry[0]["name"].as_str(), Some("PreConfirmed::Root"));
+
+    // 4. Actual bulk import of UTF-8 BOM JSON.
+    let imp_j = assert_json_ok(
+        &run_cli([
+            "map",
+            "import-symbols",
+            v1_s,
+            bom_json_s,
+            "--map",
+            map_s,
+            "--confidence",
+            "carried_over",
+            "--batch",
+            "bulk-1",
+            "--json",
+        ]),
+        "map import-symbols BOM JSON",
+    );
+    assert_eq!(imp_j["dry_run"].as_bool(), Some(false));
+    assert_eq!(imp_j["batch_id"].as_str(), Some("bulk-1"));
+    assert_eq!(imp_j["total_input"].as_u64(), Some(8));
+    assert_eq!(imp_j["inserted"].as_u64(), Some(3));
+    assert_eq!(imp_j["updated"].as_u64(), Some(0));
+    assert_eq!(imp_j["unchanged"].as_u64(), Some(0));
+    assert_eq!(imp_j["skipped_placeholders"].as_u64(), Some(3));
+    assert_eq!(imp_j["skipped_higher_confidence"].as_u64(), Some(1));
+    assert_eq!(imp_j["skipped_out_of_range"].as_u64(), Some(1));
+    assert_eq!(imp_j["skipped_duplicates"].as_u64(), Some(0));
+
+    // Verify Tier B clean-room default evidence (`symbol-import`, never local file path).
+    let show_tick = assert_json_ok(
+        &run_cli([
+            "map",
+            "show",
+            v1_s,
+            &format!("0x{:x}", rvas[1]),
+            "--map",
+            map_s,
+            "--json",
+        ]),
+        "map show Player::Tick",
+    );
+    assert_eq!(show_tick["name"].as_str(), Some("Player::Tick"));
+    assert_eq!(show_tick["evidence_ref"].as_str(), Some("symbol-import"));
+
+    // 5. Also import a CSV symbol file (with UTF-8 BOM) in human-readable mode.
+    let csv_path = dir.join("extra_symbols.csv");
+    let csv_s = csv_path.to_str().unwrap();
+    let csv_body = format!(
+        "rva,name\n0x{:x},CsvImported::Widget\n0x{:x},Player::Tick\n0x{:x},nullsub_99\n",
+        rvas[7], rvas[1], rvas[8]
+    );
+    let mut csv_bytes = vec![0xEF, 0xBB, 0xBF];
+    csv_bytes.extend_from_slice(csv_body.as_bytes());
+    fs::write(&csv_path, &csv_bytes).expect("write CSV symbols");
+
+    let csv_txt = assert_ok(
+        &run_cli([
+            "map",
+            "import-symbols",
+            v1_s,
+            csv_s,
+            "--map",
+            map_s,
+            "--confidence",
+            "carried_over",
+            "--batch",
+            "bulk-1",
+        ]),
+        "map import-symbols CSV human output",
+    );
+    assert!(csv_txt.contains("Symbol Import"), "{csv_txt}");
+    assert!(csv_txt.contains("bulk-1"), "{csv_txt}");
+    assert!(
+        csv_txt.contains("Rollback with: callscope map rollback --map"),
+        "expected rollback hint in text output:\n{csv_txt}"
+    );
+
+    // 6. Verify `map list` and `view --pe ... --map ... --snapshot-html ...` show imported names.
+    let list_j = assert_json_ok(
+        &run_cli(["map", "list", "--map", map_s, "--pe", v1_s, "--json"]),
+        "map list after imports",
+    );
+    let names: Vec<&str> = list_j
+        .as_array()
+        .expect("list array")
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert_eq!(names.len(), 5, "unexpected names: {names:?}");
+    for expected in [
+        "PreConfirmed::Root",
+        "Player::Tick",
+        "Actor::Damage",
+        "sub_menu",
+        "CsvImported::Widget",
+    ] {
+        assert!(
+            names.contains(&expected),
+            "missing `{expected}` in map list: {names:?}"
+        );
+    }
+    for forbidden in [
+        "AttemptedLowerOverwrite",
+        "FUN_140001000",
+        "sub_1000",
+        "nullsub_42",
+        "nullsub_99",
+        "OutOfRange::Func",
+    ] {
+        assert!(
+            !names.contains(&forbidden),
+            "forbidden `{forbidden}` should not be in map list: {names:?}"
+        );
+    }
+
+    assert_ok(
+        &run_cli([
+            "view",
+            "--pe",
+            v1_s,
+            "--map",
+            map_s,
+            "--snapshot-html",
+            snap_s,
+        ]),
+        "view --pe --map --snapshot-html",
+    );
+    let html = fs::read_to_string(&snap_path).expect("read snapshot html");
+    assert!(html.contains("OFFLINE SNAPSHOT"));
+    for expected in [
+        "PreConfirmed::Root",
+        "Player::Tick",
+        "Actor::Damage",
+        "sub_menu",
+        "CsvImported::Widget",
+    ] {
+        assert!(
+            html.contains(expected),
+            "snapshot HTML missing imported symbol `{expected}`"
+        );
+    }
+
+    // 7. Roll back `bulk-1` -> all bulk-imported names are gone, pre-existing confirmed stays.
+    let rb_j = assert_json_ok(
+        &run_cli([
+            "map",
+            "rollback",
+            "--map",
+            map_s,
+            "--batch",
+            "bulk-1",
+            "--json",
+        ]),
+        "map rollback bulk-1",
+    );
+    assert_eq!(rb_j["claims_reverted"].as_u64(), Some(4));
+    assert_eq!(rb_j["anchors_reverted"].as_u64(), Some(4));
+
+    let list_after_rb = assert_json_ok(
+        &run_cli(["map", "list", "--map", map_s, "--pe", v1_s, "--json"]),
+        "map list after rollback",
+    );
+    let remaining: Vec<&str> = list_after_rb
+        .as_array()
+        .expect("list array after rollback")
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert_eq!(remaining, vec!["PreConfirmed::Root"]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -13,10 +13,11 @@ pub use cache::{
     CacheStats, CacheTableCounts, DbError, CALLMAP_SCHEMA_V1, SQLITE_CACHE_SCHEMA_V1,
 };
 pub use map::{
-    AddNoteRequest, AnchorRecord, BuildRecord, CarryOverRequest, CarryOverSummary,
-    ClaimHistoryRow, EntityDetail, MapConfidence, MapDb, MapEntityKind, MapListEntry,
-    MapLiveAnchor, MapLiveSnapshot, NoteRecord, RollbackSummary, RosettaSeedRequest,
-    RosettaSeedSummary, SetNameOutcome, SetNameRequest, MAP_SCHEMA_V1,
+    is_placeholder_symbol_name, AddNoteRequest, AnchorRecord, BuildRecord, CarryOverRequest,
+    CarryOverSummary, ClaimHistoryRow, EntityDetail, ImportSymbolsRequest, ImportSymbolsSummary,
+    MapConfidence, MapDb, MapEntityKind, MapListEntry, MapLiveAnchor, MapLiveSnapshot, NoteRecord,
+    RollbackSummary, RosettaSeedRequest, RosettaSeedSummary, SetNameOutcome, SetNameRequest,
+    MAP_SCHEMA_V1,
 };
 pub use progress::{
     append_progress_event, current_result, decode_utf8_no_bom, import_c2scope_json,

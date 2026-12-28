@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use db::{
-    AddNoteRequest, CarryOverRequest, MapConfidence, MapDb, MapEntityKind, RosettaSeedRequest,
-    SetNameRequest, MAP_SCHEMA_V1,
+    is_placeholder_symbol_name, AddNoteRequest, CarryOverRequest, ImportSymbolsRequest,
+    MapConfidence, MapDb, MapEntityKind, RosettaSeedRequest, SetNameRequest, MAP_SCHEMA_V1,
 };
 use export::check_clean_room_leaks;
 use graph::CallGraph;
@@ -1190,6 +1190,455 @@ fn map_change_watermark_detects_note_only_rollback_and_errors_propagate() {
     let bad_map = MapDb::open_readonly(&wrong_db_path).expect("open empty sqlite readonly");
     assert!(bad_map.live_snapshot(None, 10).is_err());
     assert!(bad_map.show_by_build_anchor(&build.build_id, 0x1000).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_preview_keeps_unrelated_sqlite_intact_and_reads_committed_wal_rows() {
+    let dir = temp_dir("import_preview");
+    let unrelated = dir.join("unrelated.sqlite3");
+    let conn = rusqlite::Connection::open(&unrelated).unwrap();
+    conn.execute_batch("CREATE TABLE unrelated (x INTEGER); INSERT INTO unrelated VALUES (42);")
+        .unwrap();
+    drop(conn);
+    let original = fs::read(&unrelated).unwrap();
+    let preview = MapDb::open_import_preview(&unrelated).unwrap();
+    assert_eq!(preview.meta().unwrap()["map_schema"], MAP_SCHEMA_V1);
+    drop(preview);
+    assert_eq!(fs::read(&unrelated).unwrap(), original);
+
+    let path = dir.join("live.map.sqlite3");
+    let _map = MapDb::init(&path, Some("committed")).unwrap();
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer
+        .execute_batch(
+            "BEGIN IMMEDIATE;
+             UPDATE map_meta SET value = 'pending' WHERE key = 'game_id';",
+        )
+        .unwrap();
+    let preview = MapDb::open_import_preview(&path).unwrap();
+    assert_eq!(preview.meta().unwrap()["game_id"], "committed");
+    writer.execute_batch("ROLLBACK").unwrap();
+}
+
+#[test]
+fn map_import_symbols_filters_placeholders_respects_confidence_and_rolls_back() {
+    let dir = temp_dir("import_symbols");
+    let map_path = dir.join("import.map.sqlite3");
+    let sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+
+    // Sanity-check placeholder filter directly.
+    assert!(is_placeholder_symbol_name("FUN_140001000"));
+    assert!(is_placeholder_symbol_name("sub_1000"));
+    assert!(is_placeholder_symbol_name("nullsub_42"));
+    assert!(is_placeholder_symbol_name("j_sub_1200"));
+    assert!(is_placeholder_symbol_name("DAT_140002000"));
+    assert!(is_placeholder_symbol_name("loc_1004"));
+    assert!(is_placeholder_symbol_name("   "));
+    assert!(!is_placeholder_symbol_name("sub_menu"));
+    assert!(!is_placeholder_symbol_name("byte_count"));
+    assert!(!is_placeholder_symbol_name("fun_fact"));
+    assert!(!is_placeholder_symbol_name("Player::Update"));
+
+    let mut db = MapDb::init(&map_path, Some("synthetic")).expect("init map");
+
+    // Pre-seed:
+    // 1. Confirmed name at 0x1000 (must be protected against lower-confidence import without --force)
+    // 2. AiGuess name at 0x1050 with signature (will be upgraded to CarriedOver and later restored on rollback)
+    // 3. CarriedOver name at 0x1080 (exact unchanged duplicate must produce no redundant history)
+    let confirmed_out = db
+        .set_name(&SetNameRequest {
+            pe_sha256: sha.to_string(),
+            build_label: Some("v1".to_string()),
+            image_base: 0x1_4000_0000,
+            timestamp: 1,
+            size_of_image: 0x20_000,
+            rva: 0x1000,
+            kind: MapEntityKind::Function,
+            name: "VerifiedConfirmed".to_string(),
+            signature: Some("void VerifiedConfirmed(void)".to_string()),
+            confidence: MapConfidence::Confirmed,
+            agent_id: "reviewer".to_string(),
+            batch_id: "seed".to_string(),
+            evidence_ref: "manual".to_string(),
+            force: false,
+        })
+        .expect("seed confirmed");
+    let guess_out = db
+        .set_name(&SetNameRequest {
+            pe_sha256: sha.to_string(),
+            build_label: Some("v1".to_string()),
+            image_base: 0x1_4000_0000,
+            timestamp: 1,
+            size_of_image: 0x20_000,
+            rva: 0x1050,
+            kind: MapEntityKind::Function,
+            name: "InitialAiGuess".to_string(),
+            signature: Some("int(void*)".to_string()),
+            confidence: MapConfidence::AiGuess,
+            agent_id: "agent".to_string(),
+            batch_id: "seed".to_string(),
+            evidence_ref: "guess".to_string(),
+            force: false,
+        })
+        .expect("seed ai_guess");
+    let unchanged_out = db
+        .set_name(&SetNameRequest {
+            pe_sha256: sha.to_string(),
+            build_label: Some("v1".to_string()),
+            image_base: 0x1_4000_0000,
+            timestamp: 1,
+            size_of_image: 0x20_000,
+            rva: 0x1080,
+            kind: MapEntityKind::Function,
+            name: "AlreadyCarried".to_string(),
+            signature: None,
+            confidence: MapConfidence::CarriedOver,
+            agent_id: "agent".to_string(),
+            batch_id: "seed".to_string(),
+            evidence_ref: "reloc".to_string(),
+            force: false,
+        })
+        .expect("seed carried_over");
+
+    let symbols: Vec<(u32, String)> = vec![
+        // Placeholders (7)
+        (0x1100, "FUN_140001000".to_string()),
+        (0x1110, "sub_1000".to_string()),
+        (0x1120, "nullsub_42".to_string()),
+        (0x1130, "j_sub_1200".to_string()),
+        (0x1140, "DAT_140002000".to_string()),
+        (0x1150, "loc_1004".to_string()),
+        (0x1160, "   ".to_string()),
+        // Out of range (2): RVA 0 and RVA >= size_of_image
+        (0x0, "ZeroRvaFunc".to_string()),
+        (0x20_000, "PastEndFunc".to_string()),
+        // Real new names (4) + duplicate RVA (1)
+        (0x1200, "sub_menu".to_string()),
+        (0x1200, "sub_menu_duplicate".to_string()),
+        (0x1300, "byte_count".to_string()),
+        (0x1400, "fun_fact".to_string()),
+        (0x1500, "Player::Update".to_string()),
+        // Existing anchors: protected confirmed (1), upgraded ai_guess (1), unchanged (1)
+        (0x1000, "LowerConfidenceOverwrite".to_string()),
+        (0x1050, "UpgradedCarriedName".to_string()),
+        (0x1080, "AlreadyCarried".to_string()),
+    ];
+
+    let base_req = ImportSymbolsRequest {
+        pe_sha256: sha.to_string(),
+        build_label: Some("v1".to_string()),
+        image_base: 0x1_4000_0000,
+        timestamp: 1,
+        size_of_image: 0x20_000,
+        kind: MapEntityKind::Function,
+        confidence: MapConfidence::CarriedOver,
+        agent_id: "importer".to_string(),
+        batch_id: "bulk-1".to_string(),
+        evidence_ref: "symbol-import".to_string(),
+        force: false,
+        dry_run: true,
+    };
+
+    // 1. Dry-run produces exact counts without mutating DB or change_watermark().
+    let wm_before = db.change_watermark().expect("watermark before dry_run");
+    let dry_summary = db.import_symbols(&base_req, &symbols).expect("dry run");
+    assert!(dry_summary.dry_run);
+    assert_eq!(dry_summary.total_input, 17);
+    assert_eq!(dry_summary.inserted, 4);
+    assert_eq!(dry_summary.updated, 1);
+    assert_eq!(dry_summary.unchanged, 1);
+    assert_eq!(dry_summary.skipped_placeholders, 7);
+    assert_eq!(dry_summary.skipped_higher_confidence, 1);
+    assert_eq!(dry_summary.skipped_out_of_range, 2);
+    assert_eq!(dry_summary.skipped_duplicates, 1);
+    assert_eq!(
+        db.change_watermark().expect("watermark after dry_run"),
+        wm_before,
+        "dry_run must leave change_watermark() untouched"
+    );
+    assert_eq!(
+        db.symbols_for_build(sha, MapConfidence::AiGuess)
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // 2. Real import commits with identical counts and writes no redundant history for unchanged rows.
+    let unchanged_hist_before = db
+        .history(Some(unchanged_out.entity_id), None, 20)
+        .unwrap()
+        .len();
+    let real_req = ImportSymbolsRequest {
+        dry_run: false,
+        ..base_req.clone()
+    };
+    let real_summary = db.import_symbols(&real_req, &symbols).expect("real import");
+    assert!(!real_summary.dry_run);
+    assert_eq!(real_summary.build_id, dry_summary.build_id);
+    assert_eq!(real_summary.total_input, dry_summary.total_input);
+    assert_eq!(real_summary.inserted, dry_summary.inserted);
+    assert_eq!(real_summary.updated, dry_summary.updated);
+    assert_eq!(real_summary.unchanged, dry_summary.unchanged);
+    assert_eq!(
+        real_summary.skipped_placeholders,
+        dry_summary.skipped_placeholders
+    );
+    assert_eq!(
+        real_summary.skipped_higher_confidence,
+        dry_summary.skipped_higher_confidence
+    );
+    assert_eq!(
+        real_summary.skipped_out_of_range,
+        dry_summary.skipped_out_of_range
+    );
+    assert_eq!(
+        real_summary.skipped_duplicates,
+        dry_summary.skipped_duplicates
+    );
+
+    assert_eq!(
+        db.history(Some(unchanged_out.entity_id), None, 20)
+            .unwrap()
+            .len(),
+        unchanged_hist_before,
+        "unchanged duplicate must not append redundant claim_history rows"
+    );
+
+    let syms_after = db.symbols_for_build(sha, MapConfidence::AiGuess).unwrap();
+    assert_eq!(
+        syms_after,
+        vec![
+            (
+                0x1000,
+                "VerifiedConfirmed".to_string(),
+                MapConfidence::Confirmed
+            ),
+            (
+                0x1050,
+                "UpgradedCarriedName".to_string(),
+                MapConfidence::CarriedOver
+            ),
+            (
+                0x1080,
+                "AlreadyCarried".to_string(),
+                MapConfidence::CarriedOver
+            ),
+            (0x1200, "sub_menu".to_string(), MapConfidence::CarriedOver),
+            (0x1300, "byte_count".to_string(), MapConfidence::CarriedOver),
+            (0x1400, "fun_fact".to_string(), MapConfidence::CarriedOver),
+            (
+                0x1500,
+                "Player::Update".to_string(),
+                MapConfidence::CarriedOver
+            ),
+        ]
+    );
+    let clean_jsonl = db.export_jsonl(true).expect("clean-room export");
+    assert_eq!(check_clean_room_leaks(&clean_jsonl), Vec::<String>::new());
+
+    // 3. Confirmed name is protected against ai_guess without --force and overwritten with --force.
+    let ai_no_force = db
+        .import_symbols(
+            &ImportSymbolsRequest {
+                confidence: MapConfidence::AiGuess,
+                batch_id: "ai-no-force".to_string(),
+                force: false,
+                dry_run: false,
+                ..base_req.clone()
+            },
+            &[(0x1000, "AiGuessAttempt".to_string())],
+        )
+        .expect("ai_guess without force");
+    assert_eq!(ai_no_force.skipped_higher_confidence, 1);
+    assert_eq!(ai_no_force.updated, 0);
+    assert_eq!(
+        db.show_entity(confirmed_out.entity_id)
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("VerifiedConfirmed")
+    );
+
+    let ai_forced = db
+        .import_symbols(
+            &ImportSymbolsRequest {
+                confidence: MapConfidence::AiGuess,
+                batch_id: "ai-forced".to_string(),
+                force: true,
+                dry_run: false,
+                ..base_req.clone()
+            },
+            &[(0x1000, "ForcedAiName".to_string())],
+        )
+        .expect("ai_guess with force");
+    assert_eq!(ai_forced.updated, 1);
+    assert_eq!(ai_forced.skipped_higher_confidence, 0);
+    let forced_detail = db.show_entity(confirmed_out.entity_id).unwrap();
+    assert_eq!(forced_detail.name.as_deref(), Some("ForcedAiName"));
+    assert_eq!(forced_detail.claim_confidence, Some(MapConfidence::AiGuess));
+    assert_eq!(forced_detail.anchors[0].confidence, MapConfidence::AiGuess);
+
+    let rb_force = db
+        .rollback_batch("ai-forced", "undo")
+        .expect("rollback forced overwrite");
+    assert_eq!(rb_force.claims_reverted, 1);
+    assert_eq!(rb_force.anchors_reverted, 1);
+    let restored_confirmed = db.show_entity(confirmed_out.entity_id).unwrap();
+    assert_eq!(restored_confirmed.name.as_deref(), Some("VerifiedConfirmed"));
+    assert_eq!(
+        restored_confirmed.signature.as_deref(),
+        Some("void VerifiedConfirmed(void)")
+    );
+    assert_eq!(
+        restored_confirmed.claim_confidence,
+        Some(MapConfidence::Confirmed)
+    );
+    assert_eq!(
+        restored_confirmed.anchors[0].confidence,
+        MapConfidence::Confirmed
+    );
+
+    // 4. Rolling back bulk-1 removes all inserted names and restores overwritten lower-confidence
+    //    names while leaving untouched confirmed/carried names intact.
+    let rb = db
+        .rollback_batch("bulk-1", "undo")
+        .expect("rollback bulk-1");
+    assert_eq!(rb.claims_reverted, 5);
+    assert_eq!(rb.anchors_reverted, 5);
+    assert_eq!(
+        db.symbols_for_build(sha, MapConfidence::AiGuess).unwrap(),
+        vec![
+            (
+                0x1000,
+                "VerifiedConfirmed".to_string(),
+                MapConfidence::Confirmed
+            ),
+            (
+                0x1050,
+                "InitialAiGuess".to_string(),
+                MapConfidence::AiGuess
+            ),
+            (
+                0x1080,
+                "AlreadyCarried".to_string(),
+                MapConfidence::CarriedOver
+            ),
+        ]
+    );
+    let restored_guess = db.show_entity(guess_out.entity_id).unwrap();
+    assert_eq!(restored_guess.signature.as_deref(), Some("int(void*)"));
+    assert_eq!(restored_guess.claim_confidence, Some(MapConfidence::AiGuess));
+    assert_eq!(restored_guess.anchors[0].confidence, MapConfidence::AiGuess);
+
+    // 5. Re-importing after rollback works cleanly.
+    let reimport = db
+        .import_symbols(
+            &ImportSymbolsRequest {
+                batch_id: "bulk-2".to_string(),
+                dry_run: false,
+                ..base_req
+            },
+            &symbols,
+        )
+        .expect("re-import after rollback");
+    assert_eq!(reimport.inserted, 4);
+    assert_eq!(reimport.updated, 1);
+    assert_eq!(reimport.unchanged, 1);
+    assert_eq!(reimport.skipped_higher_confidence, 1);
+    assert_eq!(
+        db.symbols_for_build(sha, MapConfidence::AiGuess)
+            .unwrap()
+            .len(),
+        7
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn map_import_symbols_bulk_10k_single_transaction_and_rollback() {
+    let dir = temp_dir("import_symbols_10k");
+    let map_path = dir.join("bulk10k.map.sqlite3");
+    let sha = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+    let mut db = MapDb::init(&map_path, Some("bulk10k")).expect("init map");
+    let symbols: Vec<(u32, String)> = (0..10_000u32)
+        .map(|i| (0x1000 + i * 0x10, format!("Engine::Func_{i:05}")))
+        .collect();
+
+    let req = ImportSymbolsRequest {
+        pe_sha256: sha.to_string(),
+        build_label: Some("bulk-v1".to_string()),
+        image_base: 0x1_4000_0000,
+        timestamp: 42,
+        size_of_image: 0x200_000,
+        kind: MapEntityKind::Function,
+        confidence: MapConfidence::CarriedOver,
+        agent_id: "bulk-importer".to_string(),
+        batch_id: "bulk-10k".to_string(),
+        evidence_ref: "symbol-import".to_string(),
+        force: false,
+        dry_run: false,
+    };
+
+    let summary = db
+        .import_symbols(&req, &symbols)
+        .expect("bulk 10k import in single transaction");
+    assert_eq!(summary.total_input, 10_000);
+    assert_eq!(summary.inserted, 10_000);
+    assert_eq!(summary.updated, 0);
+    assert_eq!(summary.unchanged, 0);
+    assert_eq!(summary.skipped_placeholders, 0);
+    assert_eq!(summary.skipped_higher_confidence, 0);
+    assert_eq!(summary.skipped_out_of_range, 0);
+    assert_eq!(summary.skipped_duplicates, 0);
+
+    let snap = db
+        .live_snapshot(Some(sha), 10)
+        .expect("live_snapshot")
+        .expect("build exists");
+    assert_eq!(snap.anchors.len(), 10_000);
+    assert_eq!(snap.anchors[0].rva, 0x1000);
+    assert_eq!(snap.anchors[0].name, "Engine::Func_00000");
+    assert_eq!(snap.anchors[9_999].rva, 0x1000 + 9_999 * 0x10);
+    assert_eq!(snap.anchors[9_999].name, "Engine::Func_09999");
+
+    // Re-running identical import is an unchanged no-op.
+    let repeat = db
+        .import_symbols(
+            &ImportSymbolsRequest {
+                batch_id: "bulk-10k-repeat".to_string(),
+                ..req
+            },
+            &symbols,
+        )
+        .expect("repeat 10k import");
+    assert_eq!(repeat.unchanged, 10_000);
+    assert_eq!(repeat.inserted, 0);
+    assert_eq!(repeat.updated, 0);
+
+    // Roll back all 10,000 cleanly in one call.
+    let rb = db
+        .rollback_batch("bulk-10k", "undo-bulk")
+        .expect("rollback 10k batch");
+    assert_eq!(rb.claims_reverted, 10_000);
+    assert_eq!(rb.anchors_reverted, 10_000);
+
+    let snap_after = db
+        .live_snapshot(Some(sha), 10)
+        .expect("live_snapshot after rollback")
+        .expect("build still registered");
+    assert!(
+        snap_after.anchors.is_empty(),
+        "expected 0 active anchors after rollback, got {}",
+        snap_after.anchors.len()
+    );
+    assert!(db
+        .symbols_for_build(sha, MapConfidence::AiGuess)
+        .unwrap()
+        .is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }

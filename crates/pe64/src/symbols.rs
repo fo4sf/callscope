@@ -129,27 +129,41 @@ impl SymbolTable {
         out
     }
 
+    /// Return only explicitly loaded overlay `(rva, name)` pairs (excluding PE export fallback),
+    /// sorted by RVA ascending.
+    pub fn overlay_symbols(&self) -> Vec<(u32, &str)> {
+        let mut out: Vec<(u32, &str)> = self
+            .rva_to_name
+            .iter()
+            .map(|(&rva, name)| (rva, name.as_str()))
+            .collect();
+        out.sort_by_key(|&(rva, _)| rva);
+        out
+    }
+
     /// Load symbols from a file on disk, auto-detecting JSON (map / `c2builds` / array),
-    /// JSONL, or CSV format by extension and content. Returns count of symbols loaded.
+    /// JSONL, or CSV format by extension and content. Strips any leading UTF-8 BOM and
+    /// rejects UTF-16 BOMs with a clear error. Returns count of symbols loaded.
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<usize, PeError> {
         let path = path.as_ref();
-        let content = fs::read_to_string(path)?;
+        let bytes = fs::read(path)?;
+        let content = decode_symbol_file_bytes(&bytes)?;
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase());
 
         match ext.as_deref() {
-            Some("jsonl" | "ndjson") => self.load_jsonl_str(&content),
-            Some("csv" | "tsv") => self.load_csv_str(&content),
-            Some("json") => self.load_json_str(&content),
+            Some("jsonl" | "ndjson") => self.load_jsonl_str(content),
+            Some("csv" | "tsv") => self.load_csv_str(content),
+            Some("json") => self.load_json_str(content),
             _ => {
                 let trimmed = content.trim_start();
                 if trimmed.starts_with('{') || trimmed.starts_with('[') {
-                    self.load_json_str(&content)
-                        .or_else(|_| self.load_jsonl_str(&content))
+                    self.load_json_str(content)
+                        .or_else(|_| self.load_jsonl_str(content))
                 } else {
-                    self.load_csv_str(&content)
+                    self.load_csv_str(content)
                 }
             }
         }
@@ -160,6 +174,7 @@ impl SymbolTable {
     /// - `c2scope` `tools/c2builds/*.json` (`functions` object mapping name -> `[rva_hex, size, src, decorated]` or hex string/object)
     /// - JSON arrays of objects: `[{"rva": "0x1000", "name": "foo"}, ...]`
     pub fn load_json_str(&mut self, json: &str) -> Result<usize, PeError> {
+        let json = strip_utf8_bom_str(json);
         let val: Value =
             serde_json::from_str(json).map_err(|e| PeError::SymbolParse(e.to_string()))?;
 
@@ -247,6 +262,7 @@ impl SymbolTable {
     /// Load symbols from JSONL (one JSON object per line, e.g. `{"rva":"0x1000","name":"foo"}`
     /// or `{"0x1000":"foo"}`).
     pub fn load_jsonl_str(&mut self, text: &str) -> Result<usize, PeError> {
+        let text = strip_utf8_bom_str(text);
         let mut count = 0usize;
         for (line_no, raw_line) in text.lines().enumerate() {
             let line = raw_line.trim();
@@ -283,6 +299,7 @@ impl SymbolTable {
 
     /// Load symbols from CSV/TSV lines (`rva,name`, `va,name`, or `name,rva` with optional header).
     pub fn load_csv_str(&mut self, text: &str) -> Result<usize, PeError> {
+        let text = strip_utf8_bom_str(text);
         let mut count = 0usize;
         let mut saw_first = false;
         let mut name_first = false;
@@ -364,6 +381,26 @@ impl SymbolTable {
             ))
         })
     }
+}
+
+fn strip_utf8_bom_str(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
+}
+
+fn decode_symbol_file_bytes(bytes: &[u8]) -> Result<&str, PeError> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return Err(PeError::SymbolParse(
+            "symbol file starts with a UTF-16LE BOM (FF FE); please convert it to UTF-8".into(),
+        ));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return Err(PeError::SymbolParse(
+            "symbol file starts with a UTF-16BE BOM (FE FF); please convert it to UTF-8".into(),
+        ));
+    }
+    let rest = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    std::str::from_utf8(rest)
+        .map_err(|e| PeError::SymbolParse(format!("symbol file is not valid UTF-8: {e}")))
 }
 
 fn parse_addr_str(s: &str, hex_default: bool) -> Option<u64> {
@@ -448,7 +485,29 @@ fn split_csv_line(line: &str, delim: char) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::SymbolTable;
+    use crate::PeError;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_symbol_file(label: &str, ext: &str) -> std::path::PathBuf {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let suffix = if ext.is_empty() {
+            String::new()
+        } else {
+            format!(".{ext}")
+        };
+        std::env::temp_dir().join(format!(
+            "callscope_pe64_sym_test_{}_{}_{}{}",
+            std::process::id(),
+            n,
+            label,
+            suffix
+        ))
+    }
 
     #[test]
     fn tsv_symbols_preserve_commas_and_templates() {
@@ -481,6 +540,146 @@ rva\tname
             .expect("quoted CSV should still parse");
         assert_eq!(loaded_csv, 1);
         assert_eq!(csv.name_at(0x1240), Some("Example(int, double)"));
+    }
+
+    #[test]
+    fn overlay_symbols_excludes_pe_exports_and_sorts_by_rva() {
+        let mut syms = SymbolTable::new(0x1_4000_0000);
+        syms.export_rva_to_name
+            .insert(0x1000, "ExportOnly".to_string());
+        syms.export_name_to_rva
+            .insert("ExportOnly".to_string(), 0x1000);
+        syms.export_rva_to_name
+            .insert(0x2000, "ExportOverridden".to_string());
+        syms.export_name_to_rva
+            .insert("ExportOverridden".to_string(), 0x2000);
+
+        syms.insert(0x3000, "OverlayLater");
+        syms.insert(0x2000, "OverlayOverride");
+        syms.insert(0x1500, "OverlayEarlier");
+
+        assert_eq!(
+            syms.overlay_symbols(),
+            vec![
+                (0x1500, "OverlayEarlier"),
+                (0x2000, "OverlayOverride"),
+                (0x3000, "OverlayLater"),
+            ]
+        );
+        assert_eq!(
+            syms.all_symbols(),
+            vec![
+                (0x1000, "ExportOnly"),
+                (0x1500, "OverlayEarlier"),
+                (0x2000, "OverlayOverride"),
+                (0x3000, "OverlayLater"),
+            ]
+        );
+    }
+
+    #[test]
+    fn bom_handling_strips_utf8_and_rejects_utf16() {
+        // Direct string loaders strip leading UTF-8 BOM.
+        let mut j = SymbolTable::new(0x1_4000_0000);
+        assert_eq!(
+            j.load_json_str("\u{FEFF}{\"0x140001000\": \"JsonBomFunc\"}")
+                .expect("UTF-8 BOM JSON should parse"),
+            1
+        );
+        assert_eq!(j.overlay_name_at(0x1000), Some("JsonBomFunc"));
+
+        let mut jl = SymbolTable::new(0x1_4000_0000);
+        assert_eq!(
+            jl.load_jsonl_str("\u{FEFF}{\"rva\": \"0x1100\", \"name\": \"JsonlBomFunc\"}\n")
+                .expect("UTF-8 BOM JSONL should parse"),
+            1
+        );
+        assert_eq!(jl.overlay_name_at(0x1100), Some("JsonlBomFunc"));
+
+        let mut csv_hdr = SymbolTable::new(0x1_4000_0000);
+        assert_eq!(
+            csv_hdr
+                .load_csv_str("\u{FEFF}rva,name\n0x1200,CsvHeaderBomFunc\n")
+                .expect("UTF-8 BOM headered CSV should parse"),
+            1
+        );
+        assert_eq!(csv_hdr.overlay_name_at(0x1200), Some("CsvHeaderBomFunc"));
+
+        let mut csv_no_hdr = SymbolTable::new(0x1_4000_0000);
+        assert_eq!(
+            csv_no_hdr
+                .load_csv_str("\u{FEFF}0x1300,CsvNoHeaderBomFunc\n")
+                .expect("UTF-8 BOM headerless CSV should parse"),
+            1
+        );
+        assert_eq!(
+            csv_no_hdr.overlay_name_at(0x1300),
+            Some("CsvNoHeaderBomFunc")
+        );
+
+        // File loader strips UTF-8 BOM across JSON (including extensionless auto-detect), JSONL, and CSV.
+        let bom_json_path = temp_symbol_file("utf8_bom_json", "json");
+        let bom_auto_path = temp_symbol_file("utf8_bom_auto", "");
+        let bom_jsonl_path = temp_symbol_file("utf8_bom_jsonl", "jsonl");
+        let bom_csv_path = temp_symbol_file("utf8_bom_csv", "csv");
+        let utf16le_path = temp_symbol_file("utf16le", "json");
+        let utf16be_path = temp_symbol_file("utf16be", "json");
+
+        let mut json_bytes = vec![0xEF, 0xBB, 0xBF];
+        json_bytes.extend_from_slice(br#"{"0x140001400": "FileJsonBom"}"#);
+        fs::write(&bom_json_path, &json_bytes).expect("write bom json");
+        fs::write(&bom_auto_path, &json_bytes).expect("write bom auto json");
+
+        let mut jsonl_bytes = vec![0xEF, 0xBB, 0xBF];
+        jsonl_bytes.extend_from_slice(b"{\"rva\":\"0x1500\",\"name\":\"FileJsonlBom\"}\n");
+        fs::write(&bom_jsonl_path, &jsonl_bytes).expect("write bom jsonl");
+
+        let mut csv_bytes = vec![0xEF, 0xBB, 0xBF];
+        csv_bytes.extend_from_slice(b"rva,name\n0x1600,FileCsvBom\n");
+        fs::write(&bom_csv_path, &csv_bytes).expect("write bom csv");
+
+        fs::write(&utf16le_path, [0xFF, 0xFE, b'{', 0x00, b'}', 0x00]).expect("write utf16le");
+        fs::write(&utf16be_path, [0xFE, 0xFF, 0x00, b'{', 0x00, b'}']).expect("write utf16be");
+
+        let mut from_files = SymbolTable::new(0x1_4000_0000);
+        assert_eq!(from_files.load_file(&bom_json_path).expect("load bom json"), 1);
+        assert_eq!(from_files.overlay_name_at(0x1400), Some("FileJsonBom"));
+
+        let mut from_auto = SymbolTable::new(0x1_4000_0000);
+        assert_eq!(
+            from_auto.load_file(&bom_auto_path).expect("load extensionless bom json"),
+            1
+        );
+        assert_eq!(from_auto.overlay_name_at(0x1400), Some("FileJsonBom"));
+
+        assert_eq!(from_files.load_file(&bom_jsonl_path).expect("load bom jsonl"), 1);
+        assert_eq!(from_files.overlay_name_at(0x1500), Some("FileJsonlBom"));
+
+        assert_eq!(from_files.load_file(&bom_csv_path).expect("load bom csv"), 1);
+        assert_eq!(from_files.overlay_name_at(0x1600), Some("FileCsvBom"));
+
+        let err_le = from_files
+            .load_file(&utf16le_path)
+            .expect_err("UTF-16LE BOM must fail");
+        match err_le {
+            PeError::SymbolParse(msg) => assert!(msg.contains("UTF-16LE"), "unexpected msg: {msg}"),
+            other => panic!("expected PeError::SymbolParse for UTF-16LE, got {other:?}"),
+        }
+
+        let err_be = from_files
+            .load_file(&utf16be_path)
+            .expect_err("UTF-16BE BOM must fail");
+        match err_be {
+            PeError::SymbolParse(msg) => assert!(msg.contains("UTF-16BE"), "unexpected msg: {msg}"),
+            other => panic!("expected PeError::SymbolParse for UTF-16BE, got {other:?}"),
+        }
+
+        let _ = fs::remove_file(&bom_json_path);
+        let _ = fs::remove_file(&bom_auto_path);
+        let _ = fs::remove_file(&bom_jsonl_path);
+        let _ = fs::remove_file(&bom_csv_path);
+        let _ = fs::remove_file(&utf16le_path);
+        let _ = fs::remove_file(&utf16be_path);
     }
 }
 
