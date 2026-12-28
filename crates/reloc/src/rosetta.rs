@@ -13,6 +13,7 @@ use rtti::RttiIndex;
 use serde::{Deserialize, Serialize};
 
 use crate::matcher::{AnchorKind, MatchWave, RelocReport, RelocStatus};
+use crate::vtable::{VtableDiff, VtableSlotStatus};
 
 const HIGH_CONF_SCORE: f64 = 0.65;
 const HIGH_CONF_MARGIN: f64 = 0.10;
@@ -356,9 +357,13 @@ fn bare_import_key(raw: &str) -> bool {
     !raw.contains('!')
 }
 
-struct ScoreContext<'a, 't> {
+type AlignedSlotMap<'d> = HashMap<(&'d str, u32, usize), (u32, usize, bool)>;
+
+struct ScoreContext<'a, 't, 'd> {
     tgt_n: usize,
     exact_slot_idx: &'a HashMap<(&'t str, u32, usize), Vec<usize>>,
+    aligned_vtables: Option<&'a HashSet<(&'d str, u32)>>,
+    aligned_slots: Option<&'a AlignedSlotMap<'d>>,
     str_df: &'a HashMap<&'t str, usize>,
     rtti_df: &'a HashMap<&'t str, usize>,
     imp_df: &'a HashMap<&'t str, usize>,
@@ -369,11 +374,13 @@ fn score_pair(
     src: &PreparedRosettaFunc,
     tgt: &PreparedRosettaFunc,
     tgt_idx: usize,
-    ctx: &ScoreContext<'_, '_>,
+    ctx: &ScoreContext<'_, '_, '_>,
 ) -> (f64, Vec<String>) {
     let ScoreContext {
         tgt_n,
         exact_slot_idx,
+        aligned_vtables,
+        aligned_slots,
         str_df,
         rtti_df,
         imp_df,
@@ -383,10 +390,41 @@ fn score_pair(
     let mut score = 0.0f64;
     let mut has_semantic = false;
 
-    // 1. Exact or shifted RTTI vtable slot ownership.
+    // 1. Exact or shifted RTTI vtable slot ownership (reuse reloc.vtable_diffs when present).
     let mut best_vt_score = 0.0f64;
     let mut best_vt_signal: Option<String> = None;
     for (sc, soff, sidx) in &src.vtable_slots {
+        if aligned_vtables.is_some_and(|s| s.contains(&(sc.as_str(), *soff))) {
+            let Some(&(aligned_off, aligned_idx, is_strong)) =
+                aligned_slots.and_then(|m| m.get(&(sc.as_str(), *soff, *sidx)))
+            else {
+                continue;
+            };
+            for (tc, toff, tidx) in &tgt.vtable_slots {
+                if sc != tc || *toff != aligned_off || *tidx != aligned_idx {
+                    continue;
+                }
+                let (val, sig) = if is_strong {
+                    let unique_bonus = exact_slot_idx
+                        .get(&(tc.as_str(), *toff, *tidx))
+                        .is_some_and(|v| v.len() == 1 && v[0] == tgt_idx);
+                    let val = if unique_bonus { 0.70 } else { 0.60 };
+                    let sig = if sidx == tidx {
+                        format!("vtable:{sc}::slot_{sidx}")
+                    } else {
+                        format!("vtable_aligned:{sc}::slot_{sidx}->{tidx}")
+                    };
+                    (val, sig)
+                } else {
+                    (0.38, format!("vtable_changed:{sc}::slot_{sidx}->{tidx}"))
+                };
+                if val > best_vt_score {
+                    best_vt_score = val;
+                    best_vt_signal = Some(sig);
+                }
+            }
+            continue;
+        }
         for (tc, toff, tidx) in &tgt.vtable_slots {
             if sc != tc {
                 continue;
@@ -536,8 +574,45 @@ pub fn rosetta_match_prepared(
     target: &PreparedRosettaBinary,
     opts: &RosettaOptions,
 ) -> RosettaReport {
+    rosetta_match_prepared_inner(source, target, None, opts)
+}
+
+fn rosetta_match_prepared_inner(
+    source: &PreparedRosettaBinary,
+    target: &PreparedRosettaBinary,
+    vtable_diffs: Option<&[VtableDiff]>,
+    opts: &RosettaOptions,
+) -> RosettaReport {
     let t0 = Instant::now();
     let tgt_n = target.funcs.len();
+
+    let mut aligned_vtables_map: HashSet<(&str, u32)> = HashSet::new();
+    let mut aligned_slots_map: AlignedSlotMap<'_> = HashMap::new();
+    let has_aligned_diffs = if let Some(diffs) = vtable_diffs {
+        for vd in diffs {
+            aligned_vtables_map.insert((vd.class_name.as_str(), vd.subobject_offset));
+            for sd in &vd.slots {
+                if sd.is_pure_stub {
+                    continue;
+                }
+                if let (Some(oi), Some(ni)) = (sd.old_index, sd.new_index) {
+                    let is_strong = matches!(
+                        sd.status,
+                        VtableSlotStatus::Unchanged | VtableSlotStatus::SlotShifted { .. }
+                    );
+                    aligned_slots_map.insert(
+                        (vd.class_name.as_str(), vd.subobject_offset, oi),
+                        (vd.new_subobject_offset, ni, is_strong),
+                    );
+                }
+            }
+        }
+        !diffs.is_empty()
+    } else {
+        false
+    };
+    let aligned_vtables = has_aligned_diffs.then_some(&aligned_vtables_map);
+    let aligned_slots = has_aligned_diffs.then_some(&aligned_slots_map);
 
     // Build inverted indexes on target.
     let mut exact_slot_idx: HashMap<(&str, u32, usize), Vec<usize>> = HashMap::new();
@@ -616,6 +691,8 @@ pub fn rosetta_match_prepared(
     let score_ctx = ScoreContext {
         tgt_n,
         exact_slot_idx: &exact_slot_idx,
+        aligned_vtables,
+        aligned_slots,
         str_df: &str_df,
         rtti_df: &rtti_df,
         imp_df: &imp_df,
@@ -630,7 +707,15 @@ pub fn rosetta_match_prepared(
         let sf = &source.funcs[si];
         let mut postings: Vec<&[usize]> = Vec::new();
         for (cls, off, slot) in &sf.vtable_slots {
-            if let Some(v) = exact_slot_idx.get(&(cls.as_str(), *off, *slot)) {
+            if aligned_vtables.is_some_and(|s| s.contains(&(cls.as_str(), *off))) {
+                if let Some(&(new_off, new_slot, _)) =
+                    aligned_slots.and_then(|m| m.get(&(cls.as_str(), *off, *slot)))
+                {
+                    if let Some(v) = exact_slot_idx.get(&(cls.as_str(), new_off, new_slot)) {
+                        postings.push(v.as_slice());
+                    }
+                }
+            } else if let Some(v) = exact_slot_idx.get(&(cls.as_str(), *off, *slot)) {
                 postings.push(v.as_slice());
             }
             if let Some(v) = class_vtable_idx.get(cls.as_str()) {
@@ -897,7 +982,7 @@ pub fn rosetta_match_combined(
         limit: None,
         ..opts.clone()
     };
-    let mut base = rosetta_match_prepared(source, target, &inner_opts);
+    let mut base = rosetta_match_prepared_inner(source, target, Some(&reloc.vtable_diffs), &inner_opts);
 
     for m in &mut base.matches {
         let reloc_pick = reloc.match_for_old(m.source_rva).and_then(|rm| match rm.status {
@@ -2067,5 +2152,249 @@ mod tests {
         for lvl in [eval.high, eval.medium, eval.low, eval.low_rosetta_only, eval.reloc_raw] {
             assert_eq!(lvl.right + lvl.wrong + lvl.no_answer, eval.total_pairs);
         }
+    }
+
+    #[test]
+    fn combined_reuses_vtable_diffs_shifted_removed_changed_and_pure() {
+        use crate::vtable::{VtableDiff, VtableSlotDiff, VtableSlotStatus};
+
+        let mk_slot = |old_index: Option<usize>,
+                       new_index: Option<usize>,
+                       old_rva: Option<u32>,
+                       new_rva: Option<u32>,
+                       is_pure_stub: bool,
+                       status: VtableSlotStatus| VtableSlotDiff {
+            old_index,
+            new_index,
+            old_byte_offset: old_index.map(|i| (i * 8) as u32),
+            new_byte_offset: new_index.map(|i| (i * 8) as u32),
+            old_func_rva: old_rva,
+            new_func_rva: new_rva,
+            old_resolved_target_rva: old_rva,
+            new_resolved_target_rva: new_rva,
+            old_adjustor_delta: None,
+            new_adjustor_delta: None,
+            is_pure_stub,
+            similarity: if matches!(status, VtableSlotStatus::Inserted | VtableSlotStatus::Removed) {
+                0.0
+            } else {
+                0.90
+            },
+            status,
+        };
+
+        // Class `Widget` gained a new slot at index 1 (shifting old 1->2, 2->3), removed old 3,
+        // changed target at slot 0, and kept a _purecall stub at slot 4.
+        let source = mk_binary(vec![
+            mk_func(0x1000, 0, Some("Widget::changed_0"), &[("Widget", 0, 0)]),
+            mk_func(0x1010, 100, Some("Widget::slot_1"), &[("Widget", 0, 1)]),
+            mk_func(0x1020, 100, Some("Widget::slot_2"), &[("Widget", 0, 2)]),
+            mk_func(0x1030, 100, Some("Widget::removed_3"), &[("Widget", 0, 3)]),
+            mk_func(0x1040, 16, Some("Widget::pure_4"), &[("Widget", 0, 4)]),
+        ]);
+        let target = mk_binary(vec![
+            mk_func(0x2000, 0, Some("tgt_changed_0"), &[("Widget", 0, 0)]),
+            mk_func(0x2010, 100, Some("tgt_inserted_1"), &[("Widget", 0, 1)]),
+            mk_func(0x2020, 100, Some("tgt_shifted_from_1"), &[("Widget", 0, 2)]),
+            mk_func(0x2030, 100, Some("tgt_shifted_from_2"), &[("Widget", 0, 3)]),
+            mk_func(0x2040, 16, Some("tgt_pure_4"), &[("Widget", 0, 4)]),
+        ]);
+
+        let mut reloc = mk_reloc_report(vec![
+            mk_reloc_match(
+                0x1010,
+                0x2020,
+                MatchWave::ExactAnchor,
+                Some(AnchorKind::RttiVtableSlot),
+                0.99,
+                &["rtti_slot_shifted_1_to_2"],
+            ),
+            mk_reloc_match(
+                0x1020,
+                0x2030,
+                MatchWave::ExactAnchor,
+                Some(AnchorKind::RttiVtableSlot),
+                0.99,
+                &["rtti_slot_shifted_2_to_3"],
+            ),
+        ]);
+        reloc.vtable_diffs.push(VtableDiff {
+            class_name: "Widget".to_string(),
+            mangled_class_name: ".?AVWidget@@".to_string(),
+            subobject_offset: 0,
+            new_subobject_offset: 0,
+            is_primary: true,
+            base_subobject: None,
+            old_vtable_rva: 0x3000,
+            new_vtable_rva: 0x4000,
+            old_col_rva: 0x3100,
+            new_col_rva: 0x4100,
+            old_slot_count: 5,
+            new_slot_count: 5,
+            slots: vec![
+                mk_slot(
+                    Some(0),
+                    Some(0),
+                    Some(0x1000),
+                    Some(0x2000),
+                    false,
+                    VtableSlotStatus::TargetChanged,
+                ),
+                mk_slot(
+                    None,
+                    Some(1),
+                    None,
+                    Some(0x2010),
+                    false,
+                    VtableSlotStatus::Inserted,
+                ),
+                mk_slot(
+                    Some(1),
+                    Some(2),
+                    Some(0x1010),
+                    Some(0x2020),
+                    false,
+                    VtableSlotStatus::SlotShifted {
+                        old_index: 1,
+                        new_index: 2,
+                    },
+                ),
+                mk_slot(
+                    Some(2),
+                    Some(3),
+                    Some(0x1020),
+                    Some(0x2030),
+                    false,
+                    VtableSlotStatus::SlotShifted {
+                        old_index: 2,
+                        new_index: 3,
+                    },
+                ),
+                mk_slot(
+                    Some(3),
+                    None,
+                    Some(0x1030),
+                    None,
+                    false,
+                    VtableSlotStatus::Removed,
+                ),
+                mk_slot(
+                    Some(4),
+                    Some(4),
+                    Some(0x1040),
+                    Some(0x2040),
+                    true,
+                    VtableSlotStatus::Unchanged,
+                ),
+            ],
+        });
+
+        let report = rosetta_match_combined(&source, &target, &reloc, &RosettaOptions::default());
+
+        // 1. Shifted old slot_1 -> new slot_2 (must NOT match inserted neighbor at new slot_1).
+        let m1 = report
+            .matches
+            .iter()
+            .find(|m| m.source_rva == 0x1010)
+            .expect("Widget::slot_1");
+        assert_eq!(m1.confidence, RosettaConfidence::High, "slot_1: {m1:?}");
+        assert_eq!(m1.agreement, RosettaAgreement::BothAgree, "slot_1: {m1:?}");
+        assert_eq!(m1.target_rva, Some(0x2020), "slot_1: {m1:?}");
+        assert!(
+            m1.top_score >= 0.70,
+            "expected slot_1 top_score >= 0.70, got {m1:?}"
+        );
+        assert!(
+            m1.candidates[0]
+                .signals
+                .iter()
+                .any(|s| s == "vtable_aligned:Widget::slot_1->2"),
+            "expected vtable_aligned:Widget::slot_1->2, got {:?}",
+            m1.candidates[0].signals
+        );
+
+        // 2. Shifted old slot_2 -> new slot_3.
+        let m2 = report
+            .matches
+            .iter()
+            .find(|m| m.source_rva == 0x1020)
+            .expect("Widget::slot_2");
+        assert_eq!(m2.confidence, RosettaConfidence::High, "slot_2: {m2:?}");
+        assert_eq!(m2.agreement, RosettaAgreement::BothAgree, "slot_2: {m2:?}");
+        assert_eq!(m2.target_rva, Some(0x2030), "slot_2: {m2:?}");
+        assert!(
+            m2.candidates[0]
+                .signals
+                .iter()
+                .any(|s| s == "vtable_aligned:Widget::slot_2->3"),
+            "expected vtable_aligned:Widget::slot_2->3, got {:?}",
+            m2.candidates[0].signals
+        );
+
+        // 3. Removed old slot_3 must NOT match new slot_3 via raw slot index.
+        let m3 = report
+            .matches
+            .iter()
+            .find(|m| m.source_rva == 0x1030)
+            .expect("Widget::removed_3");
+        assert_eq!(m3.confidence, RosettaConfidence::None, "removed_3: {m3:?}");
+        assert_eq!(m3.agreement, RosettaAgreement::Unmatched, "removed_3: {m3:?}");
+        assert_eq!(m3.target_rva, None, "removed_3: {m3:?}");
+        assert!(m3.candidates.is_empty(), "removed_3: {m3:?}");
+
+        // 4. TargetChanged old slot_0 stays below default min_score=0.45 when uncorroborated.
+        let m0 = report
+            .matches
+            .iter()
+            .find(|m| m.source_rva == 0x1000)
+            .expect("Widget::changed_0");
+        assert_eq!(m0.confidence, RosettaConfidence::None, "changed_0: {m0:?}");
+        assert_eq!(m0.target_rva, None, "changed_0: {m0:?}");
+        assert!(m0.candidates.is_empty(), "changed_0: {m0:?}");
+
+        // 5. Pure-call stub at slot_4 is skipped and scores 0.0.
+        let m4 = report
+            .matches
+            .iter()
+            .find(|m| m.source_rva == 0x1040)
+            .expect("Widget::pure_4");
+        assert_eq!(m4.confidence, RosettaConfidence::None, "pure_4: {m4:?}");
+        assert!(m4.candidates.is_empty(), "pure_4: {m4:?}");
+
+        // Verify TargetChanged exact score is 0.38 with vtable_changed: signal when min_score is lowered.
+        let low_opts = RosettaOptions {
+            min_score: 0.25,
+            ..RosettaOptions::default()
+        };
+        let low_report = rosetta_match_combined(&source, &target, &reloc, &low_opts);
+        let m0_low = low_report
+            .matches
+            .iter()
+            .find(|m| m.source_rva == 0x1000)
+            .expect("Widget::changed_0 (low min_score)");
+        assert_eq!(m0_low.candidates.len(), 1, "changed_0 low: {m0_low:?}");
+        assert_eq!(m0_low.candidates[0].target_rva, 0x2000);
+        assert!(
+            (m0_low.candidates[0].score - 0.38).abs() < 1e-6,
+            "expected TargetChanged score 0.38, got {}",
+            m0_low.candidates[0].score
+        );
+        assert!(
+            m0_low.candidates[0]
+                .signals
+                .iter()
+                .any(|s| s == "vtable_changed:Widget::slot_0->0"),
+            "expected vtable_changed:Widget::slot_0->0, got {:?}",
+            m0_low.candidates[0].signals
+        );
+
+        // Standalone rosetta_match_prepared (no vtable_diffs) still uses raw slot matching.
+        let standalone = rosetta_match_prepared(&source, &target, &RosettaOptions::default());
+        let s1 = standalone
+            .matches
+            .iter()
+            .find(|m| m.source_rva == 0x1010)
+            .expect("standalone slot_1");
+        assert_eq!(s1.candidates.first().map(|c| c.target_rva), Some(0x2010));
     }
 }
