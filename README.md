@@ -15,6 +15,8 @@ The CLI can also unwind Windows minidumps, combine runtime traces with static ca
 
 ### Try one function
 
+> **Using the v0.1.10 download?** It has the call, class, comparison and report commands. `dump`, `map`, `db`, `rosetta`, `view` and `progress` came after it: [build from source](#option-2--build-from-source) or wait for the next release.
+
 With the CLI and native worker available, replace `demo.dll` and `entry_alpha` with a local file and an exported name. Use a separate log for each binary.
 
 ```sh

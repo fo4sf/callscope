@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="CallScope is a free tool that shows how a 64-bit Windows program is put together: its functions, and which one calls which. It runs on your own computer and never starts the program.">
+  <title>CallScope: see how a Windows program fits together</title>
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script src="demo.js" defer></script>
+</head>
+<body>
+<a href="#main" class="skip">Skip to content</a>
+<header>
+  <div class="wrap nav">
+    <a class="brand" href="#main"><img src="mark.svg" alt="" width="36" height="36">CallScope</a>
+    <nav aria-label="Main">
+      <a href="#how">How it works</a>
+      <a href="#start">Get started</a>
+      <a href="#questions">Questions</a>
+      <a class="github" href="https://github.com/fo4sf/callscope">GitHub</a>
+    </nav>
+  </div>
+</header>
+<main id="main">
+  <div class="wrap hero">
+    <section class="lead" aria-labelledby="title">
+      <h1 id="title">See how a program fits together.</h1>
+      <p>A program is thousands of small functions calling each other. CallScope reads a 64-bit Windows <code>.exe</code> or <code>.dll</code> and shows you which function calls which. It runs on your own computer and never starts the program.</p>
+      <div class="actions">
+        <a class="button" href="https://github.com/fo4sf/callscope/releases/latest"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v11m-5-5 5 5 5-5M3 14v3h14v-3"/></svg>Download from GitHub</a>
+        <a class="link" href="#start">How to use it</a>
+      </div>
+      <p class="small">Free and open source (MIT). For Windows and Linux.</p>
+    </section>
+    <section class="explorer" aria-label="Try it: a small example program">
+      <div class="panel-title"><span>Try it: click a function</span><span class="sample">Made-up example</span></div>
+      <div class="tree" role="group" aria-label="Select a function">
+        <svg class="edges" viewBox="0 0 500 240" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M250 40V63Q250 76 237 76H173Q160 76 160 89V120" data-edge="evaluate limit"/>
+          <path d="M250 40V63Q250 76 263 76H357Q370 76 370 89V120" data-edge="evaluate grade"/>
+          <path d="M160 120V145Q160 159 146 159H99Q85 159 85 173V200" data-edge="limit floor0"/>
+          <path d="M160 120V145Q160 159 174 159H225Q239 159 239 173V200" data-edge="limit cap100"/>
+        </svg>
+        <button type="button" aria-pressed="true" data-fn="evaluate">evaluate</button>
+        <button type="button" aria-pressed="false" data-fn="limit">limit</button>
+        <button type="button" aria-pressed="false" data-fn="grade">grade</button>
+        <button type="button" aria-pressed="false" data-fn="floor0">floor0</button>
+        <button type="button" aria-pressed="false" data-fn="cap100">cap100</button>
+      </div>
+      <div class="codehead">
+        <span id="selected">evaluate</span>
+        <div class="toggle" role="group" aria-label="What to show">
+          <button type="button" data-mode="about" aria-pressed="true">Calls</button><button type="button" data-mode="asm" aria-pressed="false">Assembly</button><button type="button" data-mode="c" aria-pressed="false">C</button>
+        </div>
+      </div>
+      <div class="view" aria-live="polite">
+        <div id="about">
+          <p id="what">Turns a raw number into pass or fail.</p>
+          <dl><div><dt>Called by</dt><dd id="callers">nothing (this is where it starts)</dd></div><div><dt>Calls</dt><dd id="callees">limit, grade</dd></div></dl>
+        </div>
+        <pre class="snippet" hidden><code id="code"></code></pre>
+        <p id="next" class="note" hidden>Assembly and C views are not in the v0.1.10 download. They are planned for the next release.</p>
+      </div>
+      <noscript><p class="note">In this example, evaluate calls limit and grade, and limit calls floor0 and cap100. Turn on JavaScript to click through it.</p></noscript>
+    </section>
+  </div>
+
+  <section id="how" class="wrap section wide" aria-labelledby="how-title">
+    <h2 id="how-title">How it works</h2>
+    <ol class="flow">
+      <li><h3>You pick a file</h3><p>Any 64-bit Windows program or DLL that you are allowed to inspect. It stays on your computer.</p></li>
+      <li><h3>CallScope reads it</h3><p>It finds the functions inside and follows the calls between them. It only reads the file; it never runs it.</p></li>
+      <li><h3>You ask questions</h3><p>What does this function call? Who calls it? How do I get from here to there? You can also save everything as one web page to click through.</p></li>
+    </ol>
+    <div class="columns">
+      <div>
+        <h3>In the download today (v0.1.10)</h3>
+        <ul>
+          <li>List and search functions</li>
+          <li>See callers, callees and the path between two functions</li>
+          <li>See C++ classes and their virtual functions</li>
+          <li>Compare two versions of a program</li>
+          <li>Save a clickable HTML report</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Planned for the next release</h3>
+        <ul>
+          <li>Read a function as assembly</li>
+          <li>Read it as C, using the Ghidra decompiler</li>
+          <li>Keep your own names and notes between versions</li>
+          <li>Watch progress on a live page</li>
+        </ul>
+        <p>These are already in the source code. You can <a class="textlink" href="https://github.com/fo4sf/callscope#option-2--build-from-source">build it yourself</a> to try them early.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="start" class="wrap section wide" aria-labelledby="start-title">
+    <h2 id="start-title">Get started</h2>
+    <div class="split">
+      <ol class="steps">
+        <li><h3>Download it</h3><p>Open the <a class="textlink" href="https://github.com/fo4sf/callscope/releases/latest">latest release on GitHub</a>. Under Assets, choose <span data-for="windows">the file ending in <code>windows-msvc.zip</code></span><span data-for="linux" hidden>the file ending in <code>linux-gnu.tar.gz</code></span>.</p></li>
+        <li><h3>Unpack it</h3><p><span data-for="windows">Right-click the ZIP and choose Extract All.</span><span data-for="linux" hidden>Run <code>tar -xzf</code> on the file.</span> CallScope has no installer.</p></li>
+        <li><h3>Open a terminal there</h3><p><span data-for="windows">Open the folder that holds <code>callscope.exe</code>, right-click an empty spot and choose Open in Terminal.</span><span data-for="linux" hidden>Use <code>cd</code> to go to the folder that holds <code>callscope</code>.</span> CallScope is a text tool, so you type commands instead of clicking.</p></li>
+        <li><h3>Try the commands</h3><p>Type your own file name in the box. Run the first command, pick a name from the list, and put it in the second box.</p></li>
+      </ol>
+      <div class="terminal">
+        <div class="panel-title">
+          <div class="toggle" role="group" aria-label="Your system">
+            <button type="button" data-os="windows" aria-pressed="true">Windows</button><button type="button" data-os="linux" aria-pressed="false">Linux</button>
+          </div>
+        </div>
+        <div class="fields">
+          <label>Your file <input id="file" value="demo.dll" spellcheck="false" autocomplete="off" autocapitalize="off"></label>
+          <label>Function <input id="func" value="entry_alpha" spellcheck="false" autocomplete="off" autocapitalize="off"></label>
+        </div>
+        <div class="commands">
+          <div><p>List the first 20 functions</p><code data-cmd="funcs {file} --limit 20">.\callscope.exe funcs demo.dll --limit 20</code><button type="button" class="copy" hidden>Copy</button></div>
+          <div><p>What does this function call?</p><code data-cmd="callees {file} {func} --depth 2">.\callscope.exe callees demo.dll entry_alpha --depth 2</code><button type="button" class="copy" hidden>Copy</button></div>
+          <div><p>Who calls it?</p><code data-cmd="callers {file} {func}">.\callscope.exe callers demo.dll entry_alpha</code><button type="button" class="copy" hidden>Copy</button></div>
+          <div><p>Save a report to open in your browser</p><code data-cmd="export {file} --html report.html">.\callscope.exe export demo.dll --html report.html</code><button type="button" class="copy" hidden>Copy</button></div>
+        </div>
+        <div role="status" id="feedback"></div>
+        <p class="note">What you type here stays in this page.</p>
+      </div>
+    </div>
+    <h3 class="gap">What an answer looks like</h3>
+    <pre class="output" tabindex="0" aria-label="Example output"><code>=== Callees of entry_alpha (0x1470) up to depth 2 ===
+Depth  Callee RVA  Kind        Via                   Callee
+-----  ----------  ----------  --------------------  ----------
+    1      0x15d0  DirectCall  entry_alpha (0x1470)  mid_beta
+    2      0x14f0  DirectCall  mid_beta (0x15d0)     leaf_gamma</code></pre>
+    <p>Read it as: <b>entry_alpha</b> calls <b>mid_beta</b>, and <b>mid_beta</b> calls <b>leaf_gamma</b>. The <code>0x</code> numbers say where each function sits in the file.</p>
+  </section>
+
+  <section class="wrap section" id="questions" aria-labelledby="questions-title">
+    <div>
+      <h2 id="questions-title">Questions</h2>
+      <p>Something not working, or not clear? <a class="textlink" href="https://github.com/fo4sf/callscope/issues">Tell us on GitHub</a>. Please describe the problem in words and don't attach programs or game files.</p>
+      <p><a class="textlink" href="https://github.com/fo4sf/callscope#readme">Read the full manual</a></p>
+    </div>
+    <div class="questions">
+      <details open><summary>Is my file uploaded anywhere?</summary><p>No. CallScope reads the file on your computer. This website has no upload, no account and no tracking.</p></details>
+      <details><summary>Windows shows a warning. Is that normal?</summary><p>Windows may warn about small tools it hasn't seen often. Only use the download from our GitHub page. You can check it too: run <code>Get-FileHash</code> on the ZIP and compare the result with <code>SHA256SUMS.txt</code> from the same release. If they differ, don't run it.</p></details>
+      <details><summary>Why do I see names like sub_1160?</summary><p>Most programs ship without their function names. CallScope then makes one from the function's place in the file. You can use that name in every command.</p></details>
+      <details><summary>Does it show every call?</summary><p>No. Some calls are only decided while a program runs, and CallScope never runs it. An empty list means no callers were found, not that there are none.</p></details>
+      <details><summary>Does it work with 32-bit programs, or Mac and Linux programs?</summary><p>No. CallScope runs on Windows and Linux, but the file you inspect must be a 64-bit Windows program or DLL. Packed or protected programs are not supported.</p></details>
+      <details><summary>What may I share?</summary><p>Keep programs, reports and logs to yourself, because they can contain other people's code. To share a result, use <code>export</code> with <code>--safe-summary-md</code>, and read the file before you post it.</p></details>
+    </div>
+  </section>
+
+  <section class="wrap section wide" aria-labelledby="words-title">
+    <h2 id="words-title">Words you will meet</h2>
+    <dl class="words">
+      <div><dt>Function</dt><dd>A small piece of a program that does one job.</dd></div>
+      <div><dt>Caller and callee</dt><dd>If A uses B, A is the caller and B is the callee.</dd></div>
+      <div><dt>DLL</dt><dd>A Windows file with functions that other programs share.</dd></div>
+      <div><dt>Assembly</dt><dd>The processor's own instructions, written as text.</dd></div>
+      <div><dt>Decompiled C</dt><dd>A readable guess at the original code. It can be wrong.</dd></div>
+      <div><dt>RVA</dt><dd>The place of something in a loaded program, such as <code>0x1470</code>.</dd></div>
+    </dl>
+  </section>
+</main>
+<footer><div class="wrap nav"><a class="brand" href="#main"><img src="mark.svg" alt="" width="28" height="28">CallScope</a>
+  <nav aria-label="Footer"><a href="https://github.com/fo4sf/callscope/releases">Downloads</a><a href="https://github.com/fo4sf/callscope/issues">Get help</a><a href="https://github.com/fo4sf/callscope/blob/main/LICENSE">License</a></nav></div></footer>
+</body>
+</html>
