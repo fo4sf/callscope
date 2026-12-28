@@ -214,6 +214,13 @@ pub struct RawSwitchTable {
     pub targets: Vec<u32>,
 }
 
+/// Half-open RVA interval `[start_rva, end_rva)` covered by the decompiler's basic blocks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CRange {
+    pub start_rva: u32,
+    pub end_rva: u32,
+}
+
 /// Parsed response for a single `decompile` worker RPC.
 #[derive(Debug, Clone, Default)]
 pub struct DecompWorkerReply {
@@ -224,6 +231,7 @@ pub struct DecompWorkerReply {
     pub c_code: Option<String>,
     pub signature: Option<String>,
     pub param_count: Option<usize>,
+    pub c_ranges: Vec<CRange>,
     pub discovered_callees: Vec<u32>,
     pub switch_tables: Vec<RawSwitchTable>,
     pub warnings: Vec<String>,
@@ -444,6 +452,10 @@ impl DecompWorker {
     }
 
     /// Decompile a single function by VA with optional lazy RTTI C declarations and prototype hint.
+    ///
+    /// Explicit signatures on registered functions, including callee declarations
+    /// in `c_decls`, can persist across requests. Use a fresh worker when comparing
+    /// independent signature hypotheses.
     pub fn decompile_one(
         &mut self,
         va: u64,
@@ -477,6 +489,12 @@ impl DecompWorker {
             .unwrap_or_default();
 
         if ok {
+            // Older workers omit coverage. Never substitute the disassembler's chunks.
+            let c_ranges = val
+                .get("c_ranges")
+                .and_then(|v| Vec::<CRange>::deserialize(v).ok())
+                .filter(|ranges| ranges.iter().all(|r| r.start_rva < r.end_rva))
+                .unwrap_or_default();
             let discovered_callees = val
                 .get("discovered_callees")
                 .and_then(Value::as_array)
@@ -511,6 +529,7 @@ impl DecompWorker {
                     .get("param_count")
                     .and_then(Value::as_u64)
                     .map(|n| n as usize),
+                c_ranges,
                 discovered_callees,
                 switch_tables,
                 warnings,

@@ -67,6 +67,9 @@ jobs:
               js_path.unlink(missing_ok=True)
           PY
 
+      - name: Test live-view behavior
+        run: node --test scripts/test_live_view.cjs
+
       - name: Run Python companion script tests
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
 
@@ -110,6 +113,8 @@ jobs:
 
       - name: Run Rust workspace unit tests, bins, pool_mock & live_view_e2e
         shell: pwsh
+        env:
+          CALLSCOPE_REQUIRE_NATIVE_DECOMP: "1"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked --workspace --lib --bins
@@ -139,6 +144,9 @@ jobs:
           finally:
               js_path.unlink(missing_ok=True)
           '@ | python -
+
+      - name: Test live-view behavior
+        run: node --test scripts/test_live_view.cjs
 
       - name: Run Python companion script tests
         shell: pwsh

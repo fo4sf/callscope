@@ -9,12 +9,13 @@ use std::thread;
 use std::time::Duration;
 
 use decomp::{
-    DecompPool, DecompPoolConfig, DecompStatus, WorkerBinary, PROTOCOL_VERSION,
+    DecompPool, DecompPoolConfig, DecompStatus, DecompiledFunction, WorkerBinary, PROTOCOL_VERSION,
 };
 use graph::CallGraph;
 use pe64::{
     Pe64, DOS_MAGIC, IMAGE_DIRECTORY_ENTRY_EXCEPTION, IMAGE_FILE_MACHINE_AMD64,
     IMAGE_SCN_CNT_CODE, IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ,
+    IMAGE_SCN_MEM_WRITE,
     PE32PLUS_MAGIC, PE_SIGNATURE,
 };
 use rtti::RttiIndex;
@@ -57,12 +58,25 @@ fn run_mock_worker() {
                 "pid": pid,
                 "rss_bytes": rss_bytes,
             }),
-            "register_symbols" => json!({
-                "id": id,
-                "ok": true,
-                "pid": pid,
-                "rss_bytes": rss_bytes,
-            }),
+            "register_symbols" => {
+                if mode == "normal" {
+                    let funcs = req["funcs"].as_array().unwrap();
+                    assert_eq!(funcs.len(), 6);
+                    assert!(funcs.iter().any(|f| f["name"] == "extra_code"));
+                    assert_eq!(req["data"], json!([
+                        {"va": 0x1_8000_2010u64, "name": "Lookup::scale", "size": 8, "readonly": true},
+                        {"va": 0x1_8000_4000u64, "name": "g_left", "size": 4, "readonly": false},
+                        {"va": 0x1_8000_4004u64, "name": "g_right", "size": 8, "readonly": false},
+                        {"va": 0x1_8000_41feu64, "name": "g_end", "size": 2, "readonly": false}
+                    ]));
+                }
+                json!({
+                    "id": id,
+                    "ok": true,
+                    "pid": pid,
+                    "rss_bytes": rss_bytes,
+                })
+            }
             "register_types" => json!({
                 "id": id,
                 "ok": true,
@@ -81,7 +95,7 @@ fn run_mock_worker() {
                 if mode == "crash_once" && name == "entry_alpha" {
                     std::process::exit(139);
                 }
-                json!({
+                let mut result = json!({
                     "id": id,
                     "ok": true,
                     "elapsed_ms": 1,
@@ -93,7 +107,17 @@ fn run_mock_worker() {
                     "discovered_callees": [],
                     "switch_tables": [],
                     "warnings": [],
-                })
+                });
+                // Simulate disjoint coverage, malformed coverage, and a legacy worker reply.
+                if name == "entry_alpha" {
+                    result["c_ranges"] = json!([
+                        {"start_rva": 0x1000, "end_rva": 0x100e},
+                        {"start_rva": 0x1020, "end_rva": 0x102e}
+                    ]);
+                } else if name == "dispatch_all" {
+                    result["c_ranges"] = json!([{"start_rva": 0x1010, "end_rva": 0x1000}]);
+                }
+                result
             }
             "shutdown" => {
                 let s = json!({ "id": id, "ok": true, "pid": pid, "rss_bytes": rss_bytes });
@@ -134,7 +158,7 @@ fn write_minimal_mock_pe(path: &std::path::Path) -> [u32; 5] {
     // Distinct body per slot so CallGraph does not fold them into one ICF cluster:
     // sub rsp, 0x28; mov eax, <i+1>; add rsp, 0x28; ret (14 bytes) spaced at 0x10-byte slots.
     let mut rvas = [0u32; 5];
-    let mut img = vec![0u8; 0xA00];
+    let mut img = vec![0u8; 0xC00];
 
     // Minimal UNWIND_INFO (version=1, flags=0, prolog=0, count=0, frame=0) at RDATA_RVA.
     img[RDATA_PTR..RDATA_PTR + 4].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
@@ -174,7 +198,7 @@ fn write_minimal_mock_pe(path: &std::path::Path) -> [u32; 5] {
 
     let coff = pe_off + 4;
     write_u16(&mut img, coff, IMAGE_FILE_MACHINE_AMD64);
-    write_u16(&mut img, coff + 2, 3); // .text, .rdata, .pdata
+    write_u16(&mut img, coff + 2, 4); // .text, .rdata, .pdata, .data
     write_u16(&mut img, coff + 16, 240);
     write_u16(&mut img, coff + 18, 0x2022); // DLL | EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
 
@@ -184,7 +208,7 @@ fn write_minimal_mock_pe(path: &std::path::Path) -> [u32; 5] {
     write_u64(&mut img, opt + 24, IMAGE_BASE);
     write_u32(&mut img, opt + 32, 0x1000);
     write_u32(&mut img, opt + 36, 0x200);
-    write_u32(&mut img, opt + 56, 0x4000);
+    write_u32(&mut img, opt + 56, 0x5000);
     write_u32(&mut img, opt + 60, 0x400);
     write_u32(&mut img, opt + 108, 16);
 
@@ -197,7 +221,7 @@ fn write_minimal_mock_pe(path: &std::path::Path) -> [u32; 5] {
     );
 
     let sec = opt + 240;
-    let sections: [(&[u8; 8], u32, u32, u32); 3] = [
+    let sections: [(&[u8; 8], u32, u32, u32); 4] = [
         (
             b".text\0\0\0",
             TEXT_RVA,
@@ -215,6 +239,12 @@ fn write_minimal_mock_pe(path: &std::path::Path) -> [u32; 5] {
             PDATA_RVA,
             PDATA_PTR as u32,
             IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+        ),
+        (
+            b".data\0\0\0",
+            0x4000,
+            0xA00,
+            IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE,
         ),
     ];
     for (i, (name, va, rp, chars)) in sections.iter().enumerate() {
@@ -268,6 +298,12 @@ fn main() {
     symbols.insert(gamma, "leaf_gamma");
     symbols.insert(clean, "hook_clean_frame");
     symbols.insert(cold, "hook_chained_cold");
+    symbols.insert(0x1080, "extra_code");
+    symbols.insert(0x2010, "Lookup::scale");
+    symbols.insert(0x4000, "g_left");
+    symbols.insert(0x4004, "g_right");
+    symbols.insert(0x41fe, "g_end");
+    symbols.insert(0x7000, "outside_image");
     let targets = [alpha, dispatch, gamma, clean, cold];
 
     // 1. Normal protocol roundtrip.
@@ -280,6 +316,22 @@ fn main() {
     assert_eq!(sum.errors, 0);
     assert_eq!(res[0].primary_rva, alpha);
     assert!(res[0].c_code.as_deref().unwrap().contains("entry_alpha"));
+    let dump = serde_json::to_value(&res[0]).unwrap();
+    assert_eq!(
+        dump["c_ranges"],
+        json!([
+            {"start_rva": alpha, "end_rva": alpha + 14},
+            {"start_rva": gamma, "end_rva": gamma + 14}
+        ])
+    );
+    assert!(res[1].c_ranges.is_empty());
+    assert!(res[2].c_ranges.is_empty());
+    let legacy = serde_json::to_value(&res[2]).unwrap();
+    assert!(legacy.get("c_ranges").is_none());
+    assert_eq!(
+        serde_json::from_value::<DecompiledFunction>(legacy).unwrap(),
+        res[2]
+    );
     println!("test pool_mock::normal_roundtrip ... ok");
 
     // 2. Recycling changes PID when recycle_after = 2.
@@ -342,6 +394,8 @@ fn main() {
     assert_eq!(res_icf[0].primary_rva, twin);
     assert_eq!(res_icf[0].status, DecompStatus::DedupedIcf { canonical_rva: canon });
     assert_eq!(res_icf[0].deduped_from_rva, Some(canon));
+    assert!(res_icf[0].c_ranges.is_empty());
+    assert_eq!(res_icf[1].c_ranges, res[0].c_ranges);
     assert_eq!(res_icf[1].primary_rva, canon);
     assert_eq!(res_icf[1].status, DecompStatus::Ok);
     println!("test pool_mock::exact_icf_dedup ... ok");

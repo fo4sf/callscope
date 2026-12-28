@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::disasm::{check_target_unpacked, DumpError};
 use crate::types::build_rtti_context_for_func;
 use crate::worker::{
-    DecompError, DecompWorker, RegisterSymbolsPayload, SymbolDataEntry, SymbolFuncEntry,
+    CRange, DecompError, DecompWorker, RegisterSymbolsPayload, SymbolDataEntry, SymbolFuncEntry,
     SymbolImportEntry, WorkerBinary, WorkerCallError, SYNTHETIC_IMPORT_BASE_VA,
 };
 
@@ -132,6 +132,9 @@ pub struct DecompiledFunction {
     pub signature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub param_count: Option<usize>,
+    /// Observed block coverage for this RVA. Empty if unavailable or deduplicated.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub c_ranges: Vec<CRange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discovered_callees: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -200,17 +203,6 @@ fn build_symbols_payload(
             });
         }
     }
-    // Also register overlay/export symbols whose target might be outside graph seed set.
-    for (rva, name) in symbols.all_symbols() {
-        if seen_funcs.insert(rva) && pe.section_of_rva(rva).is_some_and(|s| s.is_exec()) {
-            payload.funcs.push(SymbolFuncEntry {
-                va: pe.rva_to_va(rva),
-                name: name.to_string(),
-                noreturn: false,
-            });
-        }
-    }
-
     for (idx, imp) in pe.imports.iter().enumerate() {
         payload.imports.push(SymbolImportEntry {
             iat_va: pe.rva_to_va(imp.iat_rva),
@@ -235,19 +227,32 @@ fn build_symbols_payload(
             });
         }
     }
-    for (rva, name) in symbols.all_symbols() {
-        if seen_funcs.contains(&rva) || !seen_data.insert(rva) {
+    // Overlay and export names are unique and sorted by RVA. Classify each
+    // once so non-code names never enter the function deduplication set.
+    let names = symbols.all_symbols();
+    for (i, &(rva, name)) in names.iter().enumerate() {
+        if seen_funcs.contains(&rva) {
             continue;
         }
-        if let Some(sec) = pe.section_of_rva(rva) {
-            if !sec.is_exec() {
-                payload.data.push(SymbolDataEntry {
-                    va: pe.rva_to_va(rva),
-                    name: name.to_string(),
-                    size: 8,
-                    readonly: !sec.is_write(),
-                });
-            }
+        let Some(sec) = pe.section_of_rva(rva) else {
+            continue;
+        };
+        if sec.is_exec() {
+            payload.funcs.push(SymbolFuncEntry {
+                va: pe.rva_to_va(rva),
+                name: name.to_string(),
+                noreturn: false,
+            });
+        } else if !seen_data.contains(&rva) && pe.import_at_iat(rva).is_none() {
+            // Overlays lack widths. Bound the worker's eight-byte default so
+            // an earlier symbol cannot hide a nearby name in queryContainer.
+            let end = names.get(i + 1).map_or(sec.rva_end(), |&(next, _)| next.min(sec.rva_end()));
+            payload.data.push(SymbolDataEntry {
+                va: pe.rva_to_va(rva),
+                name: name.to_string(),
+                size: (end - rva).min(8),
+                readonly: !sec.is_write(),
+            });
         }
     }
 
@@ -531,6 +536,7 @@ impl DecompPool {
                                     c_code: reply.c_code,
                                     signature: reply.signature,
                                     param_count: reply.param_count,
+                                    c_ranges: reply.c_ranges,
                                     discovered_callees: reply.discovered_callees,
                                     switch_tables,
                                     warnings: reply.warnings,
@@ -557,6 +563,7 @@ impl DecompPool {
                                     c_code: None,
                                     signature: None,
                                     param_count: None,
+                                    c_ranges: Vec::new(),
                                     discovered_callees: Vec::new(),
                                     switch_tables: Vec::new(),
                                     warnings: Vec::new(),
@@ -591,6 +598,7 @@ impl DecompPool {
                                     c_code: None,
                                     signature: None,
                                     param_count: None,
+                                    c_ranges: Vec::new(),
                                     discovered_callees: Vec::new(),
                                     switch_tables: Vec::new(),
                                     warnings: Vec::new(),
@@ -659,6 +667,7 @@ impl DecompPool {
                     c_code: None,
                     signature: None,
                     param_count: None,
+                    c_ranges: Vec::new(),
                     discovered_callees: Vec::new(),
                     switch_tables: Vec::new(),
                     warnings: Vec::new(),
@@ -699,6 +708,8 @@ impl DecompPool {
                     canonical_rva: canonical,
                 };
                 cloned.deduped_from_rva = Some(canonical);
+                // No worker analyzed this twin. The ranges belong to the canonical RVA.
+                cloned.c_ranges.clear();
                 cloned.elapsed_ms = 0;
                 if let Some(cb) = &cfg.on_function_done {
                     cb(&cloned);

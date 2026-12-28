@@ -1,4 +1,4 @@
-//! Fixture-free subprocess E2E tests for `callscope progress` and `callscope view`.
+//! Fixture-free subprocess tests for progress, the live view and native dumps.
 //!
 //! Runs natively on both Windows and Linux without any precompiled PE fixture DLLs.
 
@@ -100,6 +100,153 @@ fn windows_native_worker_emits_c_and_assembly() {
     assert_eq!(counts["with_disassembly"], rows.len());
     assert_eq!(counts["match_checked"], 0);
     let _ = fs::remove_dir_all(out);
+}
+
+fn native_test_worker() -> Option<decomp::WorkerBinary> {
+    match decomp::locate_worker(None, None) {
+        Ok(worker) => Some(worker),
+        Err(e) => {
+            assert_ne!(std::env::var("CALLSCOPE_REQUIRE_NATIVE_DECOMP").as_deref(), Ok("1"), "{e}");
+            eprintln!("native worker unavailable, skipping native test: {e}");
+            None
+        }
+    }
+}
+
+#[test]
+fn dump_cli_symbols_reach_c_globals() {
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("cli_globals");
+    let dll = dir.join("globals.dll");
+    let overlay = dir.join("names.json");
+    let mut pe = build_minimal_synthetic_pe64();
+    // Add a writable, non-executable .data section and index one leaf function.
+    // The PE has no exports. Only --symbols can supply these three names.
+    pe.resize(0x600, 0);
+    let coff = 0x84;
+    let opt = coff + 20;
+    let data = opt + 240 + 40;
+    pe[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes());
+    pe[opt + 56..opt + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+    pe[data..data + 5].copy_from_slice(b".data");
+    for (offset, value) in [(8, 0x200u32), (12, 0x2000), (16, 0x200), (20, 0x400), (36, 0xc000_0040)] {
+        pe[data + offset..data + offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let exception = opt + 112 + 3 * 8;
+    pe[exception..exception + 4].copy_from_slice(&0x2040u32.to_le_bytes());
+    pe[exception + 4..exception + 8].copy_from_slice(&12u32.to_le_bytes());
+    pe[0x440..0x444].copy_from_slice(&0x1000u32.to_le_bytes());
+    pe[0x444..0x448].copy_from_slice(&0x1016u32.to_le_bytes());
+    pe[0x448..0x44c].copy_from_slice(&0x2050u32.to_le_bytes());
+    pe[0x450] = 1; // UNWIND_INFO version 1 with an empty prologue
+    pe[0x200..0x216].copy_from_slice(&[
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0, 0, // mov rax, [RVA 0x2000]
+        0x48, 0x03, 0x05, 0xfa, 0x0f, 0, 0, // add rax, [RVA 0x2008]
+        0x48, 0x33, 0x05, 0xfb, 0x0f, 0, 0, // xor rax, [RVA 0x2010]
+        0xc3,
+    ]);
+    fs::write(&dll, pe).unwrap();
+    fs::write(
+        &overlay,
+        r#"{"0x2000":"g_scale","0x2008":"g_bias","0x2010":"g_shared_tag"}"#,
+    ).unwrap();
+
+    // Run the actual CLI so the overlay parser and build_symbols_payload are
+    // both in the path. A name appearing only in an asm comment cannot pass.
+    for mode in ["c", "both"] {
+        let json = assert_json_ok(&run_cli([
+            "dump", dll.to_str().unwrap(), "0x1000", "--mode", mode,
+            "--symbols", overlay.to_str().unwrap(), "--workers", "1", "--json",
+            "--worker", worker.bin_path.to_str().unwrap(),
+            "--sleigh-dir", worker.sleigh_dir.to_str().unwrap(),
+        ]), "dump with global names");
+        let row = &json["functions"][0];
+        let c = if mode == "both" { &row["decomp"] } else { row };
+        assert_eq!(c["status"], "ok", "{c}");
+        let code = c["c_code"].as_str().expect("C output");
+        for name in ["g_scale", "g_bias", "g_shared_tag"] {
+            assert!(code.contains(name), "missing {name} in --mode {mode}: {code}");
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_scope_isolation_and_tail_ranges() {
+    use decomp::{DecompWorker, RegisterSymbolsPayload, SymbolDataEntry, SymbolFuncEntry};
+
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("native_scopes");
+    let path = dir.join("scopes.dll");
+    let mut pe = build_minimal_synthetic_pe64();
+    // Wrapper jumps across padding. The body reads an unnamed dword and
+    // two registered globals. A sibling sees the unnamed storage as a qword.
+    pe[0x200..0x205].copy_from_slice(&[0xe9, 0x1b, 0, 0, 0]);
+    pe[0x220..0x233].copy_from_slice(&[
+        0x8b, 0x05, 0xda, 0, 0, 0, 0x03, 0x05, 0xdc, 0, 0, 0, 0x03, 0x05, 0xde, 0, 0, 0, 0xc3,
+    ]);
+    pe[0x240..0x248].copy_from_slice(&[0x48, 0x8b, 0x05, 0xb9, 0, 0, 0, 0xc3]);
+    pe[0x260..0x266].copy_from_slice(&[0xe8, 0xdb, 0xff, 0xff, 0xff, 0xc3]);
+    fs::write(&path, pe).unwrap();
+    let base = 0x1_4000_0000u64;
+    let functions = [(0x1000, "Narrow::Read"), (0x1040, "Wide::Read"), (0x1060, "Call")];
+    let symbols = RegisterSymbolsPayload {
+        funcs: functions.iter().map(|&(rva, name)| SymbolFuncEntry {
+            va: base + rva, name: name.into(), noreturn: false,
+        }).collect(),
+        data: [(0x1108, "shared_count"), (0x1110, "Wide::extra_count")]
+            .into_iter().map(|(rva, name)| SymbolDataEntry {
+                va: base + rva, name: name.into(), size: 4, readonly: false,
+            }).collect(),
+        ..Default::default()
+    };
+    let run = |order: [usize; 3]| {
+        let mut child = DecompWorker::spawn(&worker, &path, &symbols, 30_000).unwrap();
+        let mut results = std::collections::BTreeMap::new();
+        for i in order {
+            let (rva, name) = functions[i];
+            let reply = child.decompile_one(base + rva, name, "", None, 10_000).unwrap();
+            results.insert(i, (reply.c_code.unwrap(), reply.c_ranges, reply.warnings));
+        }
+        child.shutdown();
+        results
+    };
+    let a = run([0, 1, 2]);
+    let b = run([2, 1, 0]);
+    assert_eq!(a, b);
+    assert!(a[&0].0.contains("shared_count") && a[&0].0.contains("extra_count"));
+    assert!(a[&2].0.contains("Wide::Read"));
+    let ranges: Vec<_> = a[&0].1.iter().map(|r| (r.start_rva, r.end_rva)).collect();
+    assert_eq!(ranges, [(0x1000, 0x1005), (0x1020, 0x1033)]);
+
+    // A real conflict with an explicitly registered four-byte global must be
+    // visible both in the C and in the warning list, only on the wide read.
+    let mut overlap = symbols.clone();
+    overlap.data.push(SymbolDataEntry {
+        va: base + 0x1100, name: "narrow_value".into(), size: 4, readonly: false,
+    });
+    let mut child = DecompWorker::spawn(&worker, &path, &overlap, 30_000).unwrap();
+    let warning = "WARNING: Globals starting with '_' overlap smaller symbols at the same address";
+    for i in [1, 0, 1] {
+        let (rva, name) = functions[i];
+        let reply = child.decompile_one(base + rva, name, "", None, 10_000).unwrap();
+        assert_eq!(reply.c_code.unwrap().contains(warning), i == 1);
+        assert_eq!(reply.warnings.iter().filter(|s| *s == warning).count(), usize::from(i == 1));
+    }
+    child.shutdown();
+
+    // Asking for an unregistered target must not name it for later callers.
+    let mut child = DecompWorker::spawn(&worker, &path, &Default::default(), 30_000).unwrap();
+    let mut read = |rva, name: &str| {
+        child.decompile_one(base + rva, name, "", None, 10_000).unwrap().c_code.unwrap()
+    };
+    let caller = read(0x1060, "Call");
+    for name in ["temporary_read", "Wide::Read", "temporary_read"] {
+        assert!(read(0x1040, name).contains(name));
+        assert_eq!(read(0x1060, "Call"), caller);
+    }
+    child.shutdown();
+    let _ = fs::remove_dir_all(dir);
 }
 
 fn http_raw(addr: SocketAddr, req: &[u8]) -> String {
@@ -1011,4 +1158,65 @@ fn map_import_symbols_synthetic_pe_and_rollback_e2e() {
     assert_eq!(remaining, vec!["PreConfirmed::Init"]);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_invoke_both_keeps_declared_passthrough_argument() {
+    use decomp::{DecompWorker, RegisterSymbolsPayload, SymbolFuncEntry};
+
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("invoke_both");
+    let path = dir.join("calls.dll");
+    let mut pe = build_minimal_synthetic_pe64();
+    // Win64 double InvokeBoth(double v, int mode) returns
+    // NS1::Wrap(v + 1.0, mode) + NS2::Wrap(v - 1.0, mode + 1).
+    // EDX reaches the first call unchanged. Only the second call writes it.
+    let caller = [
+        0x53, 0x48, 0x83, 0xec, 0x30,         // save rbx and reserve shadow space + two doubles
+        0x89, 0xd3,                           // mov ebx, edx
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20,   // save v
+        0xf2, 0x0f, 0x58, 0x05, 0xeb, 0, 0, 0, // addsd xmm0, [RVA 0x1100]
+        0xe8, 0x46, 0, 0, 0,                  // call NS1::Wrap
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x28,   // save first result
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20,   // reload v
+        0xf2, 0x0f, 0x5c, 0x05, 0xd2, 0, 0, 0, // subsd xmm0, [RVA 0x1100]
+        0x8d, 0x53, 1,                        // lea edx, [rbx+1]
+        0xe8, 0x4a, 0, 0, 0,                  // call NS2::Wrap
+        0xf2, 0x0f, 0x58, 0x44, 0x24, 0x28,   // add first result
+        0x48, 0x83, 0xc4, 0x30, 0x5b, 0xc3,
+    ];
+    pe[0x200..0x200 + caller.len()].copy_from_slice(&caller);
+    for (offset, op) in [(0x260, 0x58), (0x280, 0x5c)] {
+        // cvtsi2sd xmm1, edx followed by addsd/subsd xmm0, xmm1 and ret.
+        pe[offset..offset + 9].copy_from_slice(&[0xf2, 0x0f, 0x2a, 0xca, 0xf2, 0x0f, op, 0xc1, 0xc3]);
+    }
+    pe[0x300..0x308].copy_from_slice(&1.0f64.to_le_bytes());
+    fs::write(&path, pe).unwrap();
+
+    let base = 0x1_4000_0000u64;
+    let symbols = RegisterSymbolsPayload {
+        funcs: [(0x1000, "NS1::InvokeBoth"), (0x1060, "NS1::Wrap"), (0x1080, "NS2::Wrap")]
+            .into_iter()
+            .map(|(rva, name)| SymbolFuncEntry { va: base + rva, name: name.into(), noreturn: false })
+            .collect(),
+        ..Default::default()
+    };
+    let mut child = DecompWorker::spawn(&worker, &path, &symbols, 30_000).unwrap();
+    // Give only the first callee a source-backed declaration. A caller
+    // prototype alone does not establish what a callee consumes.
+    let reply = child.decompile_one(
+        base + 0x1000,
+        "NS1::InvokeBoth",
+        "extern float8 NS1::Wrap(float8 v,int4 mode);",
+        Some("float8 InvokeBoth(float8 v,int4 mode);"),
+        10_000,
+    ).unwrap();
+    child.shutdown();
+    let _ = fs::remove_dir_all(dir);
+    assert!(reply.warnings.is_empty(), "{:?}", reply.warnings);
+    let code = reply.c_code.unwrap();
+    let compact: String = code.split_whitespace().collect();
+    let (first, second) = compact.split_once("NS2::Wrap(").expect("cross-namespace call");
+    assert!(first.contains("Wrap(v+") && first.contains(",mode)"), "{code}");
+    assert!(second.starts_with("v-") && second.contains(",mode+1)"), "{code}");
 }

@@ -196,6 +196,7 @@ int main(int argc, char **argv) {
                             ++funcs_added;
                         }
                     }
+                    arch->finishFunctionBatch();
                 }
                 if (const auto *imports = req.get("imports"); imports && imports->kind == callscope::json::Value::Kind::Array) {
                     for (const auto &imp : imports->arr_val) {
@@ -276,6 +277,13 @@ int main(int argc, char **argv) {
                         << ",\"param_count\":" << dr.param_count
                         << ",\"discovered_callees\":";
                     write_u32_array(oss, dr.discovered_callees);
+                    oss << ",\"c_ranges\":[";
+                    for (size_t i = 0; i < dr.c_ranges.size(); ++i) {
+                        if (i > 0) oss << ',';
+                        oss << "{\"start_rva\":" << dr.c_ranges[i].start_rva
+                            << ",\"end_rva\":" << dr.c_ranges[i].end_rva << '}';
+                    }
+                    oss << ']';
                     oss << ",\"switch_tables\":[";
                     for (size_t i = 0; i < dr.switch_tables.size(); ++i) {
                         if (i > 0) oss << ',';

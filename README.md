@@ -440,6 +440,12 @@ callscope dump fixtures/build/fixture_v1.dll entry_alpha dispatch_all --mode bot
 callscope dump fixtures/build/fixture_v1.dll --all --mode c --workers 2 --discover --progress-log out/progress.jsonl --json
 ```
 
+With `--mode c --json`, inspect `functions[].c_code`. With `--mode both --json`, use `functions[].decomp.c_code`. A `--symbols` overlay can name functions and globals. A name alone does not establish a global's width or a function's signature.
+
+- `c_ranges` lists the retained basic blocks as half-open RVA intervals `[start_rva, end_rva)`. A tail jump can take the decompiler outside the assembly chunk. Older workers and deduplicated copies may omit ranges. Check `deduped_from_rva` for the analyzed function.
+- `warnings` includes Ghidra warning comments such as overlapping globals. Check both the diagnostics and the call sites. A repeatable inferred call can still drop an argument that passes through a register unchanged.
+- When using the worker protocol directly, explicit prototypes and function declarations can affect later calls on the same worker. Compare signature experiments in fresh workers with the same declarations.
+
 ### 21. `rosetta` — Cross-Game "Rosetta Stone" Structural Matcher & Map Seeding
 Flags: `[--source-map <map.sqlite3>] [--source-symbols <file>] [--target-symbols <file>] [--use-exports] [--use-rtti] [--include-unnamed] [--matched-only] [--limit <N>] [--filter <pat>] [--min-score <0..=1>] [--top <N>] [--seed-map <target.sqlite3>] [--seed-min-score <0..=1>] [--seed-min-margin <0..=1>] [--target-label <label>] [--agent <id>] [--batch <id>]`
 

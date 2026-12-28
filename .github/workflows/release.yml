@@ -53,8 +53,18 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Build native C++ callscope-decomp worker (MSVC /MT static CRT)
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cmake -S worker -B target/worker-build
+          cmake --build target/worker-build --config Release --parallel
+          .\target\worker-build\Release\callscope-decomp.exe --version
+
       - name: Run Windows unit tests & Clippy gate
         shell: pwsh
+        env:
+          CALLSCOPE_REQUIRE_NATIVE_DECOMP: "1"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked --workspace --lib --bins
@@ -69,12 +79,8 @@ jobs:
           $env:PYTHONDONTWRITEBYTECODE = "1"
           python -m unittest scripts/test_scripts.py -v
 
-      - name: Build native C++ callscope-decomp worker (MSVC /MT static CRT)
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cmake -S worker -B target/worker-build
-          cmake --build target/worker-build --config Release --parallel
+      - name: Test live-view behavior
+        run: node --test scripts/test_live_view.cjs
 
       - name: Build release binary (static CRT — no VCRUNTIME140.dll dependency)
         shell: pwsh
@@ -204,6 +210,9 @@ jobs:
           cargo test --workspace
           cargo clippy --workspace --all-targets -- -D warnings
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
+
+      - name: Test live-view behavior
+        run: node --test scripts/test_live_view.cjs
 
       - name: Build release binary
         run: cargo build --release --locked --bin callscope
