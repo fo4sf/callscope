@@ -200,8 +200,16 @@ struct SnapshotPayload<'a> {
     omitted_unstarted: usize,
 }
 
+#[derive(Clone)]
+struct HistoryRow {
+    event: ProgressEvent,
+    from_c2: bool,
+}
+
 struct InnerState {
     binary_name: String,
+    /// A nonzero PE/cache base takes precedence over every map snapshot.
+    catalog_base: u64,
     image_base: u64,
     /// Hash of the program on the page, when a database, `--pe` or `--pe` seed gave one.
     pe_sha256: Option<String>,
@@ -223,8 +231,8 @@ struct InnerState {
     /// which the two files were read never matters.
     log: ProgressLedger,
     c2: ProgressLedger,
-    timelines: HashMap<u32, VecDeque<ProgressEvent>>,
-    feed: VecDeque<ProgressEvent>,
+    timelines: HashMap<u32, VecDeque<HistoryRow>>,
+    feed: VecDeque<HistoryRow>,
     recent_rvas: Vec<String>,
 }
 
@@ -289,19 +297,37 @@ struct LoadedMap {
     snapshot: Option<MapLiveSnapshot>,
 }
 
+#[derive(Debug)]
+enum MapLoadError {
+    Read(String),
+    Ambiguous(usize),
+}
+
+impl std::fmt::Display for MapLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(msg) => f.write_str(msg),
+            Self::Ambiguous(count) => write!(
+                f,
+                "`--map` holds names for {count} builds and it is not known which one is shown; pass --pe <game.exe> to pick the right one"
+            ),
+        }
+    }
+}
+
 /// Hash of the build whose names are shown. Refuses to guess between several builds in a map,
 /// because names would land on wrong functions.
 fn pick_map_build_from_db(
     db: &MapDb,
     pe_sha256: Option<&str>,
     map_pin: Option<&str>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, MapLoadError> {
     if let Some(sha) = pe_sha256 {
         return Ok(Some(sha.to_string()));
     }
     let builds = db
         .builds_identity()
-        .map_err(|e| format!("failed to read the builds in `--map`: {e}"))?;
+        .map_err(|e| MapLoadError::Read(format!("failed to read the builds in `--map`: {e}")))?;
     if let Some(pin) = map_pin {
         if builds.iter().any(|(sha, _)| sha == pin) {
             return Ok(Some(pin.to_string()));
@@ -310,10 +336,7 @@ fn pick_map_build_from_db(
     match builds.as_slice() {
         [] => Ok(None),
         [(sha, _)] => Ok(Some(sha.clone())),
-        _ => Err(format!(
-            "`--map` holds names for {} builds and it is not known which one is shown; pass --pe <game.exe> to pick the right one",
-            builds.len()
-        )),
+        _ => Err(MapLoadError::Ambiguous(builds.len())),
     }
 }
 
@@ -322,13 +345,13 @@ fn load_map_from_db(
     db: &MapDb,
     pe_sha256: Option<&str>,
     map_pin: Option<&str>,
-) -> Result<LoadedMap, String> {
+) -> Result<LoadedMap, MapLoadError> {
     let watermark = map_watermark(db);
     let sha = pick_map_build_from_db(db, pe_sha256, map_pin)?;
     let snapshot = match sha {
         Some(sha) => db
             .live_snapshot(Some(&sha), 0)
-            .map_err(|e| format!("failed to read map snapshot: {e}"))?,
+            .map_err(|e| MapLoadError::Read(format!("failed to read map snapshot: {e}")))?,
         None => None,
     };
     Ok(LoadedMap {
@@ -449,6 +472,7 @@ impl InnerState {
 
         let mut state = Self {
             binary_name,
+            catalog_base: image_base,
             image_base,
             pe_sha256,
             map_pin: None,
@@ -472,7 +496,7 @@ impl InnerState {
 
         let mut map_watermark = None;
         if let Some(map_path) = &cfg.map {
-            if !map_path.exists() {
+            if matches!(map_path.try_exists(), Ok(false)) {
                 if strict_missing {
                     return Err(format!("map DB `{}` does not exist", map_path.display()));
                 }
@@ -481,7 +505,8 @@ impl InnerState {
             } else {
                 let db = MapDb::open_readonly(map_path)
                     .map_err(|e| format!("failed to open map DB `{}`: {e}", map_path.display()))?;
-                let loaded = load_map_from_db(&db, state.pe_sha256.as_deref(), None)?;
+                let loaded = load_map_from_db(&db, state.pe_sha256.as_deref(), None)
+                    .map_err(|e| e.to_string())?;
                 let guessed = state.pe_sha256.is_none() && cfg.db.is_some();
                 map_watermark = loaded.watermark.clone();
                 state.apply_map(loaded, false, false);
@@ -555,15 +580,50 @@ impl InnerState {
         }
     }
 
-    /// Forget all names, for a map that was deleted, unreadable, or no longer has this build.
-    fn clear_map(&mut self) -> bool {
+    /// Invalidate c2 addresses under the same lock as the base change. The watcher
+    /// will read the file again, even when its timestamp and size have not changed.
+    fn set_map_base(&mut self, map_base: u64) -> bool {
+        if self.catalog_base != 0 || self.image_base == map_base {
+            return false;
+        }
+        self.image_base = map_base;
+        self.clear_c2();
+        self.feed.retain(|row| !row.from_c2);
+        self.timelines.retain(|_, rows| {
+            rows.retain(|row| !row.from_c2);
+            !rows.is_empty()
+        });
+        self.recent_rvas.clear();
+        true
+    }
+
+    fn clear_map_names(&mut self) -> bool {
         let had_names = !self.map_anchors.is_empty() || self.build_id.is_some() || self.map_loaded;
         self.map_anchors.clear();
-        self.map_pin = None;
         self.build_id = None;
         self.build_label = None;
         self.map_loaded = false;
         had_names
+    }
+
+    /// The map was removed or confirmed to no longer contain the selected build.
+    fn clear_map(&mut self) -> (bool, bool) {
+        let had_names = self.clear_map_names();
+        self.map_pin = None;
+        let base_changed = self.set_map_base(0);
+        (had_names || base_changed, base_changed)
+    }
+
+    /// A failed read hides names, but cannot establish that the selected build
+    /// or the base used to normalize the c2 results has changed.
+    fn map_load_failed(&mut self, error: &MapLoadError) -> bool {
+        match error {
+            MapLoadError::Read(_) => {
+                self.clear_map_names();
+                false
+            }
+            MapLoadError::Ambiguous(_) => self.clear_map().1,
+        }
     }
 
     /// Apply a map snapshot loaded outside the write lock, recording only changed RVAs in
@@ -574,7 +634,8 @@ impl InnerState {
         record_highlights: bool,
         clear_prev_highlights: bool,
     ) -> (bool, bool) {
-        let base_before = self.image_base;
+        let base_changed =
+            self.set_map_base(loaded.snapshot.as_ref().map_or(0, |snap| snap.image_base));
         let was_loaded = self.map_loaded;
         self.map_loaded = true;
         let Some(snap) = loaded.snapshot else {
@@ -595,12 +656,9 @@ impl InnerState {
             self.map_pin = None;
             self.build_id = None;
             self.build_label = None;
-            return (had_data || !was_loaded, false);
+            return (had_data || !was_loaded || base_changed, base_changed);
         };
 
-        if self.image_base == 0 && snap.image_base > 0 {
-            self.image_base = snap.image_base;
-        }
         let build_changed = self.build_id.as_deref() != Some(snap.build_id.as_str())
             || self.build_label.as_deref() != Some(snap.build_label.as_str());
         // Stay on this build, also when names for another one are added later.
@@ -637,9 +695,8 @@ impl InnerState {
             }
         }
 
-        let changed =
-            anchors_changed || build_changed || !was_loaded || self.image_base != base_before;
-        (changed, self.image_base != base_before)
+        let changed = anchors_changed || build_changed || !was_loaded || base_changed;
+        (changed, base_changed)
     }
 
     /// Compare newly read c2scope results with the ones on the page. Needs no write access, so
@@ -672,7 +729,7 @@ impl InnerState {
     /// Returns the previous results, so that the caller can drop them after releasing the lock.
     fn apply_c2(&mut self, update: C2Update) -> ProgressLedger {
         for ev in update.changed {
-            self.push_history(ev);
+            self.push_history(ev, true);
         }
         std::mem::replace(&mut self.c2, update.ledger)
     }
@@ -695,26 +752,67 @@ impl InnerState {
             .filter_map(|(_, fp)| fp.current().cloned())
             .collect();
         for ev in c2_rows {
-            self.push_history(ev);
+            self.push_history(ev, true);
         }
+    }
+
+    /// Replay the log before publishing the first page. A poll reads at most
+    /// one chunk. Stop at the initial length even if a writer keeps appending.
+    fn replay_progress(
+        &mut self,
+        tailer: &mut ProgressTailer,
+        snapshot: bool,
+    ) -> Result<(), String> {
+        let path = tailer.path().to_path_buf();
+        let initial_len = || match fs::metadata(&path) {
+            Ok(meta) => Ok(meta.len()),
+            Err(e) if !snapshot && e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+            Err(e) => Err(format!("failed to read progress log '{}': {e}", path.display())),
+        };
+        let mut end = initial_len()?;
+        let mut rotated = false;
+        while tailer.offset() < end {
+            let start = tailer.offset();
+            let (events, reset) = tailer
+                .poll()
+                .map_err(|e| format!("failed to read progress log: {e}"))?;
+            if reset {
+                if snapshot {
+                    return Err("progress log was replaced while loading, retry the snapshot".into());
+                }
+                // poll already read the first chunk of the replacement. Keep it, but
+                // let the watcher finish if the writer rotates repeatedly at startup.
+                self.reset_progress_events();
+                end = if rotated { 0 } else { initial_len()? };
+                rotated = true;
+            } else if tailer.offset() == start {
+                // A trailing incomplete row belongs to the next live poll.
+                break;
+            }
+            for ev in events {
+                self.record_event(ev);
+            }
+        }
+        Ok(())
     }
 
     /// Add one row of the progress log.
     fn record_event(&mut self, ev: ProgressEvent) {
         self.log_events += 1;
         self.log.record(ev.clone());
-        self.push_history(ev);
+        self.push_history(ev, false);
     }
 
     /// Show an event in the function's history and in the feed, whatever result counts.
-    fn push_history(&mut self, ev: ProgressEvent) {
+    fn push_history(&mut self, ev: ProgressEvent, from_c2: bool) {
         let rva_hex = ev.rva_hex.clone();
         let tl = self.timelines.entry(ev.rva).or_default();
-        tl.push_back(ev.clone());
+        let row = HistoryRow { event: ev, from_c2 };
+        tl.push_back(row.clone());
         while tl.len() > MAX_TIMELINE_PER_FUNC {
             tl.pop_front();
         }
-        self.feed.push_front(ev);
+        self.feed.push_front(row);
         while self.feed.len() > MAX_FEED_EVENTS {
             self.feed.pop_back();
         }
@@ -1154,13 +1252,7 @@ pub fn build_snapshot_html(
                 prog_path.display()
             ));
         }
-        let mut tailer = ProgressTailer::new(prog_path);
-        let (evs, _) = tailer
-            .poll()
-            .map_err(|e| format!("failed to read progress log: {e}"))?;
-        for ev in evs {
-            inner.record_event(ev);
-        }
+        inner.replay_progress(&mut ProgressTailer::new(prog_path), true)?;
     }
     let (safe_summary_md, _) = inner.safe_summary()?;
     let title = inner.binary_name.clone();
@@ -1187,7 +1279,7 @@ pub fn build_snapshot_html(
     let snap = SnapshotPayload {
         overview,
         functions,
-        feed: inner.feed.iter().collect(),
+        feed: inner.feed.iter().map(|row| &row.event).collect(),
         safe_summary_md,
         omitted_unstarted,
     };
@@ -1240,12 +1332,7 @@ pub fn start_server(
             eprintln!("waiting for progress: {}", prog_path.display());
             inner.set_waiting("progress", Some(short_source_label("progress", prog_path)));
         } else if let Some(t) = tailer.as_mut() {
-            let (evs, _) = t.poll().map_err(|e| {
-                format!("failed to read progress log `{}`: {e}", prog_path.display())
-            })?;
-            for ev in evs {
-                inner.record_event(ev);
-            }
+            inner.replay_progress(t, false)?;
         }
     }
 
@@ -1317,8 +1404,12 @@ pub fn start_server(
 
             // 1. Tail progress JSONL ledger.
             if let (Some(prog_path), Some(t)) = (&watch_shared.cfg.progress, tailer.as_mut()) {
-                if !prog_path.exists() {
-                    let was_reset = matches!(t.poll(), Ok((_, true)));
+                if matches!(prog_path.try_exists(), Ok(false)) {
+                    // Polling here could consume and discard a newly created file.
+                    let was_reset = t.offset() != 0;
+                    if was_reset {
+                        *t = ProgressTailer::new(prog_path);
+                    }
                     if was_reset || !prog_waiting || !last_prog_error.is_empty() {
                         let mut g = watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
                         if was_reset {
@@ -1455,12 +1546,14 @@ pub fn start_server(
 
             // 3. Poll MapDb cross-connection watermark & load snapshot strictly outside write lock.
             if let Some(map_path) = &watch_shared.cfg.map {
-                if !map_path.exists() {
+                if matches!(map_path.try_exists(), Ok(false)) {
                     if map_was_missing {
                         if !map_cleared || !map_waiting || !last_map_error.is_empty() {
                             let mut g =
                                 watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
-                            changed |= g.clear_map();
+                            let (map_changed, base_changed) = g.clear_map();
+                            changed |= map_changed;
+                            c2_retry_needed |= base_changed;
                             changed |=
                                 g.set_waiting("map", Some(short_source_label("map", map_path)));
                             changed |= g.set_source_error("map", None);
@@ -1512,7 +1605,8 @@ pub fn start_server(
                                             c2_retry_needed = true;
                                         }
                                     }
-                                    Err(e) => {
+                                    Err(error) => {
+                                        let e = error.to_string();
                                         last_map_watermark = wm;
                                         if e != last_map_error || !map_cleared || map_waiting {
                                             eprintln!("warning: {e}");
@@ -1520,7 +1614,7 @@ pub fn start_server(
                                                 .inner
                                                 .write()
                                                 .unwrap_or_else(|e| e.into_inner());
-                                            g.clear_map();
+                                            c2_retry_needed |= g.map_load_failed(&error);
                                             g.set_waiting("map", None);
                                             g.set_source_error("map", Some(e.clone()));
                                             map_cleared = true;
@@ -1912,7 +2006,7 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result
                 .feed
                 .iter()
                 .take(limit)
-                .cloned()
+                .map(|row| row.event.clone())
                 .collect();
             let body = serde_json::to_vec(&json!({ "events": events }))
                 .unwrap_or_else(|_| b"{}".to_vec());
@@ -2108,7 +2202,7 @@ fn handle_api_function_detail(shared: &SharedServer, rva: u32) -> (&'static str,
         let timeline: Vec<ProgressEvent> = g
             .timelines
             .get(&rva)
-            .map(|dq| dq.iter().rev().cloned().collect())
+            .map(|dq| dq.iter().rev().map(|row| row.event.clone()).collect())
             .unwrap_or_default();
         let build_id_opt = g.build_id.clone();
         let pe_seed_detail = g.pe_seed.as_ref().map(|seed| {
@@ -2652,6 +2746,66 @@ mod tests {
     }
 
     #[test]
+    fn live_replay_recovers_from_rotation_without_mixing_logs() {
+        let dir = temp_dir("rotate_replay");
+        let prog = dir.join("p.jsonl");
+        log(&prog, 1, FinishStatus::Failed);
+        let cfg = watch_cfg(&prog, None);
+        let (mut state, _, _) = InnerState::from_sources(&cfg, None, false).unwrap();
+        let mut tailer = ProgressTailer::new(&prog);
+        state.replay_progress(&mut tailer, false).unwrap();
+        // Model replacement between chunks. The new file is larger than the old offset.
+        fs::remove_file(&prog).unwrap();
+        log(&prog, 2, FinishStatus::NearMiss);
+        log(&prog, 3, FinishStatus::ByteExact);
+        state.replay_progress(&mut tailer, false).unwrap();
+        assert_eq!(state.log_events, 2);
+        assert!(!state.timelines.contains_key(&1));
+        assert!(state.timelines.contains_key(&2));
+        assert!(state.timelines.contains_key(&3));
+        assert!(tailer.poll().unwrap().0.is_empty());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_and_initial_live_page_read_beyond_the_first_progress_chunk() {
+        use std::io::{Seek, SeekFrom};
+
+        let dir = temp_dir("long_progress");
+        let prog = dir.join("p.jsonl");
+        // A complete chunk can advance the cursor without yielding any events.
+        // Create one sparse comment instead of storing a large test fixture.
+        let mut file = fs::File::create(&prog).unwrap();
+        file.write_all(b"#").unwrap();
+        file.seek(SeekFrom::Start(64 * 1024 * 1024 - 1)).unwrap();
+        file.write_all(b"\n").unwrap();
+        let first = ProgressEvent::new(1, FinishStatus::NearMiss);
+        let last = ProgressEvent::new(1, FinishStatus::ByteExact);
+        serde_json::to_writer(&file, &first).unwrap();
+        file.write_all(b"\n").unwrap();
+        serde_json::to_writer(&file, &last).unwrap(); // valid final row without LF
+        drop(file);
+
+        let mut cfg = watch_cfg(&prog, None);
+        cfg.poll_ms = 60_000; // the first response must not depend on a watcher tick
+        let html = build_snapshot_html(&cfg, None).unwrap();
+        let (_, rest) = html
+            .split_once("id=\"callscope-snapshot\" type=\"application/json\">")
+            .unwrap();
+        let snap: serde_json::Value =
+            serde_json::from_str(rest.split_once("</script>").unwrap().0).unwrap();
+        let srv = start_server(cfg, None).unwrap();
+        let live = page_state(srv.addr());
+        srv.shutdown();
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(snap["overview"]["total_events"], 2);
+        assert_eq!(count(&snap["overview"], "byte_exact"), 1);
+        let rows = json!({ "rows": snap["functions"] });
+        assert_eq!(live, normalized(snap["overview"].clone(), rows));
+    }
+
+    #[test]
     fn a_draft_or_failed_tool_does_not_erase_a_match_on_the_page() {
         let dir = temp_dir("draft");
         let prog = dir.join("p.jsonl");
@@ -2781,6 +2935,10 @@ mod tests {
     }
 
     fn map_with_builds(path: &Path, builds: &[(&str, char, &str)]) {
+        map_with_base(path, builds, 0x1_4000_0000);
+    }
+
+    fn map_with_base(path: &Path, builds: &[(&str, char, &str)], image_base: u64) {
         let mut map = if path.exists() {
             MapDb::open_or_create(path).unwrap()
         } else {
@@ -2790,7 +2948,7 @@ mod tests {
             map.set_name(&SetNameRequest {
                 pe_sha256: sha_char.to_string().repeat(64),
                 build_label: Some(label.to_string()),
-                image_base: 0x1_4000_0000,
+                image_base,
                 timestamp: 1,
                 size_of_image: 0x8000,
                 rva: 0x1000,
@@ -2849,6 +3007,147 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn remove_map_files(dir: &Path) {
+        for suffix in ["", "-wal", "-shm"] {
+            let file = dir.join(format!("m.sqlite3{suffix}"));
+            for _ in 0..200 {
+                if !file.exists() || fs::remove_file(&file).is_ok() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    #[test]
+    fn map_base_changes_reinterpret_unchanged_c2_and_preserve_log_history() {
+        let dir = temp_dir("mapbase");
+        let map = dir.join("m.sqlite3");
+        let c2 = dir.join("c2.json");
+        let prog = dir.join("p.jsonl");
+        log(&prog, 0x101000, FinishStatus::Decompiled);
+        fs::write(&c2, r#"{"0x501000":{"status":"match"}}"#).unwrap();
+        map_with_base(&map, &[("v1", 'a', "First")], 0x400000);
+        let cfg = LiveViewConfig {
+            map: Some(map.clone()),
+            ..watch_cfg(&prog, Some(&c2))
+        };
+        let srv = start_server(cfg.clone(), None).unwrap();
+        assert_eq!(overview_of(srv.addr())["image_base_hex"], "0x400000");
+        remove_map_files(&dir);
+        map_with_base(&map, &[("v2", 'b', "Second")], 0x500000);
+        wait_for(srv.addr(), "second map and rebased check", |ov| {
+            ov["build_label"] == "v2" && count(ov, "byte_exact") == 1
+        });
+        let restarted = start_server(cfg, None).unwrap();
+        assert_eq!(page_state(srv.addr()), page_state(restarted.addr()));
+        restarted.shutdown();
+        let feed: serde_json::Value =
+            serde_json::from_str(&http_get(srv.addr(), "/api/feed").1).unwrap();
+        assert_eq!(feed["events"].as_array().unwrap().len(), 2);
+        assert_eq!(feed["events"][0]["rva"], 0x1000);
+        assert_eq!(feed["events"][1]["rva"], 0x101000);
+        remove_map_files(&dir);
+        wait_for(srv.addr(), "deleted map and rebased check", |ov| {
+            ov["map_loaded"] == false && count(ov, "byte_exact") == 1
+        });
+        assert_eq!(overview_of(srv.addr())["image_base_hex"], "");
+        assert!(http_get(srv.addr(), "/api/functions").1.contains("0x501000"));
+
+        // A transient parse error can retain the previous check only for the same base.
+        fs::write(&c2, "{").unwrap();
+        wait_for(srv.addr(), "invalid c2 input", |ov| {
+            ov["source_errors"] != json!([]) && count(ov, "byte_exact") == 1
+        });
+        map_with_base(&map, &[("v3", 'c', "Third")], 0x500000);
+        wait_for(srv.addr(), "third map without stale c2 rows", |ov| {
+            ov["build_label"] == "v3" && count(ov, "byte_exact") == 0
+        });
+        fs::write(&c2, r#"{"0x501000":{"status":"match"}}"#).unwrap();
+        wait_for(srv.addr(), "valid c2 input again", |ov| {
+            ov["source_errors"] == json!([]) && count(ov, "byte_exact") == 1
+        });
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_read_failure_keeps_c2_base_history_and_pin_until_build_loss_is_confirmed() {
+        let dir = temp_dir("mapread");
+        let map = dir.join("m.sqlite3");
+        let c2 = dir.join("c2.json");
+        fs::write(&c2, r#"{"0x401000":{"status":"match"}}"#).unwrap();
+        map_with_base(&map, &[("v1", 'a', "First")], 0x400000);
+        let cfg = LiveViewConfig {
+            map: Some(map.clone()),
+            c2_json: Some(c2),
+            ..Default::default()
+        };
+        let (mut state, _, _) = InnerState::from_sources(&cfg, None, true).unwrap();
+        let pin = state.map_pin.clone();
+        assert_eq!(state.build_merged_row(0x1000).name, "First");
+        assert!(!state.map_load_failed(&MapLoadError::Read("busy".into())));
+        assert!(!state.map_loaded);
+        assert!(state.map_anchors.is_empty());
+        assert_eq!(state.image_base, 0x400000);
+        assert_eq!(state.map_pin, pin);
+        assert_eq!(state.build_merged_row(0x1000).status, FinishStatus::ByteExact);
+        assert_eq!(state.feed.len(), 1);
+        assert_eq!(state.timelines[&0x1000].len(), 1);
+
+        // Another build appeared during the busy period. Recover the original selection.
+        map_with_base(&map, &[("v2", 'b', "Second")], 0x500000);
+        let read = |path: &Path, pin: Option<&str>| {
+            let db = MapDb::open_readonly(path).unwrap();
+            load_map_from_db(&db, None, pin)
+        };
+        let restored = read(&map, state.map_pin.as_deref()).unwrap();
+        let (_, changed_base) = state.apply_map(restored, true, true);
+        assert!(!changed_base);
+        assert_eq!(state.build_merged_row(0x1000).name, "First");
+        assert_eq!(state.feed.len(), 1);
+
+        // A readable replacement without the pin is different from a failed read.
+        let replacement = dir.join("other.sqlite3");
+        map_with_builds(&replacement, &[("v2", 'b', "Second"), ("v3", 'c', "Third")]);
+        let result = read(&replacement, state.map_pin.as_deref());
+        let Err(error @ MapLoadError::Ambiguous(2)) = result else {
+            panic!("the replacement must be ambiguous");
+        };
+        assert!(state.map_load_failed(&error));
+        assert_eq!(state.image_base, 0);
+        assert!(state.c2.is_empty() && state.feed.is_empty() && state.timelines.is_empty());
+        assert!(state.map_pin.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_base_empty_snapshot_resets_only_map_derived_base() {
+        let dir = temp_dir("emptybase");
+        let map = dir.join("m.sqlite3");
+        map_with_base(&map, &[("v1", 'a', "First")], 0x400000);
+        let cfg = LiveViewConfig {
+            map: Some(map),
+            ..Default::default()
+        };
+        for (catalog_base, initial_base) in [(0, 0x400000), (0x300000, 0x300000)] {
+            let seed = PeViewSeed {
+                image_base: catalog_base,
+                ..Default::default()
+            };
+            let (mut state, _, _) = InnerState::from_sources(&cfg, Some(seed), true).unwrap();
+            assert_eq!(state.image_base, initial_base);
+            let empty = LoadedMap {
+                snapshot: None,
+                watermark: None,
+            };
+            let (_, changed_base) = state.apply_map(empty, true, true);
+            assert_eq!(state.image_base, catalog_base);
+            assert_eq!(changed_base, catalog_base == 0);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn names_of_a_replaced_or_deleted_map_leave_the_page() {
         let dir = temp_dir("mapswap");
@@ -2861,17 +3160,7 @@ mod tests {
             ..Default::default()
         };
         let srv = start_server(cfg, None).unwrap();
-        let remove_map = || {
-            for suffix in ["", "-wal", "-shm"] {
-                let file = dir.join(format!("m.sqlite3{suffix}"));
-                for _ in 0..200 {
-                    if !file.exists() || fs::remove_file(&file).is_ok() {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(5));
-                }
-            }
-        };
+        let remove_map = || remove_map_files(&dir);
         assert_eq!(overview_of(srv.addr())["map_counts"]["confirmed"], 1);
         remove_map();
         map_with_builds(&map, &[("v2", 'b', "New::Name")]);

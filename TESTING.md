@@ -56,6 +56,9 @@ cargo test --workspace
 # 3. Verify zero Clippy warnings across all crates and tests
 cargo clippy --workspace --all-targets -- -D warnings
 
+# Test the embedded dashboard with simulated browser and network APIs (Node 20+, no npm install)
+node --test scripts/test_live_view.cjs
+
 # 4. Run Python companion script tests (SQLite cache + c2scope/ODL bridge + clean-room guards)
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -v
 

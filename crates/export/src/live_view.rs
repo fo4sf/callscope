@@ -722,6 +722,10 @@ const LIVE_SCRIPT: &str = r###"(function () {
   function isAbortErr(e) {
     return Boolean(e && e.name === "AbortError");
   }
+  // Match handle_api_functions, including Rust's ASCII-only case conversion.
+  function asciiLower(s) {
+    return s.replace(/[A-Z]/g, c => c.toLowerCase());
+  }
   function matchesFilter(row) {
     const f = state.filter;
     if (f === "byte_exact_any" && !isByteExactStatus(row.status)) return false;
@@ -739,29 +743,31 @@ const LIVE_SCRIPT: &str = r###"(function () {
     if (f === "conf_ai_guess" && row.map_confidence !== "ai_guess") return false;
     if (f === "conf_unmapped" && row.map_confidence) return false;
     if (f.startsWith("st_") && row.status !== f.slice(3)) return false;
-    if (state.classFilter && (row.class_name || "(no class)") !== state.classFilter) return false;
-    if (state.causeFilter && (row.diff_cause || "") !== state.causeFilter) return false;
+    const cls = state.classFilter.trim();
+    if (cls && (row.class_name ?? "(no class)") !== cls) return false;
+    const cause = state.causeFilter.trim();
+    if (cause && (row.diff_cause !== cause ||
+                  !(isNotByteExactStatus(row.status) || row.status === "failed"))) return false;
     if (state.search) {
-      const q = state.search.toLowerCase();
-      const hay = [
-        row.rva_hex, row.va_hex, row.name, row.class_name, row.status, row.map_confidence,
-        row.diff_cause, row.agent, row.tool
-      ].filter(Boolean).join(" ").toLowerCase();
-      if (!hay.includes(q)) return false;
+      const q = asciiLower(state.search.trim());
+      const fields = [row.rva_hex, row.name, row.class_name, row.diff_cause, row.agent, row.status];
+      if (!fields.some(s => s != null && asciiLower(s).includes(q))) return false;
     }
     return true;
   }
 
   function cmpStr(a, b) {
-    const sa = String(a == null ? "" : a).toLowerCase();
-    const sb = String(b == null ? "" : b).toLowerCase();
-    if (sa < sb) return -1;
-    if (sa > sb) return 1;
-    return 0;
+    // Rust strings sort by UTF-8 bytes, which order Unicode scalar values.
+    if (a === b) return 0;
+    for (let i = 0; i < a.length && i < b.length; i++) {
+      const diff = a.codePointAt(i) - b.codePointAt(i);
+      if (diff) return diff;
+    }
+    return a.length - b.length;
   }
   function cmpOptStr(a, b) {
-    const ha = a != null && a !== "";
-    const hb = b != null && b !== "";
+    const ha = a != null;
+    const hb = b != null;
     if (!ha && !hb) return 0;
     if (!ha) return -1;
     if (!hb) return 1;
@@ -772,7 +778,7 @@ const LIVE_SCRIPT: &str = r###"(function () {
     const k = state.sortKey;
     let ord = 0;
     if (k === "rva") ord = (a.rva || 0) - (b.rva || 0);
-    else if (k === "name") ord = cmpStr(a.name, b.name);
+    else if (k === "name") ord = cmpStr(asciiLower(a.name), asciiLower(b.name));
     else if (k === "class") ord = cmpOptStr(a.class_name, b.class_name);
     else if (k === "map") ord = cmpOptStr(a.map_confidence, b.map_confidence);
     else if (k === "status") ord = cmpStr(a.status, b.status);
@@ -1330,8 +1336,19 @@ const LIVE_SCRIPT: &str = r###"(function () {
     }
   }
 
+  // A server restarted on this port may reuse the same revision or start at 1.
+  // Retire requests from the previous connection, including any pending drawer.
+  function resetLiveRequests() {
+    state.revision = -1;
+    state.ovReqSeq++;
+    state.fnReqSeq++;
+    state.feedReqSeq++;
+    if (state.drawerOpen) closeDrawer();
+  }
+
   function disconnectSSE() {
     if (state.sse) {
+      resetLiveRequests();
       try { state.sse.close(); } catch (_) {}
       state.sse = null;
     }
@@ -1343,8 +1360,12 @@ const LIVE_SCRIPT: &str = r###"(function () {
     disconnectSSE();
     const es = new EventSource("/api/events");
     state.sse = es;
+    let opened = false;
     es.onopen = () => {
       if (state.sse !== es) return;
+      // Reset on every reconnect, even if the error never started fallback polling.
+      if (opened || state.pollTimer) resetLiveRequests();
+      opened = true;
       stopPolling();
       setConn("connected", "Live");
     };
@@ -1365,6 +1386,7 @@ const LIVE_SCRIPT: &str = r###"(function () {
       if (state.sse !== es || document.hidden) return;
       setConn("", "Reconnecting...");
       if (!state.pollTimer) {
+        resetLiveRequests();
         state.pollTimer = setInterval(async () => {
           if (document.hidden || state.pollInFlight) return;
           state.pollInFlight = true;
