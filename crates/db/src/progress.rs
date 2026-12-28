@@ -949,58 +949,42 @@ fn infer_cause(why: Option<&str>, status: FinishStatus) -> Option<String> {
     infer_cause_for_status(status, why.unwrap_or("")).map(ToOwned::to_owned)
 }
 
-fn has_c2_status_field(obj: &serde_json::Map<String, Value>) -> bool {
-    obj.contains_key("status")
-        || obj.contains_key("cpp")
-        || obj.contains_key("stage")
-        || obj.contains_key("verdict")
+/// An explicit RVA takes precedence and is already relative, even above a low image base.
+fn c2_row_rva(obj: &serde_json::Map<String, Value>, image_base: u64) -> Result<u32, DbError> {
+    if let Some(value) = obj.get("rva").filter(|v| !v.is_null()) {
+        let rva = json_addr(value, true)?;
+        return u32::try_from(rva)
+            .map_err(|_| DbError::Message(format!("c2scope RVA 0x{rva:x} exceeds u32")));
+    }
+    let va = obj
+        .get("va")
+        .ok_or_else(|| DbError::Message("c2scope row missing `va` or `rva`".to_string()))?;
+    va_to_rva(json_addr(va, true)?, image_base)
 }
 
 fn build_c2_row_event(
-    addr: u64,
+    rva: u32,
     obj: &serde_json::Map<String, Value>,
-    image_base: u64,
     default_compiler: Option<&str>,
     default_tool: Option<&str>,
-) -> Result<Option<ProgressEvent>, DbError> {
-    let rva = va_to_rva(addr, image_base)?;
+) -> Option<ProgressEvent> {
     let verdict_raw = json_str(obj.get("verdict"));
     let verdict_agrees = verdict_raw
         .as_deref()
         .is_some_and(|v| v.eq_ignore_ascii_case("agrees"));
-    let status_opt = if let Some(cpp) = json_str(obj.get("cpp")) {
-        match cpp.to_ascii_uppercase().as_str() {
-            "MATCH" => Some(FinishStatus::ByteExact),
-            "MATCH-ASM" => Some(FinishStatus::ByteExactAsm),
-            "DIFF" => Some(if verdict_agrees {
-                FinishStatus::EquivNonmatching
-            } else {
-                FinishStatus::NearMiss
-            }),
-            "NOCOMPILE" => Some(FinishStatus::BuildError),
-            _ => FinishStatus::parse(&cpp).ok(),
+    let outcome = json_str(obj.get("cpp"))
+        .or_else(|| json_str(obj.get("status")))
+        .or_else(|| json_str(obj.get("stage")));
+    let status = if let Some(raw) = outcome {
+        match FinishStatus::parse(&raw).ok()? {
+            FinishStatus::NearMiss if verdict_agrees => FinishStatus::EquivNonmatching,
+            status => status,
         }
-    } else if let Some(st) = json_str(obj.get("status")) {
-        match FinishStatus::parse(&st).ok() {
-            Some(FinishStatus::NearMiss) if verdict_agrees => {
-                Some(FinishStatus::EquivNonmatching)
-            }
-            other => other,
-        }
-    } else if let Some(stage) = json_str(obj.get("stage")) {
-        FinishStatus::parse(&stage).ok()
-    } else if let Some(verdict) = verdict_raw {
-        if verdict.eq_ignore_ascii_case("agrees") {
-            Some(FinishStatus::Decompiled)
-        } else {
-            FinishStatus::parse(&verdict).ok()
-        }
+    } else if verdict_agrees {
+        // Agreement alone provides no evidence that bytes were compared.
+        FinishStatus::Decompiled
     } else {
-        None
-    };
-
-    let Some(status) = status_opt else {
-        return Ok(None);
+        FinishStatus::parse(verdict_raw.as_deref()?).ok()?
     };
 
     let mut ev = ProgressEvent::new(rva, status);
@@ -1038,7 +1022,7 @@ fn build_c2_row_event(
         .map(ToOwned::to_owned)
         .or_else(|| json_str(obj.get("compiler")))
         .or_else(|| json_str(obj.get("c2")));
-    Ok(Some(ev.normalize()))
+    Some(ev.normalize())
 }
 
 /// Import `c2scope` verification JSON into normalized [`ProgressEvent`] rows.
@@ -1076,144 +1060,63 @@ pub fn import_c2scope_json_detailed(
     }
     let root: Value = serde_json::from_str(clean)?;
     let mut events = Vec::new();
-    let mut candidate_rows = 0usize;
     let mut skipped_rows = 0usize;
+    let effective_base = if image_base > 0 {
+        image_base
+    } else {
+        root.get("image_base")
+            .and_then(|v| json_addr(v, true).ok())
+            .unwrap_or(0)
+    };
+    let mut add_row = |rva, obj: &serde_json::Map<String, Value>, tool| {
+        match build_c2_row_event(rva, obj, default_compiler, default_tool.or(Some(tool))) {
+            Some(ev) => events.push(ev),
+            None => skipped_rows += 1,
+        }
+    };
 
-    match &root {
+    // Array and address-keyed reports may be wrapped in a top-level `rows` field.
+    // A single x64check result can also carry null wrapper metadata.
+    let single_row = root.get("va").is_some() || root.get("rva").is_some();
+    let wrapped = root.get("rows").filter(|v| !v.is_null() || !single_row);
+    match wrapped.unwrap_or(&root) {
         Value::Array(items) => {
             for item in items {
                 let obj = item.as_object().ok_or_else(|| {
                     DbError::Message("expected JSON objects in c2scope array".to_string())
                 })?;
-                let va_val = obj.get("va").or_else(|| obj.get("rva")).ok_or_else(|| {
-                    DbError::Message("c2scope array row missing `va` or `rva`".to_string())
-                })?;
-                let addr = json_addr(va_val, true)?;
-                candidate_rows += 1;
-                match build_c2_row_event(
-                    addr,
-                    obj,
-                    image_base,
-                    default_compiler,
-                    default_tool.or(Some("c2scope-liftprogress")),
-                )? {
-                    Some(ev) => events.push(ev),
-                    None => skipped_rows += 1,
-                }
+                add_row(c2_row_rva(obj, effective_base)?, obj, "c2scope-liftprogress");
             }
         }
+        Value::Object(obj) if wrapped.is_none() && single_row => {
+            add_row(c2_row_rva(obj, effective_base)?, obj, "c2scope-x64check");
+        }
         Value::Object(map) => {
-            let effective_base = if image_base > 0 {
-                image_base
-            } else {
-                map.get("image_base")
-                    .and_then(|v| json_addr(v, true).ok())
-                    .unwrap_or(0)
-            };
-
-            // Case 1: `x64check.py` single result object.
-            if let Some(va_val) = map
-                .get("va")
-                .or_else(|| map.get("rva"))
-                .filter(|_| has_c2_status_field(map))
-            {
-                let addr = json_addr(va_val, true)?;
-                candidate_rows += 1;
-                match build_c2_row_event(
-                    addr,
-                    map,
-                    effective_base,
-                    default_compiler,
-                    default_tool.or(Some("c2scope-x64check")),
-                )? {
-                    Some(ev) => events.push(ev),
-                    None => skipped_rows += 1,
+            for (key, value) in map {
+                // The compiler tag "c2" is also a valid hex address when it carries a row.
+                if wrapped.is_none() && key == "c2" && (value.is_string() || value.is_null()) {
+                    continue;
                 }
-            } else if let Some(rows_val) = map.get("rows") {
-                // Case 2 / 3: wrapped in `"rows"` (array for liftprogress, object for lbench64).
-                match rows_val {
-                    Value::Array(items) => {
-                        for item in items {
-                            let obj = item.as_object().ok_or_else(|| {
-                                DbError::Message("expected objects in `rows` array".to_string())
-                            })?;
-                            let va_val = obj.get("va").or_else(|| obj.get("rva")).ok_or_else(|| {
-                                DbError::Message("`rows` entry missing `va` or `rva`".to_string())
-                            })?;
-                            let addr = json_addr(va_val, true)?;
-                            candidate_rows += 1;
-                            match build_c2_row_event(
-                                addr,
-                                obj,
-                                effective_base,
-                                default_compiler,
-                                default_tool.or(Some("c2scope-liftprogress")),
-                            )? {
-                                Some(ev) => events.push(ev),
-                                None => skipped_rows += 1,
-                            }
-                        }
-                    }
-                    Value::Object(rows_map) => {
-                        for (k, v) in rows_map {
-                            let obj = v.as_object().ok_or_else(|| {
-                                DbError::Message(format!(
-                                    "expected object for c2scope row `{k}`"
-                                ))
-                            })?;
-                            let addr = parse_u64_addr(k, true)?;
-                            candidate_rows += 1;
-                            match build_c2_row_event(
-                                addr,
-                                obj,
-                                effective_base,
-                                default_compiler,
-                                default_tool.or(Some("c2scope-lbench64")),
-                            )? {
-                                Some(ev) => events.push(ev),
-                                None => skipped_rows += 1,
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(DbError::Message(
-                            "c2scope `rows` field must be an object or array".to_string(),
-                        ));
-                    }
-                }
-            } else {
-                // Raw `lbench64.py` VA-keyed object (`{"140001000": {...}, ...}`).
-                for (k, v) in map {
-                    let Some(obj) = v.as_object() else {
-                        continue;
-                    };
-                    if !has_c2_status_field(obj) {
-                        continue;
-                    }
-                    let Ok(addr) = parse_u64_addr(k, true) else {
-                        continue;
-                    };
-                    candidate_rows += 1;
-                    match build_c2_row_event(
-                        addr,
-                        obj,
-                        effective_base,
-                        default_compiler,
-                        default_tool.or(Some("c2scope-lbench64")),
-                    )? {
-                        Some(ev) => events.push(ev),
-                        None => skipped_rows += 1,
-                    }
-                }
+                // Identify rows by address so missing results cannot look like an empty report.
+                let addr = match parse_u64_addr(key, true) {
+                    Ok(addr) => addr,
+                    Err(_) if wrapped.is_none() => continue,
+                    Err(e) => return Err(e),
+                };
+                let obj = value.as_object().ok_or_else(|| {
+                    DbError::Message(format!("expected object for c2scope row `{key}`"))
+                })?;
+                add_row(va_to_rva(addr, effective_base)?, obj, "c2scope-lbench64");
             }
         }
         _ => {
             return Err(DbError::Message(
-                "c2scope JSON must be an object or array".to_string(),
+                "c2scope JSON or its `rows` field must be an object or array".to_string(),
             ));
         }
     }
 
+    let candidate_rows = events.len() + skipped_rows;
     if candidate_rows > 0 && events.is_empty() {
         return Err(DbError::Message(format!(
             "c2scope JSON had {candidate_rows} candidate row(s) but 0 usable events ({skipped_rows} skipped)"
@@ -2019,6 +1922,81 @@ mod tests {
         assert_eq!(evs[0].rva, 0x1200);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn c2_explicit_rva_is_never_rebased_or_truncated() {
+        let base = 0x40_0000;
+        for payload in [
+            r#"{"rva":"401000","status":"MATCH"}"#,
+            r#"[{"rva":4198400,"status":"MATCH"}]"#,
+            r#"{"rows":[{"rva":"0x401000","status":"MATCH"}]}"#,
+        ] {
+            let events = import_c2scope_json(payload, base, None, None).unwrap();
+            assert_eq!(events[0].rva, 0x40_1000, "{payload}");
+        }
+        let mixed = r#"{"image_base":"400000","rows":[
+            {"rva":"401000","status":"MATCH"},
+            {"va":"401000","status":"DIFF"}
+        ]}"#;
+        let events = import_c2scope_json(mixed, 0, None, None).unwrap();
+        assert_eq!(summarize_progress(&events).tracked_functions, 2);
+        assert_eq!(events[0].rva, 0x1000);
+        assert_eq!(events[1].rva, 0x40_1000);
+        let oversized = r#"{"rva":"100001000","status":"MATCH"}"#;
+        assert!(import_c2scope_json(oversized, base, None, None).is_err());
+    }
+
+    #[test]
+    fn c2_null_metadata_does_not_hide_a_valid_result() {
+        let base = 0x40_0000;
+        for (payload, expected) in [
+            (r#"{"rva":null,"va":"401000","cpp":"MATCH-ASM"}"#, FinishStatus::ByteExactAsm),
+            (r#"{"rows":null,"va":"401000","cpp":"NOCOMPILE"}"#, FinishStatus::BuildError),
+            (r#"{"c2":null,"401000":{"status":"MATCH"}}"#, FinishStatus::ByteExact),
+        ] {
+            let events = import_c2scope_json(payload, base, None, None).unwrap();
+            assert_eq!((events[0].rva, events[0].status), (0x1000, expected), "{payload}");
+        }
+        assert!(import_c2scope_json(r#"{"rows":null}"#, base, None, None).is_err());
+    }
+
+    #[test]
+    fn c2_address_rows_without_results_are_not_empty_reports() {
+        for payload in [
+            r#"{"1000":{"size":4}}"#,
+            r#"{"rows":{"1000":{"size":4}}}"#,
+            r#"{"1000":null}"#,
+            r#"{"rows":{"1000":null}}"#,
+            r#"{"rva":"1000","size":4}"#,
+        ] {
+            assert!(import_c2scope_json(payload, 0, None, None).is_err(), "{payload}");
+        }
+        let mixed = r#"{"meta":{"size":4},"1000":{"size":4},"2000":{"status":"MATCH"}}"#;
+        let (events, skipped) = import_c2scope_json_detailed(mixed, 0, None, None).unwrap();
+        assert_eq!((events.len(), events[0].rva, skipped), (1, 0x2000, 1));
+        let metadata = r#"{"image_base":"400000","c2":"19.29","meta":{"size":4}}"#;
+        assert_eq!(
+            import_c2scope_json_detailed(metadata, 0, None, None).unwrap(),
+            (Vec::new(), 0)
+        );
+        let address = r#"{"c2":{"status":"MATCH"}}"#;
+        let events = import_c2scope_json(address, 0, None, None).unwrap();
+        assert_eq!(events[0].rva, 0xc2);
+    }
+
+    #[test]
+    fn c2_agreement_applies_to_all_near_miss_aliases() {
+        for field in ["cpp", "status", "stage"] {
+            for token in ["DIFF", "DIFFERS", "near_miss", "no match"] {
+                let payload = format!(
+                    r#"{{"rva":"1000","{field}":"{token}","verdict":"agrees"}}"#
+                );
+                let events = import_c2scope_json(&payload, 0, None, None).unwrap();
+                assert_eq!(events[0].status, FinishStatus::EquivNonmatching, "{payload}");
+                assert_eq!(events[0].byte_match, Some(false));
+            }
+        }
     }
 
     #[test]
