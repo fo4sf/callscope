@@ -390,6 +390,10 @@ impl DecompWorker {
                     worker.describe_err(e)
                 ))
             })?;
+            if sym_val.get("ok").and_then(Value::as_bool) != Some(true) {
+                let msg = sym_val.get("error").and_then(Value::as_str).unwrap_or("unknown error");
+                return Err(DecompError::Message(format!("worker register_symbols rejected: {msg}")));
+            }
             worker.update_meta(&sym_val);
         }
 

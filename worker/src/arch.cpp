@@ -10,6 +10,7 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <typeinfo>
 
 namespace callscope {
@@ -116,6 +117,31 @@ struct RequestEntry {
     }
 };
 
+// Database::findCreateScope accepts an occupied ID without checking its
+// owner. Resolve each sanitized component separately so we cannot even
+// create a child under a function-local scope. Keep Ghidra's hash routine.
+ghidra::Scope *symbolNamespace(ghidra::Database *db, const std::string &name,
+                               std::string &basename) {
+    auto *scope = db->getGlobalScope();
+    const std::string delim = scope->getArch()->getScopeDelimiter();
+    size_t start = 0;
+    while (!delim.empty()) {
+        const size_t end = name.find(delim, start);
+        if (end == std::string::npos) break;
+        const auto part = name.substr(start, end - start);
+        auto *child = db->findCreateScopeFromSymbolName(part + delim, basename, scope);
+        if (!child || child->getFunction() || child->getParent() != scope || child->getName() != part) {
+            // LowlevelError is recoverable in the bulk registration paths.
+            // An identity mismatch must instead reject the entire request.
+            throw std::runtime_error("namespace ID already owned by a different scope: " + part);
+        }
+        scope = child;
+        start = end + delim.size();
+    }
+    basename = name.substr(start);
+    return scope;
+}
+
 // Database::addRange rebuilds the scope's entire resolver map. Batch the
 // entry points per namespace when registering a large symbol overlay.
 ghidra::Funcdata *findOrAddFunction(ghidra::Database *symbols, const ghidra::Address &addr,
@@ -127,7 +153,7 @@ ghidra::Funcdata *findOrAddFunction(ghidra::Database *symbols, const ghidra::Add
         return fd;
     }
     std::string basename;
-    ghidra::Scope *scope = symbols->findCreateScopeFromSymbolName(name, basename, glob);
+    ghidra::Scope *scope = symbolNamespace(symbols, name, basename);
     if (scope == nullptr || basename.empty()) {
         scope = glob;
         basename = name;
@@ -315,7 +341,7 @@ void CallscopeArchitecture::registerDataSymbol(
     try {
         ghidra::Datatype *dt = types->getBase(clamped, ghidra::TYPE_UNKNOWN);
         std::string basename;
-        ghidra::Scope *scope = symboltab->findCreateScopeFromSymbolName(clean_name, basename, glob);
+        ghidra::Scope *scope = symbolNamespace(symboltab, clean_name, basename);
         if (scope == nullptr || basename.empty()) {
             scope = glob;
             basename = clean_name;

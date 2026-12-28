@@ -179,22 +179,22 @@ fn dump_cli_distinguishes_colliding_namespace_scopes() {
     let overlay = dir.join("names.json");
     let mut pe = build_minimal_synthetic_pe64();
     // Synthetic Win64 caller and two distinct leaf bodies. Never execute the PE.
-    pe[0x200..0x215].copy_from_slice(&[
-        0x48, 0x83, 0xec, 0x28,    // sub rsp, 40
-        0xe8, 0x17, 0, 0, 0,       // call 0x1020
-        0x89, 0xc1,                // mov ecx, eax
-        0xe8, 0x30, 0, 0, 0,       // call 0x1040
-        0x48, 0x83, 0xc4, 0x28,    // add rsp, 40
+    pe[0x200..0x219].copy_from_slice(&[
+        0x48, 0x83, 0xec, 0x28,       // sub rsp, 40
+        0xe8, 0x17, 0, 0, 0,          // call 0x1020
+        0xff, 0x15, 0x61, 1, 0, 0,    // call [0x1170] via the IAT
+        0xe8, 0x2c, 0, 0, 0,          // call 0x1040
+        0x48, 0x83, 0xc4, 0x28,       // add rsp, 40
         0xc3,
     ]);
     pe[0x220..0x226].copy_from_slice(&[0xb8, 7, 0, 0, 0, 0xc3]); // return 7
-    pe[0x240..0x244].copy_from_slice(&[0x8d, 0x41, 3, 0xc3]);    // return x + 3
+    pe[0x240..0x244].copy_from_slice(&[0x48, 0x31, 0xc0, 0xc3]); // return 0
     // Put all three functions in the exception directory for CLI discovery.
     let exception = 0x98 + 112 + 3 * 8;
     pe[exception..exception + 4].copy_from_slice(&0x1100u32.to_le_bytes());
     pe[exception + 4..exception + 8].copy_from_slice(&36u32.to_le_bytes());
     let entries = [
-        0x1000u32, 0x1015, 0x1130,
+        0x1000u32, 0x1019, 0x1130,
         0x1020, 0x1026, 0x1138,
         0x1040, 0x1044, 0x1138,
     ];
@@ -204,14 +204,34 @@ fn dump_cli_distinguishes_colliding_namespace_scopes() {
     }
     pe[0x330..0x338].copy_from_slice(&[1, 4, 1, 0, 4, 0x42, 0, 0]); // UWOP_ALLOC_SMALL
     pe[0x338..0x33c].copy_from_slice(&[1, 0, 0, 0]);
+
+    // One import descriptor, its null terminator, a lookup table, and an IAT.
+    // Keep it in this fixture's single section. No DLL is loaded.
+    pe[0x340..0x3c0].fill(0);
+    let imports = 0x98 + 112 + 8;
+    pe[imports..imports + 4].copy_from_slice(&0x1140u32.to_le_bytes());
+    pe[imports + 4..imports + 8].copy_from_slice(&40u32.to_le_bytes());
+    for (off, value) in [(0x340, 0x1180u32), (0x34c, 0x1190), (0x350, 0x1170)] {
+        pe[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for off in [0x370, 0x380] {
+        pe[off..off + 8].copy_from_slice(&0x11a0u64.to_le_bytes());
+    }
+    pe[0x390..0x39e].copy_from_slice(b"Synthetic.dll\0");
+    pe[0x3a2..0x3b2].copy_from_slice(b"SyntheticImport\0");
     fs::write(&dll, pe).unwrap();
 
     // Space2 and Space340 share the low 16 bits of their Ghidra scope IDs.
     // Alpha is a noncolliding control. Registration can mask a failure until
     // the caller is analyzed, even when neither callee is a requested target.
     let [caller, a, b] = ["0x1000", "0x1020", "0x1040"];
-    for second in ["Alpha::Wrap", "Space340::Wrap"] {
-        let names = serde_json::json!({"0x1000":"Caller", "0x1020":"Space2::Wrap", "0x1040":second});
+    for (first, second) in [
+        ("Space2::Wrap", "Alpha::Wrap"),
+        ("Space2::Wrap", "Space340::Wrap"),
+        // Different scope IDs, same low 32 bits (0x3ee4d78e). A 24-bit fix still fails.
+        ("N00144AGGKOKGM::Wrap", "N00052KMIKEKCM::Wrap"),
+    ] {
+        let names = serde_json::json!({"0x1000":"Caller", "0x1020":first, "0x1040":second});
         fs::write(&overlay, names.to_string()).unwrap();
         let check = |order: &[&str]| {
             let args = ["dump", dll.to_str().unwrap()];
@@ -230,8 +250,18 @@ fn dump_cli_distinguishes_colliding_namespace_scopes() {
                 let code = row["c_code"].as_str().expect("C output");
                 assert!(!code.trim().is_empty());
                 if target == caller {
-                    assert!(code.contains("Space2::Wrap(") && code.contains(&format!("{second}(")),
-                        "expected both namespaced calls for {order:?}: {code}");
+                    // An unordered presence check would permit swapping the two callees.
+                    let mut rest = code;
+                    for name in [first, "SyntheticImport", second] {
+                        let call = format!("{name}(");
+                        assert_eq!(code.matches(&call).count(), 1, "{order:?}: {code}");
+                        rest = rest.split_once(&call).unwrap_or_else(|| {
+                            panic!("misordered call to {name} for {order:?}: {code}")
+                        }).1;
+                    }
+                } else {
+                    let name = names[target].as_str().unwrap();
+                    assert!(code.contains(&format!("{name}(")), "{order:?}: {code}");
                 }
             }
         };
@@ -243,6 +273,70 @@ fn dump_cli_distinguishes_colliding_namespace_scopes() {
             check(&order);
         }
     }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_scope_rejects_namespace_owned_by_a_function() {
+    use decomp::{DecompWorker, RegisterSymbolsPayload, SymbolFuncEntry};
+
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("scope_exact_id");
+    let path = dir.join("scope.dll");
+    fs::write(&path, build_minimal_synthetic_pe64()).unwrap();
+
+    // This synthetic namespace has Ghidra ID 0x4000008000000000, exactly the
+    // first function-local scope ID. Registration order selects the two paths.
+    let base = 0x1_4000_0000u64;
+    let root = (base + 0x1000, "RootLeaf");
+    let nested = (base + 0x1020, "NsIIKECCCKKMIAEIGIAIOEMIOC::Wrap");
+    let spawn = |entries: [(u64, &str); 2]| {
+        let symbols = RegisterSymbolsPayload {
+            funcs: entries.into_iter().map(|(va, name)| SymbolFuncEntry {
+                va, name: name.into(), noreturn: false,
+            }).collect(),
+            ..Default::default()
+        };
+        DecompWorker::spawn(&worker, &path, &symbols, 30_000)
+    };
+
+    // If the namespace exists first, the allocator skips its occupied ID.
+    let mut child = spawn([nested, root]).unwrap();
+    for (va, name) in [nested, root] {
+        let reply = child.decompile_one(va, name, "", None, 10_000).unwrap();
+        let code = reply.c_code.expect("namespace-first registration must succeed");
+        assert!(code.contains(&format!("{name}(")), "{code}");
+    }
+    child.shutdown();
+
+    // The reverse order must reject the registration instead of losing the qualifier.
+    let err = match spawn([root, nested]) {
+        Ok(child) => {
+            child.shutdown();
+            panic!("registration accepted an existing function as a namespace");
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("register_symbols") && err.contains("namespace"), "{err}");
+    // Guard the first component even when registering nested data.
+    let symbols = RegisterSymbolsPayload {
+        funcs: vec![SymbolFuncEntry { va: root.0, name: root.1.into(), noreturn: false }],
+        data: vec![decomp::SymbolDataEntry {
+            va: base + 0x1180,
+            name: "NsIIKECCCKKMIAEIGIAIOEMIOC::Child::Value".into(),
+            size: 4,
+            readonly: false,
+        }],
+        ..Default::default()
+    };
+    let err = match DecompWorker::spawn(&worker, &path, &symbols, 30_000) {
+        Ok(child) => {
+            child.shutdown();
+            panic!("nested data used a function as a namespace");
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("register_symbols") && err.contains("namespace"), "{err}");
     let _ = fs::remove_dir_all(dir);
 }
 
