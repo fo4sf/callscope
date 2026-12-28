@@ -72,6 +72,10 @@ pub struct RelocOptions {
     /// while preserving parallel matching on the configured thread pool.
     #[serde(default)]
     pub low_ram: bool,
+    /// If `true`, disable matching heuristics that assume identical RVAs across builds
+    /// (for cross-game / unrelated-binary relocation).
+    #[serde(default)]
+    pub cross_game: bool,
 }
 
 impl Default for RelocOptions {
@@ -87,6 +91,7 @@ impl Default for RelocOptions {
             min_exact_sig_bytes: 6,
             progress: false,
             low_ram: false,
+            cross_game: false,
         }
     }
 }
@@ -814,6 +819,7 @@ fn relocate_views(
             &state.new_to_old,
             &old_names,
             &new_names,
+            opts.cross_game,
         );
         for (old_rva, new_rva, conf, reason) in vt_res.slot_anchors {
             if old_feats.get(old_rva).is_some() && new_feats.get(new_rva).is_some() {
@@ -842,7 +848,9 @@ fn relocate_views(
     }
 
     // Stage 1E: Globally unique same-RVA unmasked exact code (any length >= 1B).
-    wave1_same_rva_exact_code(old_rtti, new_rtti, old_feats, new_feats, &mut state);
+    if !opts.cross_game {
+        wave1_same_rva_exact_code(old_rtti, new_rtti, old_feats, new_feats, &mut state);
+    }
 
     // Stage 1F: Binary-wide unique RIP-masked byte signatures.
     let weak = wave1_unique_masked_signatures(
@@ -895,7 +903,9 @@ fn relocate_views(
     if match_by_position(old, new, &idf, &mut state) > 0 {
         wave3_callgraph_propagation(old, new, &idf, opts, &none, &mut state);
     }
-    post_wave3_same_rva_exact_tiebreaker(old, new, &mut state);
+    if !opts.cross_game {
+        post_wave3_same_rva_exact_tiebreaker(old, new, &mut state);
+    }
     post_wave3_bracketed_exact_tiebreaker(old_rtti, new_rtti, old_feats, new_feats, &mut state);
     let w3_matched = state.old_to_new.len();
     if opts.progress {
@@ -921,6 +931,7 @@ fn relocate_views(
         &state.new_to_old,
         &old_names,
         &new_names,
+        opts.cross_game,
     );
     let vtable_diffs = final_vt.diffs;
 
@@ -4371,5 +4382,107 @@ mod large_index_tests {
         assert_eq!(run_case(&[(0x00, CallKind::DirectCall), (0x20, CallKind::DirectCall)], false), 0.90);
         // Zero callers, matched callee -> 0.90.
         assert_eq!(run_case(&[], true), 0.90);
+    }
+
+    #[test]
+    fn wave1_same_rva_exact_code_skipped_in_cross_game_mode() {
+        let thunks = new_u32_map(0);
+        let rel = empty_relational();
+        let rtti = empty_rtti();
+
+        let make_tiny = |rva: u32, masked: u64, exact: u64| {
+            let mut f = dummy_feature(rva, 1, 3, masked);
+            f.exact_digest = [exact, exact, exact, exact];
+            f
+        };
+
+        // 0x1000 is 3B (< min_exact_sig_bytes = 6), shares masked_digest with a twin so Wave 2
+        // stays ambiguous, and has a globally unique exact_digest at the same RVA on both builds.
+        let old_feats = make_binary_features(vec![
+            make_tiny(0x1000, 0x1111, 0x2222),
+            make_tiny(0x1040, 0x1111, 0x3333),
+        ]);
+        let new_feats = make_binary_features(vec![
+            make_tiny(0x1000, 0x1111, 0x2222),
+            make_tiny(0x2040, 0x1111, 0x4444),
+        ]);
+
+        let mut old_view = make_view(&old_feats, &rel, &rtti, &thunks);
+        old_view.pe_content_digest = (1, [1; 4]);
+        let mut new_view = make_view(&new_feats, &rel, &rtti, &thunks);
+        new_view.pe_content_digest = (2, [2; 4]);
+
+        let report_same = relocate_views(&old_view, &new_view, &RelocOptions::default());
+        assert_eq!(report_same.new_rva_for(0x1000), Some(0x1000));
+        let m = report_same.match_for_old(0x1000).unwrap();
+        assert_eq!(m.wave, Some(MatchWave::ExactAnchor));
+        assert!(
+            m.evidence
+                .iter()
+                .any(|e| e.contains("unique same-RVA exact code")),
+            "unexpected evidence: {:?}",
+            m.evidence
+        );
+
+        let cross_opts = RelocOptions {
+            cross_game: true,
+            ..RelocOptions::default()
+        };
+        let report_cross = relocate_views(&old_view, &new_view, &cross_opts);
+        assert_eq!(report_cross.new_rva_for(0x1000), None);
+    }
+
+    #[test]
+    fn post_wave3_same_rva_exact_tiebreaker_skipped_in_cross_game_mode() {
+        let thunks = new_u32_map(0);
+        let rel = empty_relational();
+        let rtti = empty_rtti();
+
+        // Duplicate 3B exact_digest skips wave1_same_rva_exact_code and leaves Wave 2 ambiguous.
+        // One same-RVA symbol anchor at 0x3000 establishes strong_layout_continuity (1 * 2 >= 1)
+        // without forming a bracket for post_wave3_bracketed_exact_tiebreaker.
+        let old_feats = make_binary_features(vec![
+            dummy_feature(0x1000, 1, 3, 0x5555),
+            dummy_feature(0x1080, 1, 3, 0x5555),
+            dummy_feature(0x3000, 4, 12, 0x9999),
+        ]);
+        let new_feats = make_binary_features(vec![
+            dummy_feature(0x1000, 1, 3, 0x5555),
+            dummy_feature(0x2080, 1, 3, 0x5555),
+            dummy_feature(0x3000, 4, 12, 0x9999),
+        ]);
+
+        let mut old_view = make_view(&old_feats, &rel, &rtti, &thunks);
+        old_view.pe_content_digest = (1, [1; 4]);
+        let mut new_view = make_view(&new_feats, &rel, &rtti, &thunks);
+        new_view.pe_content_digest = (2, [2; 4]);
+
+        let mut hints = BTreeMap::new();
+        hints.insert(0x3000, "anchor_a".to_string());
+
+        let same_opts = RelocOptions {
+            old_symbol_hints: hints.clone(),
+            new_symbol_hints: hints.clone(),
+            ..RelocOptions::default()
+        };
+        let report_same = relocate_views(&old_view, &new_view, &same_opts);
+        assert_eq!(report_same.new_rva_for(0x1000), Some(0x1000));
+        let m = report_same.match_for_old(0x1000).unwrap();
+        assert!(
+            m.evidence
+                .iter()
+                .any(|e| e.contains("same-RVA exact unmasked code tie-breaker")),
+            "unexpected evidence: {:?}",
+            m.evidence
+        );
+
+        let cross_opts = RelocOptions {
+            old_symbol_hints: hints.clone(),
+            new_symbol_hints: hints,
+            cross_game: true,
+            ..RelocOptions::default()
+        };
+        let report_cross = relocate_views(&old_view, &new_view, &cross_opts);
+        assert_eq!(report_cross.new_rva_for(0x1000), None);
     }
 }

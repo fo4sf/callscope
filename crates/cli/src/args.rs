@@ -66,6 +66,7 @@ pub enum Command {
     Map(MapArgs),
     Dump(DumpArgs),
     Rosetta(RosettaArgs),
+    RosettaEval(RosettaEvalArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +153,7 @@ pub struct RelocArgs {
     pub new_pe: PathBuf,
     pub hooks: Option<PathBuf>,
     pub use_exports: bool,
+    pub cross_game: bool,
     pub old_symbols: Vec<PathBuf>,
     pub new_symbols: Vec<PathBuf>,
     pub carry_over: Option<PathBuf>,
@@ -399,6 +401,7 @@ pub struct RosettaArgs {
     pub target_symbols: Vec<PathBuf>,
     pub use_exports: bool,
     pub use_rtti: bool,
+    pub rosetta_only: bool,
     pub include_unnamed: bool,
     pub matched_only: bool,
     pub limit: Option<usize>,
@@ -411,6 +414,23 @@ pub struct RosettaArgs {
     pub target_label: Option<String>,
     pub agent: Option<String>,
     pub batch: Option<String>,
+}
+
+/// Arguments for `callscope rosetta-eval`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosettaEvalArgs {
+    pub pairs: PathBuf,
+    pub report: Option<PathBuf>,
+    pub source_pe: Option<PathBuf>,
+    pub target_pe: Option<PathBuf>,
+    pub source_map: Option<PathBuf>,
+    pub source_symbols: Vec<PathBuf>,
+    pub target_symbols: Vec<PathBuf>,
+    pub use_exports: bool,
+    pub use_rtti: bool,
+    pub rosetta_only: bool,
+    pub min_score_bp: u32,
+    pub top_k: usize,
 }
 
 /// Cursor over raw argument strings supporting `--flag=value` and `--flag value`.
@@ -644,6 +664,7 @@ where
         "map" => parse_map(&mut cur, &mut global)?,
         "dump" => parse_dump(&mut cur, &mut global)?,
         "rosetta" => parse_rosetta(&mut cur, &mut global)?,
+        "rosetta-eval" => parse_rosetta_eval(&mut cur, &mut global)?,
         other => {
             return Err(format!(
                 "unknown subcommand `{other}` (run `callscope --help` for available subcommands)"
@@ -1177,6 +1198,7 @@ fn parse_reloc(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, 
     let mut pos = Vec::new();
     let mut hooks = None;
     let mut use_exports = false;
+    let mut cross_game = false;
     let mut old_symbols = Vec::new();
     let mut new_symbols = Vec::new();
     let mut carry_over = None;
@@ -1204,6 +1226,12 @@ fn parse_reloc(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, 
                         return Err("`--use-exports` does not accept a value".to_string());
                     }
                     use_exports = true;
+                }
+                "--cross-game" => {
+                    if inline.is_some() {
+                        return Err("`--cross-game` does not accept a value".to_string());
+                    }
+                    cross_game = true;
                 }
                 "--old-symbols" => {
                     old_symbols.push(PathBuf::from(cur.take_value("--old-symbols", inline)?));
@@ -1243,7 +1271,7 @@ fn parse_reloc(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, 
     require_no_extra_positionals("reloc", &pos, 2)?;
     if pos.len() < 2 {
         return Err(
-            "usage: callscope reloc <old_pe> <new_pe> [--hooks <hooks.json>] [--use-exports] [--old-symbols <file>] [--new-symbols <file>] [--carry-over <map.sqlite3>] [--min-score <0..=1>] [--include-ai-guess] [--agent <id>] [--batch <id>] [--new-label <label>]"
+            "usage: callscope reloc <old_pe> <new_pe> [--hooks <hooks.json>] [--use-exports] [--cross-game] [--old-symbols <file>] [--new-symbols <file>] [--carry-over <map.sqlite3>] [--min-score <0..=1>] [--include-ai-guess] [--agent <id>] [--batch <id>] [--new-label <label>]"
                 .to_string(),
         );
     }
@@ -1252,6 +1280,7 @@ fn parse_reloc(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, 
         new_pe: PathBuf::from(&pos[1]),
         hooks,
         use_exports,
+        cross_game,
         old_symbols,
         new_symbols,
         carry_over,
@@ -2280,13 +2309,14 @@ fn parse_rosetta(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command
     let mut target_symbols = Vec::new();
     let mut use_exports = false;
     let mut use_rtti = false;
+    let mut rosetta_only = false;
     let mut include_unnamed = false;
     let mut matched_only = false;
     let mut limit = None;
     let mut filter = None;
     let mut min_score_bp = 4500u32;
-    let mut seed_min_score_bp = 6500u32;
-    let mut seed_min_margin_bp = 1000u32;
+    let mut seed_min_score_bp = 0u32;
+    let mut seed_min_margin_bp = 0u32;
     let mut top_k = 3usize;
     let mut seed_map = None;
     let mut target_label = None;
@@ -2325,6 +2355,12 @@ fn parse_rosetta(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command
                         return Err("`--use-rtti` does not accept a value".to_string());
                     }
                     use_rtti = true;
+                }
+                "--rosetta-only" => {
+                    if inline.is_some() {
+                        return Err("`--rosetta-only` does not accept a value".to_string());
+                    }
+                    rosetta_only = true;
                 }
                 "--include-unnamed" => {
                     if inline.is_some() {
@@ -2380,7 +2416,7 @@ fn parse_rosetta(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command
     require_no_extra_positionals("rosetta", &pos, 2)?;
     if pos.len() < 2 {
         return Err(
-            "usage: callscope rosetta <source_pe> <target_pe> [--source-map <map.sqlite3>] [--source-symbols <file>] [--target-symbols <file>] [--use-exports] [--use-rtti] [--include-unnamed] [--matched-only] [--limit N] [--filter <pat>] [--min-score <0..=1>] [--top N] [--seed-map <target.map.sqlite3>] [--seed-min-score <0..=1>] [--seed-min-margin <0..=1>] [--target-label <label>] [--agent <id>] [--batch <id>]"
+            "usage: callscope rosetta <source_pe> <target_pe> [--source-map <map.sqlite3>] [--source-symbols <file>] [--target-symbols <file>] [--use-exports] [--use-rtti] [--rosetta-only] [--include-unnamed] [--matched-only] [--limit N] [--filter <pat>] [--min-score <0..=1>] [--top N] [--seed-map <target.map.sqlite3>] [--seed-min-score <0..=1>] [--seed-min-margin <0..=1>] [--target-label <label>] [--agent <id>] [--batch <id>]"
                 .to_string(),
         );
     }
@@ -2393,6 +2429,7 @@ fn parse_rosetta(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command
         target_symbols,
         use_exports,
         use_rtti,
+        rosetta_only,
         include_unnamed,
         matched_only,
         limit,
@@ -2405,6 +2442,136 @@ fn parse_rosetta(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command
         target_label,
         agent,
         batch,
+    }))
+}
+
+fn parse_rosetta_eval(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
+    let mut pos = Vec::new();
+    let mut pairs = None;
+    let mut report = None;
+    let mut source_map = None;
+    let mut source_symbols = Vec::new();
+    let mut target_symbols = Vec::new();
+    let mut use_exports = false;
+    let mut use_rtti = false;
+    let mut rosetta_only = false;
+    let mut min_score_bp = 4500u32;
+    let mut top_k = 3usize;
+    let mut saw_min_score = false;
+    let mut saw_top = false;
+    let mut literal = false;
+
+    while let Some(tok) = cur.next() {
+        if !literal && tok == "--" {
+            literal = true;
+            continue;
+        }
+        if !literal && tok.starts_with('-') {
+            let (flag, inline) = split_flag(&tok);
+            if try_parse_global_flag(flag, inline.clone(), cur, global)? {
+                continue;
+            }
+            match flag {
+                "--pairs" => {
+                    pairs = Some(PathBuf::from(cur.take_value("--pairs", inline)?));
+                }
+                "--report" => {
+                    report = Some(PathBuf::from(cur.take_value("--report", inline)?));
+                }
+                "--source-map" => {
+                    source_map = Some(PathBuf::from(cur.take_value("--source-map", inline)?));
+                }
+                "--source-symbols" => {
+                    source_symbols.push(PathBuf::from(cur.take_value("--source-symbols", inline)?));
+                }
+                "--target-symbols" => {
+                    target_symbols.push(PathBuf::from(cur.take_value("--target-symbols", inline)?));
+                }
+                "--use-exports" => {
+                    if inline.is_some() {
+                        return Err("`--use-exports` does not accept a value".to_string());
+                    }
+                    use_exports = true;
+                }
+                "--use-rtti" => {
+                    if inline.is_some() {
+                        return Err("`--use-rtti` does not accept a value".to_string());
+                    }
+                    use_rtti = true;
+                }
+                "--rosetta-only" => {
+                    if inline.is_some() {
+                        return Err("`--rosetta-only` does not accept a value".to_string());
+                    }
+                    rosetta_only = true;
+                }
+                "--min-score" => {
+                    let v = cur.take_value("--min-score", inline)?;
+                    min_score_bp = parse_bp_unit(&v, "--min-score")?;
+                    saw_min_score = true;
+                }
+                "--top" => {
+                    let v = cur.take_value("--top", inline)?;
+                    top_k = parse_usize_auto(&v, "--top")?;
+                    if top_k == 0 {
+                        return Err("`--top` must be greater than 0".to_string());
+                    }
+                    saw_top = true;
+                }
+                _ => return Err(format!("unknown option `{tok}` for `rosetta-eval`")),
+            }
+            continue;
+        }
+        pos.push(tok);
+    }
+
+    require_no_extra_positionals("rosetta-eval", &pos, 2)?;
+    let usage = "usage: callscope rosetta-eval --pairs <file> (--report <rosetta.json> | <source_pe> <target_pe> [--source-map <db>] [--source-symbols <f>] [--target-symbols <f>] [--use-exports] [--use-rtti] [--rosetta-only] [--min-score <0..=1>] [--top <N>]) [--json] [--out <file>]";
+    let Some(pairs) = pairs else {
+        return Err(format!("missing required `--pairs <file>`\n{usage}"));
+    };
+
+    let (source_pe, target_pe) = if report.is_some() {
+        if !pos.is_empty() {
+            return Err(format!(
+                "`--report` cannot be combined with positional PE arguments\n{usage}"
+            ));
+        }
+        if source_map.is_some()
+            || !source_symbols.is_empty()
+            || !target_symbols.is_empty()
+            || use_exports
+            || use_rtti
+            || rosetta_only
+            || saw_min_score
+            || saw_top
+        {
+            return Err(format!(
+                "`--report` cannot be combined with dual-PE matching options\n{usage}"
+            ));
+        }
+        (None, None)
+    } else if pos.len() == 2 {
+        (Some(PathBuf::from(&pos[0])), Some(PathBuf::from(&pos[1])))
+    } else {
+        return Err(format!(
+            "pass either `--report <rosetta.json>` or `<source_pe> <target_pe>`\n{usage}"
+        ));
+    };
+
+    Ok(Command::RosettaEval(RosettaEvalArgs {
+        pairs,
+        report,
+        source_pe,
+        target_pe,
+        source_map,
+        source_symbols,
+        target_symbols,
+        use_exports,
+        use_rtti,
+        rosetta_only,
+        min_score_bp,
+        top_k,
     }))
 }
 
@@ -2480,10 +2647,11 @@ Emit a verified-unique IDA-style masked byte signature (or ICF anchor suggestion
 or scan an IDA pattern (e.g. \"48 8D 05 ? ? ? ?\") across all executable sections."
             .to_string(),
         Some("reloc") => "\
-callscope reloc <old_pe> <new_pe> [--hooks <hooks.json>] [--use-exports] [--old-symbols <file>] [--new-symbols <file>] [--carry-over <map.sqlite3>] [--min-score <0..=1>] [--include-ai-guess] [--agent <id>] [--batch <id>] [--new-label <label>]
+callscope reloc <old_pe> <new_pe> [--hooks <hooks.json>] [--use-exports] [--cross-game] [--old-symbols <file>] [--new-symbols <file>] [--carry-over <map.sqlite3>] [--min-score <0..=1>] [--include-ai-guess] [--agent <id>] [--batch <id>] [--new-label <label>]
 
 Run 3-wave stripped/hinted cross-build relocation, RTTI vtable slot diffs, optional
-hook portfolio re-audit, and optional version-portable map carry-over (--carry-over)."
+hook portfolio re-audit, and optional version-portable map carry-over (--carry-over).
+Pass --cross-game to disable same-RVA matching fallbacks for cross-game comparisons."
             .to_string(),
         Some("unwind-dump") => "\
 callscope unwind-dump <pe> <dump.dmp> [--thread <tid>]
@@ -2618,28 +2786,53 @@ Options:
 callscope rosetta <source_pe> <target_pe> [options]
 
 Cross-game \"Rosetta Stone\" structural matcher (e.g., Fallout 4 -> Starfield).
-Matches named source functions onto target functions using compiler-resilient anchors:
-MSVC RTTI vtable slots (exact & shifted), rare string xrefs, RTTI class references,
-rare import names, and 1-hop call-graph neighborhood propagation (never O(N^2)).
+Combines cross-game `reloc` (stripped, same-RVA fallbacks disabled) with Rosetta
+anchors (RTTI vtable slots, rare strings, RTTI class refs, rare imports, 1-hop
+call-graph neighbors) to assign confidence tiers:
+  High (both_agree)    Both engines pick the same target (unique 1:1)
+  Medium (reloc_only)  Only reloc matched the source
+  Low (disagree)       Engines picked different targets (both shown, no final target)
+  Low (rosetta_only)   Only Rosetta matched (or --rosetta-only mode)
 
 Options:
   --source-map <map.sqlite3>   Overlay names from a callscope.map.v1 source map
   --source-symbols <file>      Source symbol overlay (repeatable)
   --target-symbols <file>      Target symbol overlay (repeatable)
-  --use-exports                Include PE export names as source/target anchors
+  --use-exports                Include PE export names as source/target Rosetta anchors
   --use-rtti                   Auto-label unnamed RTTI vtable methods (Class::slot_N)
+  --rosetta-only               Skip reloc combination (every match is Low / rosetta_only)
   --include-unnamed            Also evaluate unnamed source functions
   --matched-only               Omit unmatched source rows from output (summary keeps full counts)
-  --limit <N>                  Cap emitted rows after sorting by score descending
+  --limit <N>                  Cap emitted rows after sorting by confidence then score
   --filter <pat>               Filter source functions by name or hex RVA substring
-  --min-score <0..=1>          Minimum candidate score to display (default: 0.45)
-  --top <N>                    Max candidates per source function (default: 3)
-  --seed-map <target.sqlite3>  Seed high-confidence matches as ai_guess into target map
-  --seed-min-score <0..=1>     Min score to seed into --seed-map (default: 0.65)
-  --seed-min-margin <0..=1>    Min top-1 margin to seed into --seed-map (default: 0.10)
+  --min-score <0..=1>          Minimum Rosetta candidate score to display (default: 0.45)
+  --top <N>                    Max Rosetta candidates per source function (default: 3)
+  --seed-map <target.sqlite3>  Seed unique High (both_agree) matches as ai_guess into target map
+  --seed-min-score <0..=1>     Optional extra min score floor for seeding (default: 0.0)
+  --seed-min-margin <0..=1>    Optional extra min margin floor for seeding (default: 0.0)
   --target-label <label>       Build label for target PE when seeding
   --agent <id>                 Attribution agent ID (default: callscope-rosetta)
   --batch <id>                 Attribution batch ID (default: rosetta-seed)"
+            .to_string(),
+        Some("rosetta-eval") => "\
+callscope rosetta-eval --pairs <file> (--report <rosetta.json> | <source_pe> <target_pe> [options]) [--json] [--out <file>]
+
+Evaluate a Rosetta report (from --report or computed directly from <source_pe> <target_pe>)
+against ground-truth known pairs (JSON or CSV/TSV/whitespace), printing right/wrong/no_answer
+and precision for High (both_agree), Medium (reloc_only), Low (rosetta_only / overall / disagree),
+and raw reloc reference.
+
+Options:
+  --pairs <file>               Ground-truth pairs file (required)
+  --report <rosetta.json>      Existing rosetta --json output (mutually exclusive with PEs)
+  --source-map <map.sqlite3>   Overlay names from a callscope.map.v1 source map (dual-PE mode)
+  --source-symbols <file>      Source symbol overlay, repeatable (dual-PE mode)
+  --target-symbols <file>      Target symbol overlay, repeatable (dual-PE mode)
+  --use-exports                Include PE export names as Rosetta anchors (dual-PE mode)
+  --use-rtti                   Auto-label unnamed RTTI vtable methods (dual-PE mode)
+  --rosetta-only               Skip reloc combination (dual-PE mode)
+  --min-score <0..=1>          Minimum Rosetta candidate score (default: 0.45, dual-PE mode)
+  --top <N>                    Max Rosetta candidates per source function (default: 3, dual-PE mode)"
             .to_string(),
         _ => format!(
             "\
@@ -2682,8 +2875,9 @@ SUBCOMMANDS:
   vcall          Resolved virtual call sites with confidence and concrete candidates
   hook           Full hookaudit report (or single callsite audit with --callsite)
   sig            Emit verified-unique masked signature or scan an IDA byte pattern
-  reloc          3-wave cross-build relocation, vtable slot diffs, hook re-audit, and --carry-over
-  rosetta        Cross-game Rosetta Stone matcher (RTTI/strings/imports/neighbors) + map seeding
+  reloc          3-wave cross-build relocation (--cross-game), vtable diffs, hook re-audit, --carry-over
+  rosetta        Cross-game Rosetta Stone matcher (combined with reloc, or --rosetta-only) + map seeding
+  rosetta-eval   Evaluate a Rosetta report or PE pair against ground-truth known pairs
   unwind-dump    True Win64 .pdata/.xdata minidump stack unwind with stale-pointer diagnostics
   merge-trace    Fuse trace.edge.v1 runtime edges onto static graph with RTTI annotation
   addrlib-check  Validate Address Library v1/v2/v5, verify fail-closed contracts, emit C++17 guard
@@ -2847,5 +3041,149 @@ mod tests {
         assert!(parse_args(["dump", "a.dll", "--all", "--max-timeout-ms", "0"]).is_err());
         assert!(parse_args(["dump", "a.dll", "--all", "--max-timeout-ms", "abc"]).is_err());
         assert!(parse_args(["dump", "a.dll", "--all", "--fixed-timeout=1"]).is_err());
+    }
+
+    #[test]
+    fn parses_reloc_cross_game_flag() {
+        match parse_args(["reloc", "old.dll", "new.dll"]).unwrap() {
+            CliAction::Run { command, .. } => match *command {
+                Command::Reloc(r) => assert!(!r.cross_game),
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_args(["reloc", "old.dll", "new.dll", "--cross-game"]).unwrap() {
+            CliAction::Run { command, .. } => match *command {
+                Command::Reloc(r) => assert!(r.cross_game),
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_args(["reloc", "old.dll", "new.dll", "--cross-game=1"]).is_err());
+    }
+
+    #[test]
+    fn parses_rosetta_only_and_zero_default_seed_gates() {
+        match parse_args(["rosetta", "src.dll", "tgt.dll"]).unwrap() {
+            CliAction::Run { command, .. } => match *command {
+                Command::Rosetta(r) => {
+                    assert!(!r.rosetta_only);
+                    assert_eq!(r.seed_min_score_bp, 0);
+                    assert_eq!(r.seed_min_margin_bp, 0);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_args([
+            "rosetta",
+            "src.dll",
+            "tgt.dll",
+            "--rosetta-only",
+            "--seed-min-score",
+            "0.75",
+            "--seed-min-margin=0.10",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::Rosetta(r) => {
+                    assert!(r.rosetta_only);
+                    assert_eq!(r.seed_min_score_bp, 7500);
+                    assert_eq!(r.seed_min_margin_bp, 1000);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_args(["rosetta", "src.dll", "tgt.dll", "--rosetta-only=1"]).is_err());
+    }
+
+    #[test]
+    fn parses_rosetta_eval_modes_and_rejects_invalid_mixes() {
+        match parse_args(["rosetta-eval", "--pairs", "pairs.csv", "--report", "r.json"]).unwrap() {
+            CliAction::Run { command, .. } => match *command {
+                Command::RosettaEval(e) => {
+                    assert_eq!(e.pairs, PathBuf::from("pairs.csv"));
+                    assert_eq!(e.report, Some(PathBuf::from("r.json")));
+                    assert_eq!(e.source_pe, None);
+                    assert_eq!(e.target_pe, None);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_args([
+            "rosetta-eval",
+            "src.dll",
+            "tgt.dll",
+            "--pairs",
+            "pairs.csv",
+            "--use-exports",
+            "--rosetta-only",
+            "--min-score=0.5",
+            "--top",
+            "5",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::RosettaEval(e) => {
+                    assert_eq!(e.pairs, PathBuf::from("pairs.csv"));
+                    assert_eq!(e.report, None);
+                    assert_eq!(e.source_pe, Some(PathBuf::from("src.dll")));
+                    assert_eq!(e.target_pe, Some(PathBuf::from("tgt.dll")));
+                    assert!(e.use_exports);
+                    assert!(e.rosetta_only);
+                    assert_eq!(e.min_score_bp, 5000);
+                    assert_eq!(e.top_k, 5);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_args(["rosetta-eval", "--report", "r.json"]).is_err());
+        assert!(parse_args([
+            "rosetta-eval",
+            "src.dll",
+            "tgt.dll",
+            "--pairs",
+            "pairs.csv",
+            "--report",
+            "r.json",
+        ])
+        .is_err());
+        assert!(parse_args([
+            "rosetta-eval",
+            "--pairs",
+            "pairs.csv",
+            "--report",
+            "r.json",
+            "--use-exports",
+        ])
+        .is_err());
+        assert!(parse_args([
+            "rosetta-eval",
+            "--pairs",
+            "pairs.csv",
+            "--report",
+            "r.json",
+            "--min-score",
+            "0.5",
+        ])
+        .is_err());
+        assert!(parse_args([
+            "rosetta-eval",
+            "--pairs",
+            "pairs.csv",
+            "--report",
+            "r.json",
+            "--top",
+            "2",
+        ])
+        .is_err());
+        assert!(parse_args(["rosetta-eval", "src.dll", "--pairs", "pairs.csv"]).is_err());
+        assert!(parse_args(["rosetta-eval", "--pairs", "pairs.csv"]).is_err());
+        assert!(parse_args(["rosetta-eval", "src.dll", "tgt.dll", "--pairs", "p.csv", "--rosetta-only=1"]).is_err());
     }
 }

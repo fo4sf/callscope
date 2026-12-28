@@ -17,7 +17,9 @@ pub use matcher::{
     PreparedRelocBinary, RelocOptions, RelocReport, RelocStatus, RelocSummary,
 };
 pub use rosetta::{
-    rosetta_match_prepared, PreparedRosettaBinary, PreparedRosettaFunc, RosettaCandidate,
+    evaluate_rosetta_pairs, parse_known_pairs, rosetta_match_combined, rosetta_match_prepared,
+    DisagreeEvalCounts, EvalLevelCounts, KnownPair, PreparedRosettaBinary, PreparedRosettaFunc,
+    RelocPick, RosettaAgreement, RosettaCandidate, RosettaConfidence, RosettaEvalReport,
     RosettaMatch, RosettaOptions, RosettaReport, RosettaSummary,
 };
 pub use vtable::{VtableDiff, VtableSlotDiff, VtableSlotStatus};

@@ -11,6 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use reloc::rosetta::{RosettaAgreement, RosettaConfidence};
 use reloc::{RelocReport, RelocStatus, RosettaReport};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -465,6 +466,10 @@ pub struct RosettaSeedSummary {
     pub batch_id: String,
     pub seeded: usize,
     pub skipped_existing: usize,
+    #[serde(default)]
+    pub skipped_not_high: usize,
+    #[serde(default)]
+    pub skipped_target_conflict: usize,
     pub skipped_low_score: usize,
     pub skipped_ambiguous: usize,
     pub skipped_unnamed: usize,
@@ -1634,11 +1639,16 @@ impl MapDb {
         Ok(summary)
     }
 
-    /// Seed high-confidence cross-game Rosetta Stone guesses into `target_pe_sha256` as
-    /// `AiGuess (10)` entities/anchors inside a single `BEGIN IMMEDIATE` transaction.
+    /// Seed unique 1:1 high-confidence (`High` / `BothAgree`) cross-game Rosetta Stone guesses
+    /// into `target_pe_sha256` as `AiGuess (10)` entities/anchors inside a single `BEGIN IMMEDIATE`
+    /// transaction.
     ///
-    /// Never overwrites any existing active anchor on the target build (regardless of confidence),
-    /// and stores a strictly clean-room `evidence_ref` containing only signal categories and score.
+    /// Never saves `RosettaOnly`, `RelocOnly`, `Disagree`, or `Unmatched` matches, never picks a
+    /// winner when multiple `High` / `BothAgree` matches claim the same `target_rva` (all
+    /// colliding sources are skipped, including when a colliding source is unnamed or below a
+    /// requested score/margin floor), never overwrites any existing active anchor on the target
+    /// build (regardless of confidence), and stores a strictly clean-room `evidence_ref`
+    /// containing only agreement/scores and signal categories.
     pub fn seed_rosetta_guesses(
         &mut self,
         req: &RosettaSeedRequest,
@@ -1664,7 +1674,29 @@ impl MapDb {
             ..RosettaSeedSummary::default()
         };
 
+        // Count every High/BothAgree claim per target_rva before per-row name/score/margin
+        // filters so an unnamed or filtered colliding source cannot let another source silently
+        // claim the same target.
+        let mut target_claims: HashMap<u32, usize> = HashMap::new();
         for m in &report.matches {
+            if m.confidence == RosettaConfidence::High && m.agreement == RosettaAgreement::BothAgree
+            {
+                if let Some(t) = m.target_rva {
+                    *target_claims.entry(t).or_insert(0) += 1;
+                }
+            }
+        }
+
+        for m in &report.matches {
+            if m.confidence != RosettaConfidence::High || m.agreement != RosettaAgreement::BothAgree
+            {
+                summary.skipped_not_high += 1;
+                continue;
+            }
+            let Some(target_rva) = m.target_rva else {
+                summary.skipped_not_high += 1;
+                continue;
+            };
             let Some(raw_name) = m.source_name.as_deref() else {
                 summary.skipped_unnamed += 1;
                 continue;
@@ -1674,23 +1706,24 @@ impl MapDb {
                 summary.skipped_unnamed += 1;
                 continue;
             }
-            let Some(c0) = m.candidates.first() else {
-                summary.skipped_low_score += 1;
-                continue;
-            };
-            if c0.score < req.min_score {
+            let score = m.candidates.first().map_or(m.top_score, |c| c.score);
+            if req.min_score > 0.0 && score < req.min_score {
                 summary.skipped_low_score += 1;
                 continue;
             }
-            if m.margin < req.min_margin {
+            if req.min_margin > 0.0 && m.margin < req.min_margin {
                 summary.skipped_ambiguous += 1;
+                continue;
+            }
+            if target_claims.get(&target_rva).copied().unwrap_or(0) > 1 {
+                summary.skipped_target_conflict += 1;
                 continue;
             }
 
             let exists_active: bool = tx
                 .query_row(
                     "SELECT 1 FROM build_anchors WHERE build_id = ? AND rva = ? AND status = 'active'",
-                    params![target_build.build_id, c0.target_rva as i64],
+                    params![target_build.build_id, target_rva as i64],
                     |_| Ok(()),
                 )
                 .is_ok();
@@ -1699,11 +1732,16 @@ impl MapDb {
                 continue;
             }
 
-            let mut signal_kinds: Vec<&str> = c0
-                .signals
-                .iter()
-                .map(|s| s.split(':').next().unwrap_or("anchor"))
-                .collect();
+            let mut signal_kinds: Vec<&str> = m
+                .candidates
+                .first()
+                .map(|c0| {
+                    c0.signals
+                        .iter()
+                        .map(|s| s.split(':').next().unwrap_or("anchor"))
+                        .collect()
+                })
+                .unwrap_or_default();
             signal_kinds.sort_unstable();
             signal_kinds.dedup();
             let kind_summary = if signal_kinds.is_empty() {
@@ -1711,7 +1749,14 @@ impl MapDb {
             } else {
                 signal_kinds.join(",")
             };
-            let ev = format!("rosetta:score={:.4}:signals={kind_summary}", c0.score);
+            let ev = if let Some(rp) = m.reloc_pick.as_ref() {
+                format!(
+                    "rosetta:both_agree:score={:.4}:reloc={:.4}:signals={kind_summary}",
+                    score, rp.score
+                )
+            } else {
+                format!("rosetta:both_agree:score={:.4}:signals={kind_summary}", score)
+            };
 
             tx.execute(
                 "INSERT INTO entities(kind, canonical_key, created_at_utc) VALUES ('function', NULL, ?)",
@@ -1765,7 +1810,7 @@ impl MapDb {
                     updated_at_utc = excluded.updated_at_utc",
                 params![
                     target_build.build_id,
-                    c0.target_rva as i64,
+                    target_rva as i64,
                     entity_id,
                     conf_i,
                     req.agent_id,
@@ -1781,7 +1826,7 @@ impl MapDb {
                 ) VALUES (?, ?, ?, NULL, NULL, ?, NULL, 'active', 'rosetta_seed', ?, ?, ?, ?)",
                 params![
                     target_build.build_id,
-                    c0.target_rva as i64,
+                    target_rva as i64,
                     entity_id,
                     conf_i,
                     req.agent_id,

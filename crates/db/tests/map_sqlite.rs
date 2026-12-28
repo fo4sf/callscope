@@ -12,9 +12,12 @@ use db::{
 use export::check_clean_room_leaks;
 use graph::CallGraph;
 use pe64::Pe64;
+use reloc::rosetta::{
+    rosetta_match_combined, RelocPick, RosettaAgreement, RosettaCandidate, RosettaConfidence,
+    RosettaMatch, RosettaReport, RosettaSummary,
+};
 use reloc::{
-    relocate_binaries, rosetta_match_prepared, PreparedRosettaBinary, RelocOptions, RelocStatus,
-    RosettaOptions,
+    relocate_binaries, MatchWave, PreparedRosettaBinary, RelocOptions, RelocStatus, RosettaOptions,
 };
 use rtti::RttiIndex;
 
@@ -571,7 +574,13 @@ fn seed_rosetta_guesses_clean_room_and_rollback() {
 
     let src = PreparedRosettaBinary::extract(&v1, &g1, &r1, &s1, false);
     let tgt = PreparedRosettaBinary::extract(&v2, &g2, &r2, &s2, false);
-    let report = rosetta_match_prepared(&src, &tgt, &RosettaOptions::default());
+    let reloc_opts = RelocOptions {
+        use_export_names: false,
+        cross_game: true,
+        ..RelocOptions::default()
+    };
+    let reloc_report = relocate_binaries(&v1, &g1, &r1, &v2, &g2, &r2, &reloc_opts);
+    let report = rosetta_match_combined(&src, &tgt, &reloc_report, &RosettaOptions::default());
 
     let mut db = MapDb::init(&map_path, Some("fixture")).expect("init map");
     // Pre-confirm BaseA::tick on v2 so seed_rosetta_guesses must leave it untouched.
@@ -601,8 +610,8 @@ fn seed_rosetta_guesses_clean_room_and_rollback() {
                 target_image_base: v2.image_base,
                 target_timestamp: v2.timestamp,
                 target_size_of_image: v2.size_of_image,
-                min_score: 0.65,
-                min_margin: 0.10,
+                min_score: 0.0,
+                min_margin: 0.0,
                 agent_id: "callscope-rosetta".to_string(),
                 batch_id: "rosetta-seed".to_string(),
             },
@@ -618,6 +627,7 @@ fn seed_rosetta_guesses_clean_room_and_rollback() {
         summary.skipped_existing >= 1,
         "expected pre-existing confirmed anchor to be skipped, got {summary:?}"
     );
+    assert_eq!(summary.skipped_target_conflict, 0);
 
     let v2_syms = db
         .symbols_for_build(&v2_sha, MapConfidence::AiGuess)
@@ -634,6 +644,18 @@ fn seed_rosetta_guesses_clean_room_and_rollback() {
             .any(|(r, n, c)| *r == v2_derived_tick && n == "DerivedTickName" && *c == MapConfidence::AiGuess),
         "expected DerivedTickName seeded as AiGuess at 0x{v2_derived_tick:x}: {v2_syms:?}"
     );
+    let derived_detail = db
+        .show_by_anchor(&v2_sha, v2_derived_tick)
+        .expect("show derived anchor");
+    assert_eq!(derived_detail.claim_confidence, Some(MapConfidence::AiGuess));
+    assert_eq!(derived_detail.anchors.len(), 1);
+    assert_eq!(derived_detail.anchors[0].confidence, MapConfidence::AiGuess);
+    let ev = derived_detail.evidence_ref.as_deref().unwrap_or("");
+    assert!(
+        ev.starts_with("rosetta:both_agree:"),
+        "expected clean-room both_agree evidence_ref, got {ev:?}"
+    );
+    assert_eq!(check_clean_room_leaks(ev), Vec::<String>::new());
 
     // Clean-room export must omit anchors/build_ids/RVAs/hashes and pass D-PIP-34 leak check.
     let clean_jsonl = db.export_jsonl(true).expect("clean-room jsonl");
@@ -662,4 +684,333 @@ fn seed_rosetta_guesses_clean_room_and_rollback() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[allow(clippy::too_many_arguments)]
+fn synthetic_match(
+    source_rva: u32,
+    source_name: Option<&str>,
+    confidence: RosettaConfidence,
+    agreement: RosettaAgreement,
+    target_rva: Option<u32>,
+    top_score: f64,
+    margin: f64,
+    reloc_pick: Option<RelocPick>,
+    candidates: Vec<RosettaCandidate>,
+) -> RosettaMatch {
+    RosettaMatch {
+        source_rva,
+        source_rva_hex: format!("0x{source_rva:x}"),
+        source_name: source_name.map(str::to_string),
+        confidence,
+        agreement,
+        target_rva,
+        target_rva_hex: target_rva.map(|t| format!("0x{t:x}")),
+        target_name: None,
+        top_score,
+        margin,
+        reloc_pick,
+        candidates,
+    }
+}
+
+fn synthetic_reloc_pick(target_rva: u32, score: f64) -> RelocPick {
+    RelocPick {
+        target_rva,
+        target_rva_hex: format!("0x{target_rva:x}"),
+        target_name: None,
+        score,
+        wave: MatchWave::StructuralFingerprint,
+        anchor_kind: None,
+        evidence: "structural:0.95".to_string(),
+    }
+}
+
+fn synthetic_candidate(target_rva: u32, score: f64) -> RosettaCandidate {
+    RosettaCandidate {
+        target_rva,
+        target_rva_hex: format!("0x{target_rva:x}"),
+        target_name: None,
+        score,
+        signals: vec!["rtti:Actor".to_string(), "string:foo".to_string()],
+    }
+}
+
+#[test]
+fn seed_rosetta_guesses_skips_non_high_matches() {
+    let dir = temp_dir("rosetta_non_high");
+    let map_path = dir.join("non_high.map.sqlite3");
+    let target_sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    let mut db = MapDb::init(&map_path, Some("test_game")).expect("init map");
+
+    let report = RosettaReport {
+        summary: RosettaSummary::default(),
+        matches: vec![
+            synthetic_match(
+                0x1100,
+                Some("RosettaOnlyFunc"),
+                RosettaConfidence::Low,
+                RosettaAgreement::RosettaOnly,
+                Some(0x2100),
+                0.95,
+                0.50,
+                None,
+                vec![synthetic_candidate(0x2100, 0.95)],
+            ),
+            synthetic_match(
+                0x1200,
+                Some("RelocOnlyFunc"),
+                RosettaConfidence::Medium,
+                RosettaAgreement::RelocOnly,
+                Some(0x2200),
+                0.95,
+                0.0,
+                Some(synthetic_reloc_pick(0x2200, 0.95)),
+                vec![],
+            ),
+            synthetic_match(
+                0x1300,
+                Some("DisagreeFunc"),
+                RosettaConfidence::Low,
+                RosettaAgreement::Disagree,
+                None,
+                0.95,
+                0.50,
+                Some(synthetic_reloc_pick(0x2300, 0.95)),
+                vec![synthetic_candidate(0x2400, 0.95)],
+            ),
+        ],
+    };
+
+    let summary = db
+        .seed_rosetta_guesses(
+            &RosettaSeedRequest {
+                target_pe_sha256: target_sha.to_string(),
+                target_label: "tgt".to_string(),
+                target_image_base: 0x1_4000_0000,
+                target_timestamp: 1,
+                target_size_of_image: 0x10_000,
+                min_score: 0.0,
+                min_margin: 0.0,
+                agent_id: "callscope-rosetta".to_string(),
+                batch_id: "non-high-batch".to_string(),
+            },
+            &report,
+        )
+        .expect("seed non-high report");
+
+    assert_eq!(summary.seeded, 0, "got {summary:?}");
+    assert_eq!(summary.skipped_not_high, 3, "got {summary:?}");
+    assert_eq!(summary.skipped_target_conflict, 0, "got {summary:?}");
+    assert!(
+        db.symbols_for_build(target_sha, MapConfidence::AiGuess)
+            .unwrap()
+            .is_empty(),
+        "no non-High rows may be inserted into target build"
+    );
+    assert!(db.list_entries(Some(target_sha), None, 100).unwrap().is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn seed_rosetta_guesses_skips_both_sources_on_target_collision() {
+    let dir = temp_dir("rosetta_collision");
+    let map_path = dir.join("collision.map.sqlite3");
+    let target_sha = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    let mut db = MapDb::init(&map_path, Some("test_game")).expect("init map");
+
+    // Pre-existing Confirmed anchor that a unique High match must never overwrite.
+    db.set_name(&SetNameRequest {
+        pe_sha256: target_sha.to_string(),
+        build_label: Some("tgt".to_string()),
+        image_base: 0x1_4000_0000,
+        timestamp: 1,
+        size_of_image: 0x10_000,
+        rva: 0x3300,
+        kind: MapEntityKind::Function,
+        name: "PreExistingConfirmed".to_string(),
+        signature: None,
+        confidence: MapConfidence::Confirmed,
+        agent_id: "human".to_string(),
+        batch_id: "pre-existing".to_string(),
+        evidence_ref: "verified".to_string(),
+        force: false,
+    })
+    .expect("seed confirmed");
+
+    let report = RosettaReport {
+        summary: RosettaSummary::default(),
+        matches: vec![
+            synthetic_match(
+                0x1100,
+                Some("CollidingSrcA"),
+                RosettaConfidence::High,
+                RosettaAgreement::BothAgree,
+                Some(0x3000),
+                0.95,
+                0.50,
+                Some(synthetic_reloc_pick(0x3000, 0.92)),
+                vec![synthetic_candidate(0x3000, 0.95)],
+            ),
+            synthetic_match(
+                0x1200,
+                Some("CollidingSrcB"),
+                RosettaConfidence::High,
+                RosettaAgreement::BothAgree,
+                Some(0x3000),
+                0.90,
+                0.40,
+                Some(synthetic_reloc_pick(0x3000, 0.88)),
+                vec![synthetic_candidate(0x3000, 0.90)],
+            ),
+            synthetic_match(
+                0x1300,
+                Some("UniqueHighSrc"),
+                RosettaConfidence::High,
+                RosettaAgreement::BothAgree,
+                Some(0x3100),
+                0.85,
+                0.30,
+                Some(synthetic_reloc_pick(0x3100, 0.84)),
+                vec![synthetic_candidate(0x3100, 0.85)],
+            ),
+            synthetic_match(
+                0x1400,
+                Some("ShouldNotOverwriteConfirmed"),
+                RosettaConfidence::High,
+                RosettaAgreement::BothAgree,
+                Some(0x3300),
+                0.99,
+                0.70,
+                Some(synthetic_reloc_pick(0x3300, 0.99)),
+                vec![synthetic_candidate(0x3300, 0.99)],
+            ),
+        ],
+    };
+
+    let summary = db
+        .seed_rosetta_guesses(
+            &RosettaSeedRequest {
+                target_pe_sha256: target_sha.to_string(),
+                target_label: "tgt".to_string(),
+                target_image_base: 0x1_4000_0000,
+                target_timestamp: 1,
+                target_size_of_image: 0x10_000,
+                min_score: 0.0,
+                min_margin: 0.0,
+                agent_id: "callscope-rosetta".to_string(),
+                batch_id: "collision-batch".to_string(),
+            },
+            &report,
+        )
+        .expect("seed collision report");
+
+    assert_eq!(summary.seeded, 1, "got {summary:?}");
+    assert_eq!(summary.skipped_target_conflict, 2, "got {summary:?}");
+    assert_eq!(summary.skipped_existing, 1, "got {summary:?}");
+    assert_eq!(summary.skipped_not_high, 0, "got {summary:?}");
+
+    let syms = db
+        .symbols_for_build(target_sha, MapConfidence::AiGuess)
+        .expect("symbols");
+    assert_eq!(
+        syms,
+        vec![
+            (0x3100, "UniqueHighSrc".to_string(), MapConfidence::AiGuess),
+            (
+                0x3300,
+                "PreExistingConfirmed".to_string(),
+                MapConfidence::Confirmed
+            ),
+        ]
+    );
+
+    let detail = db.show_by_anchor(target_sha, 0x3100).expect("show 0x3100");
+    assert_eq!(detail.claim_confidence, Some(MapConfidence::AiGuess));
+    assert_eq!(detail.anchors[0].confidence, MapConfidence::AiGuess);
+    assert_eq!(
+        detail.evidence_ref.as_deref(),
+        Some("rosetta:both_agree:score=0.8500:reloc=0.8400:signals=rtti,string")
+    );
+    assert_eq!(
+        check_clean_room_leaks(detail.evidence_ref.as_deref().unwrap()),
+        Vec::<String>::new()
+    );
+
+    // An unnamed High/BothAgree claim still counts toward collision detection.
+    let unnamed_collision_report = RosettaReport {
+        summary: RosettaSummary::default(),
+        matches: vec![
+            synthetic_match(
+                0x1500,
+                None,
+                RosettaConfidence::High,
+                RosettaAgreement::BothAgree,
+                Some(0x3200),
+                0.91,
+                0.40,
+                Some(synthetic_reloc_pick(0x3200, 0.91)),
+                vec![synthetic_candidate(0x3200, 0.91)],
+            ),
+            synthetic_match(
+                0x1600,
+                Some("NamedClaimingSameTarget"),
+                RosettaConfidence::High,
+                RosettaAgreement::BothAgree,
+                Some(0x3200),
+                0.92,
+                0.40,
+                Some(synthetic_reloc_pick(0x3200, 0.92)),
+                vec![synthetic_candidate(0x3200, 0.92)],
+            ),
+        ],
+    };
+    let s2 = db
+        .seed_rosetta_guesses(
+            &RosettaSeedRequest {
+                target_pe_sha256: target_sha.to_string(),
+                target_label: "tgt".to_string(),
+                target_image_base: 0x1_4000_0000,
+                target_timestamp: 1,
+                target_size_of_image: 0x10_000,
+                min_score: 0.0,
+                min_margin: 0.0,
+                agent_id: "callscope-rosetta".to_string(),
+                batch_id: "unnamed-collision-batch".to_string(),
+            },
+            &unnamed_collision_report,
+        )
+        .expect("seed unnamed collision");
+    assert_eq!(s2.seeded, 0, "got {s2:?}");
+    assert_eq!(s2.skipped_unnamed, 1, "got {s2:?}");
+    assert_eq!(s2.skipped_target_conflict, 1, "got {s2:?}");
+    assert!(db
+        .symbols_for_build(target_sha, MapConfidence::AiGuess)
+        .unwrap()
+        .iter()
+        .all(|(r, _, _)| *r != 0x3200));
+
+    let clean_jsonl = db.export_jsonl(true).expect("clean-room export");
+    assert_eq!(check_clean_room_leaks(&clean_jsonl), Vec::<String>::new());
+
+    let rb = db
+        .rollback_batch("collision-batch", "undo")
+        .expect("rollback collision-batch");
+    assert_eq!(rb.claims_reverted, 1);
+    assert_eq!(rb.anchors_reverted, 1);
+    let after = db
+        .symbols_for_build(target_sha, MapConfidence::AiGuess)
+        .unwrap();
+    assert_eq!(
+        after,
+        vec![(
+            0x3300,
+            "PreExistingConfirmed".to_string(),
+            MapConfidence::Confirmed
+        )]
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 
