@@ -8736,6 +8736,11 @@ fn cmd_rosetta(
             s.both_agree, s.reloc_only, s.disagree, s.rosetta_only
         ),
     );
+    if !args.rosetta_only {
+        out.push_str(
+            "  Warning: Medium (reloc_only) matches are unreliable between different games and are never saved automatically.\n",
+        );
+    }
     if s.target_conflicts_demoted > 0 {
         write_kv(
             &mut out,
@@ -9027,7 +9032,7 @@ fn cmd_rosetta_eval(
     ]);
     for (label, c) in [
         ("High (both agree)", eval.high),
-        ("Medium (reloc only)", eval.medium),
+        ("Medium (reloc_only, unreliable cross-game)", eval.medium),
         ("Low (rosetta only)", eval.low_rosetta_only),
         ("Low (overall)", eval.low),
         ("reloc raw (reference)", eval.reloc_raw),

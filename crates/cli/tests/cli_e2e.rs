@@ -3536,7 +3536,7 @@ fn step2_rosetta_combined_and_eval_e2e() {
     );
     for needle in [
         "High (both agree)",
-        "Medium (reloc only)",
+        "Medium (reloc_only, unreliable cross-game)",
         "Low (rosetta only)",
         "Low (overall)",
         "Low (disagree)",
@@ -3574,6 +3574,83 @@ fn step2_rosetta_combined_and_eval_e2e() {
         "map list on rosetta-only seed map",
     );
     assert_eq!(empty_list.as_array().unwrap().len(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn step2b_unrelated_programs_no_false_seed_and_medium_warning() {
+    let dir = temp_dir("step2b_unrelated");
+    let v1 = fixture("fixture_v1.dll");
+    let host = fixture("synthetic_host.dll");
+    let v1_s = v1.to_str().unwrap();
+    let host_s = host.to_str().unwrap();
+
+    // Verify both unrelated fixtures parse cleanly and plain-text output warns about Medium.
+    let txt = assert_ok(
+        &run_cli(["rosetta", v1_s, host_s, "--include-unnamed", "--use-exports"]),
+        "rosetta unrelated plain text",
+    );
+    assert!(
+        txt.contains(
+            "Warning: Medium (reloc_only) matches are unreliable between different games and are never saved automatically."
+        ),
+        "expected Medium unreliable warning in rosetta plain text:\n{txt}"
+    );
+
+    // --rosetta-only does not emit reloc_only Medium matches, so warning is omitted.
+    let ro_txt = assert_ok(
+        &run_cli([
+            "rosetta",
+            v1_s,
+            host_s,
+            "--include-unnamed",
+            "--use-exports",
+            "--rosetta-only",
+        ]),
+        "rosetta unrelated --rosetta-only plain text",
+    );
+    assert!(
+        !ro_txt.contains("Warning: Medium (reloc_only)"),
+        "did not expect Medium reloc_only warning in --rosetta-only output:\n{ro_txt}"
+    );
+
+    // Default --seed-min-score (0.60) must seed zero rows and skip all Medium (reloc_only) hits.
+    let map_path = dir.join("unrelated.map.sqlite3");
+    let map_s = map_path.to_str().unwrap();
+    let res = assert_json_ok(
+        &run_cli([
+            "rosetta",
+            v1_s,
+            host_s,
+            "--include-unnamed",
+            "--use-exports",
+            "--seed-map",
+            map_s,
+            "--json",
+        ]),
+        "rosetta unrelated --seed-map --json",
+    );
+    let summary = &res["rosetta"]["summary"];
+    let evaluated = summary["source_evaluated"].as_u64().unwrap_or(0);
+    let high = summary["matched_high_confidence"].as_u64().unwrap_or(u64::MAX);
+    let medium = summary["matched_medium_confidence"].as_u64().unwrap_or(0);
+    assert!(evaluated >= 2, "expected multiple evaluated funcs, got {summary}");
+    assert_eq!(high, 0, "expected 0 High matches on unrelated DLLs: {summary}");
+    assert!(medium >= 1, "expected >=1 Medium (reloc_only) match to exercise skip: {summary}");
+
+    assert_eq!(res["seed"]["seeded"].as_u64(), Some(0), "seed: {}", res["seed"]);
+    assert!(
+        res["seed"]["skipped_not_high"].as_u64().unwrap_or(0) >= medium,
+        "expected skipped_not_high >= {medium}, got: {}",
+        res["seed"]
+    );
+
+    let list = assert_json_ok(
+        &run_cli(["map", "list", "--map", map_s, "--pe", host_s, "--json"]),
+        "map list unrelated target map",
+    );
+    assert_eq!(list.as_array().unwrap().len(), 0, "expected 0 rows in map DB: {list}");
 
     let _ = fs::remove_dir_all(&dir);
 }

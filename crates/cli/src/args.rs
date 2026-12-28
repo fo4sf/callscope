@@ -2328,7 +2328,7 @@ fn parse_rosetta(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command
     let mut limit = None;
     let mut filter = None;
     let mut min_score_bp = 4500u32;
-    let mut seed_min_score_bp = 0u32;
+    let mut seed_min_score_bp = 6000u32;
     let mut seed_min_margin_bp = 0u32;
     let mut top_k = 3usize;
     let mut seed_map = None;
@@ -2864,7 +2864,7 @@ Combines cross-game `reloc` (stripped, same-RVA fallbacks disabled) with Rosetta
 anchors (RTTI vtable slots, rare strings, RTTI class refs, rare imports, 1-hop
 call-graph neighbors) to assign confidence tiers:
   High (both_agree)    Both engines pick the same target (unique 1:1)
-  Medium (reloc_only)  Only reloc matched the source
+  Medium (reloc_only)  Only reloc matched the source (unreliable between different games; never saved automatically)
   Low (disagree)       Engines picked different targets (both shown, no final target)
   Low (rosetta_only)   Only Rosetta matched (or --rosetta-only mode)
 
@@ -2882,7 +2882,7 @@ Options:
   --min-score <0..=1>          Minimum Rosetta candidate score to display (default: 0.45)
   --top <N>                    Max Rosetta candidates per source function (default: 3)
   --seed-map <target.sqlite3>  Seed unique High (both_agree) matches as ai_guess into target map
-  --seed-min-score <0..=1>     Optional extra min score floor for seeding (default: 0.0)
+  --seed-min-score <0..=1>     Min score floor for seeding; only High (both_agree) matches meeting it are saved (always as ai_guess, never confirmed) (default: 0.60)
   --seed-min-margin <0..=1>    Optional extra min margin floor for seeding (default: 0.0)
   --target-label <label>       Build label for target PE when seeding
   --agent <id>                 Attribution agent ID (default: callscope-rosetta)
@@ -3157,11 +3157,21 @@ mod tests {
     }
 
     #[test]
-    fn parses_rosetta_only_and_zero_default_seed_gates() {
+    fn parses_rosetta_only_and_default_seed_gates() {
         match parse_args(["rosetta", "src.dll", "tgt.dll"]).unwrap() {
             CliAction::Run { command, .. } => match *command {
                 Command::Rosetta(r) => {
                     assert!(!r.rosetta_only);
+                    assert_eq!(r.seed_min_score_bp, 6000);
+                    assert_eq!(r.seed_min_margin_bp, 0);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+        match parse_args(["rosetta", "src.dll", "tgt.dll", "--seed-min-score", "0.0"]).unwrap() {
+            CliAction::Run { command, .. } => match *command {
+                Command::Rosetta(r) => {
                     assert_eq!(r.seed_min_score_bp, 0);
                     assert_eq!(r.seed_min_margin_bp, 0);
                 }
@@ -3191,6 +3201,20 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
         assert!(parse_args(["rosetta", "src.dll", "tgt.dll", "--rosetta-only=1"]).is_err());
+
+        let help = format_help(Some("rosetta"));
+        assert!(
+            help.contains("0.60"),
+            "rosetta --help missing default 0.60:\n{help}"
+        );
+        assert!(
+            help.contains("unreliable"),
+            "rosetta --help missing unreliable warning:\n{help}"
+        );
+        assert!(
+            help.contains("never saved automatically"),
+            "rosetta --help missing 'never saved automatically':\n{help}"
+        );
     }
 
     #[test]
