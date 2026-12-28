@@ -370,6 +370,8 @@ fn load_map_from_db(
 }
 
 enum C2LoadOutcome {
+    /// The file has no text: its writer has opened it and not written yet.
+    Empty,
     Loaded {
         ledger: ProgressLedger,
         skipped: usize,
@@ -400,6 +402,9 @@ fn load_c2(c2_path: &Path, image_base: u64) -> C2LoadOutcome {
             ));
         }
     };
+    if text.trim().is_empty() {
+        return C2LoadOutcome::Empty;
+    }
     let (events, skipped) = match import_c2scope_json_detailed(text, image_base, None, None) {
         Ok(pair) => pair,
         Err(e) => {
@@ -555,6 +560,10 @@ impl InnerState {
                         let update = state.compare_c2(ledger);
                         state.apply_c2(update);
                         c2_stamp = stamp;
+                    }
+                    C2LoadOutcome::Empty => {
+                        state
+                            .set_waiting("c2_json", Some(short_source_label("c2-json", c2_path)));
                     }
                     C2LoadOutcome::Busy(msg) | C2LoadOutcome::Invalid(msg) => {
                         return Err(msg);
@@ -1546,7 +1555,16 @@ pub fn start_server(
                     c2_was_missing = false;
                     if st != last_c2_stamp || c2_retry_needed {
                         let image_base = watch_shared.read_inner().image_base;
-                        match load_c2(c2_path, image_base) {
+                        let outcome = match load_c2(c2_path, image_base) {
+                            // A checker empties its file before it writes the new results.
+                            C2LoadOutcome::Empty => C2LoadOutcome::Busy(format!(
+                                "c2scope JSON `{}` is empty; showing the last results until it is written",
+                                c2_path.display()
+                            )),
+                            other => other,
+                        };
+                        match outcome {
+                            C2LoadOutcome::Empty => {}
                             C2LoadOutcome::Loaded { ledger, skipped } => {
                                 last_c2_stamp = st;
                                 c2_retry_needed = false;
@@ -3049,6 +3067,39 @@ mod tests {
 
         fs::remove_file(&c2).unwrap();
         wait_for(srv.addr(), "no c2 rows", |ov| ov["total_functions"] == 0);
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_emptied_c2_file_keeps_the_last_results() {
+        let dir = temp_dir("emptied");
+        let prog = dir.join("p.jsonl");
+        let c2 = dir.join("c2.json");
+        let rows = r#"{"1000":{"status":"match"},"2000":{"status":"match"}}"#;
+        fs::write(&c2, rows).unwrap();
+        let srv = start_server(watch_cfg(&prog, Some(&c2)), None).unwrap();
+        let feed = http_get(srv.addr(), "/api/feed?limit=80").1;
+
+        // The checker opens its file, which empties it, and writes the results later.
+        fs::write(&c2, "").unwrap();
+        wait_for(srv.addr(), "a message about the empty file", |ov| {
+            ov.to_string().contains("is empty")
+        });
+        assert_eq!(count(&overview_of(srv.addr()), "byte_exact"), 2);
+        fs::write(&c2, rows).unwrap();
+        wait_for(srv.addr(), "the message to go away", |ov| {
+            !ov.to_string().contains("is empty")
+        });
+        assert_eq!(count(&overview_of(srv.addr()), "byte_exact"), 2);
+        assert_eq!(feed, http_get(srv.addr(), "/api/feed?limit=80").1, "nothing is new");
+        srv.shutdown();
+
+        // A page that is started at that moment waits for the results.
+        fs::write(&c2, "").unwrap();
+        let srv = start_server(watch_cfg(&prog, Some(&c2)), None).unwrap();
+        fs::write(&c2, rows).unwrap();
+        wait_for(srv.addr(), "the results", |ov| count(ov, "byte_exact") == 2);
         srv.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
