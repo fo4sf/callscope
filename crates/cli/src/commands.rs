@@ -10004,7 +10004,10 @@ mod tests {
         let err = run_args(&["progress", "summary", missing.to_str().unwrap()])
             .err()
             .expect("missing log must fail");
-        assert!(err.to_string().contains("does not exist"), "{err}");
+        match err {
+            CommandError::Message(msg) => assert!(msg.contains("does not exist"), "{msg}"),
+            other => panic!("expected CommandError::Message, got {other:?}"),
+        }
     }
 
     #[test]
