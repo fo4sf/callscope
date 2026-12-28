@@ -46,6 +46,28 @@ std::string hex_default_name(uint64_t va) {
     return oss.str();
 }
 
+// The global address lookup can miss functions registered in a named child
+// scope. Resolve the same scope on both registration and decompilation, and
+// look up the exact entry address there before creating a new symbol.
+ghidra::Funcdata *findOrAddFunction(ghidra::Database *symbols, const ghidra::Address &addr,
+                                    const std::string &name) {
+    ghidra::Scope *glob = symbols->getGlobalScope();
+    if (auto *fd = glob->queryFunction(addr)) {
+        return fd;
+    }
+    std::string basename;
+    ghidra::Scope *scope = symbols->findCreateScopeFromSymbolName(name, basename, glob);
+    if (scope == nullptr || basename.empty()) {
+        scope = glob;
+        basename = name;
+    }
+    if (auto *fd = scope->findFunction(addr)) {
+        return fd;
+    }
+    auto *symbol = scope->addFunction(addr, basename);
+    return symbol ? symbol->getFunction() : nullptr;
+}
+
 } // namespace
 
 CallscopeArchitecture::CallscopeArchitecture(const std::string &pe_path, std::ostream *estream)
@@ -96,25 +118,13 @@ void CallscopeArchitecture::postSpecFile() {
 void CallscopeArchitecture::registerFunction(uint64_t va, const std::string &name, bool is_noreturn) {
     ghidra::AddrSpace *spc = getDefaultCodeSpace();
     ghidra::Address addr(spc, va);
-    ghidra::Scope *glob = symboltab->getGlobalScope();
-    ghidra::Funcdata *fd = glob->queryFunction(addr);
     std::string clean_name = sanitize_symbol_name(name, hex_default_name(va));
-    if (fd == nullptr) {
-        try {
-            std::string basename;
-            ghidra::Scope *scope = symboltab->findCreateScopeFromSymbolName(clean_name, basename, glob);
-            if (scope == nullptr || basename.empty()) {
-                scope = glob;
-                basename = clean_name;
-            }
-            ghidra::FunctionSymbol *fs = scope->addFunction(addr, basename);
-            if (fs != nullptr) {
-                fd = fs->getFunction();
-            }
-        } catch (const ghidra::LowlevelError &e) {
-            warnings_.push_back(std::string("registerFunction failed for ") + clean_name + ": " + e.explain);
-            return;
-        }
+    ghidra::Funcdata *fd;
+    try {
+        fd = findOrAddFunction(symboltab, addr, clean_name);
+    } catch (const ghidra::LowlevelError &e) {
+        warnings_.push_back(std::string("registerFunction failed for ") + clean_name + ": " + e.explain);
+        return;
     }
     if (fd != nullptr && is_noreturn) {
         fd->getFuncProto().setNoReturn(true);
@@ -210,30 +220,19 @@ DecompileResult CallscopeArchitecture::decompileFunction(
 
     ghidra::AddrSpace *spc = getDefaultCodeSpace();
     ghidra::Address addr(spc, va);
-    ghidra::Scope *glob = symboltab->getGlobalScope();
-    ghidra::Funcdata *fd = glob->queryFunction(addr);
     std::string clean_name = sanitize_symbol_name(name, hex_default_name(va));
-
+    ghidra::Funcdata *fd;
+    try {
+        fd = findOrAddFunction(symboltab, addr, clean_name);
+    } catch (const ghidra::LowlevelError &e) {
+        res.error = e.explain;
+        res.warnings = warnings_;
+        return res;
+    }
     if (fd == nullptr) {
-        try {
-            std::string basename;
-            ghidra::Scope *scope = symboltab->findCreateScopeFromSymbolName(clean_name, basename, glob);
-            if (scope == nullptr || basename.empty()) {
-                scope = glob;
-                basename = clean_name;
-            }
-            ghidra::FunctionSymbol *fs = scope->addFunction(addr, basename);
-            if (fs == nullptr || fs->getFunction() == nullptr) {
-                res.error = "failed to register function at target address";
-                res.warnings = warnings_;
-                return res;
-            }
-            fd = fs->getFunction();
-        } catch (const ghidra::LowlevelError &e) {
-            res.error = e.explain;
-            res.warnings = warnings_;
-            return res;
-        }
+        res.error = "failed to register function at target address";
+        res.warnings = warnings_;
+        return res;
     }
 
     if (fd->hasNoCode()) {

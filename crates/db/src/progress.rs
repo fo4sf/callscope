@@ -1,7 +1,7 @@
 //! Clean-room live mapping & decompilation progress ledger (`callscope.progress.v1`).
 //!
 //! Stores append-only JSONL progress events recording how each function finished
-//! (byte-for-byte exact, near miss, semantically equivalent non-matching, decompiled draft,
+//! (byte-for-byte exact, near miss, semantically equivalent non-matching, disassembly, draft,
 //! build error, failed, or in progress), plus an incremental Windows-safe file tailer and
 //! importer for `c2scope` JSON result files (`x64check.py`, `lbench64.py`, `liftprogress.py`).
 //! Never stores game bytes, disassembly, or decompiled C source.
@@ -11,7 +11,7 @@
 //! [`FunctionProgress`] and [`current_result`] hold the one rule shared by `progress summary`,
 //! the live page and the offline snapshot:
 //! - A *check* result (byte-exact, near miss, equivalent, build error) is never replaced by a
-//!   *draft* event (decompiled, in progress, tool failed). The draft stays in the history.
+//!   *draft* event (disassembled, decompiled, in progress, tool failed). The draft stays in the history.
 //! - Within one source, the last check wins, then the last draft. `unstarted` takes back
 //!   everything logged before it.
 //! - Between the progress log and a watched `c2scope` file, a check beats a draft, and a draft
@@ -46,8 +46,10 @@ pub enum FinishStatus {
     NearMiss,
     /// Verified semantically equivalent, but not byte-for-byte identical.
     EquivNonmatching,
-    /// Decompiled/disassembled draft produced; byte-for-byte check not run yet.
+    /// A draft exists. Its language and output format may be unknown.
     Decompiled,
+    /// Assembly was produced without a source or byte-match claim.
+    Disassembled,
     /// Currently being analyzed, lifted, or compiled.
     InProgress,
     /// Draft failed to compile or hit warnings-as-errors.
@@ -66,6 +68,7 @@ impl FinishStatus {
             Self::NearMiss => "near_miss",
             Self::EquivNonmatching => "equiv_nonmatching",
             Self::Decompiled => "decompiled",
+            Self::Disassembled => "disassembled",
             Self::InProgress => "in_progress",
             Self::BuildError => "build_error",
             Self::Failed => "failed",
@@ -80,6 +83,7 @@ impl FinishStatus {
             Self::NearMiss => "Near Miss",
             Self::EquivNonmatching => "Equiv (diff bytes)",
             Self::Decompiled => "Decompiled",
+            Self::Disassembled => "Disassembled",
             Self::InProgress => "In Progress",
             Self::BuildError => "Build Error",
             Self::Failed => "Failed",
@@ -93,8 +97,11 @@ impl FinishStatus {
         match self {
             Self::ByteExact | Self::ByteExactAsm => Some(true),
             Self::NearMiss | Self::EquivNonmatching | Self::BuildError => Some(false),
-            // A tool that failed never compared any bytes.
-            Self::Decompiled | Self::InProgress | Self::Failed | Self::Unstarted => None,
+            Self::Decompiled
+            | Self::Disassembled
+            | Self::InProgress
+            | Self::Failed
+            | Self::Unstarted => None,
         }
     }
 
@@ -128,8 +135,9 @@ impl FinishStatus {
             }
             "equiv_nonmatching" | "equiv" | "equivalent" | "non_matching" | "nonmatching"
             | "semantic_match" => Ok(Self::EquivNonmatching),
-            "decompiled" | "ok" | "draft" | "deduped_icf" | "disassembled" | "lifted" => {
-                Ok(Self::Decompiled)
+            "decompiled" | "ok" | "draft" | "deduped_icf" | "lifted" => Ok(Self::Decompiled),
+            "disassembled" | "disassembly" | "disasm" | "asm" | "assembly" | "asm_only" => {
+                Ok(Self::Disassembled)
             }
             "in_progress" | "working" | "running" | "pending" | "active" => Ok(Self::InProgress),
             "build_error" | "does_not_build" | "nocompile" | "compile_error" | "build_fail" => {
@@ -139,7 +147,7 @@ impl FinishStatus {
             | "timeout" | "crashed" | "crash" => Ok(Self::Failed),
             "unstarted" | "todo" | "untested" | "none" => Ok(Self::Unstarted),
             other => Err(DbError::Message(format!(
-                "invalid finish status `{other}` (expected: byte_exact, byte_exact_asm, near_miss, equiv_nonmatching, decompiled, in_progress, build_error, failed, unstarted)"
+                "invalid finish status `{other}` (expected: byte_exact, byte_exact_asm, near_miss, equiv_nonmatching, decompiled, disassembled, in_progress, build_error, failed, unstarted)"
             ))),
         }
     }
@@ -246,6 +254,12 @@ pub struct ProgressEvent {
     pub status: FinishStatus,
     #[serde(default)]
     pub byte_match: Option<bool>,
+    /// Assembly was emitted, possibly alongside a failed C decompilation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub asm_output: bool,
+    /// A successful decompilation explicitly reported emitting C.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub c_output: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,6 +307,8 @@ impl ProgressEvent {
             class_name: None,
             status,
             byte_match: status.byte_match(),
+            asm_output: status == FinishStatus::Disassembled,
+            c_output: false,
             size_bytes: None,
             matched_bytes: None,
             diff_bytes: None,
@@ -335,7 +351,17 @@ impl ProgressEvent {
                 Some(trimmed.to_string())
             }
         });
-        // The status is the only source of truth, so a row can never contradict itself.
+        // Earlier assembly-only dumps used the generic draft status.
+        if self.status == FinishStatus::Decompiled
+            && self.tool.as_deref() == Some("callscope-disasm")
+        {
+            self.status = FinishStatus::Disassembled;
+        }
+        self.asm_output |= self.status == FinishStatus::Disassembled;
+        self.asm_output &= self.status != FinishStatus::Unstarted;
+        // A checker may explicitly report a C artifact in the same row.
+        // A verdict (including an asm/goto match) never supplies that flag by itself.
+        self.c_output &= self.status == FinishStatus::Decompiled || self.status.is_match_checked();
         self.byte_match = self.status.byte_match();
         if self.timestamp_utc.trim().is_empty() {
             self.timestamp_utc = now_utc_iso();
@@ -860,6 +886,7 @@ pub fn infer_cause_for_status(status: FinishStatus, text: &str) -> Option<&'stat
         FinishStatus::ByteExact
             | FinishStatus::ByteExactAsm
             | FinishStatus::Decompiled
+            | FinishStatus::Disassembled
             | FinishStatus::InProgress
             | FinishStatus::Unstarted
     ) {
@@ -949,58 +976,42 @@ fn infer_cause(why: Option<&str>, status: FinishStatus) -> Option<String> {
     infer_cause_for_status(status, why.unwrap_or("")).map(ToOwned::to_owned)
 }
 
-fn has_c2_status_field(obj: &serde_json::Map<String, Value>) -> bool {
-    obj.contains_key("status")
-        || obj.contains_key("cpp")
-        || obj.contains_key("stage")
-        || obj.contains_key("verdict")
+/// An explicit RVA takes precedence and is already relative, even above a low image base.
+fn c2_row_rva(obj: &serde_json::Map<String, Value>, image_base: u64) -> Result<u32, DbError> {
+    if let Some(value) = obj.get("rva").filter(|v| !v.is_null()) {
+        let rva = json_addr(value, true)?;
+        return u32::try_from(rva)
+            .map_err(|_| DbError::Message(format!("c2scope RVA 0x{rva:x} exceeds u32")));
+    }
+    let va = obj
+        .get("va")
+        .ok_or_else(|| DbError::Message("c2scope row missing `va` or `rva`".to_string()))?;
+    va_to_rva(json_addr(va, true)?, image_base)
 }
 
 fn build_c2_row_event(
-    addr: u64,
+    rva: u32,
     obj: &serde_json::Map<String, Value>,
-    image_base: u64,
     default_compiler: Option<&str>,
     default_tool: Option<&str>,
-) -> Result<Option<ProgressEvent>, DbError> {
-    let rva = va_to_rva(addr, image_base)?;
+) -> Option<ProgressEvent> {
     let verdict_raw = json_str(obj.get("verdict"));
     let verdict_agrees = verdict_raw
         .as_deref()
         .is_some_and(|v| v.eq_ignore_ascii_case("agrees"));
-    let status_opt = if let Some(cpp) = json_str(obj.get("cpp")) {
-        match cpp.to_ascii_uppercase().as_str() {
-            "MATCH" => Some(FinishStatus::ByteExact),
-            "MATCH-ASM" => Some(FinishStatus::ByteExactAsm),
-            "DIFF" => Some(if verdict_agrees {
-                FinishStatus::EquivNonmatching
-            } else {
-                FinishStatus::NearMiss
-            }),
-            "NOCOMPILE" => Some(FinishStatus::BuildError),
-            _ => FinishStatus::parse(&cpp).ok(),
+    let outcome = json_str(obj.get("cpp"))
+        .or_else(|| json_str(obj.get("status")))
+        .or_else(|| json_str(obj.get("stage")));
+    let status = if let Some(raw) = outcome {
+        match FinishStatus::parse(&raw).ok()? {
+            FinishStatus::NearMiss if verdict_agrees => FinishStatus::EquivNonmatching,
+            status => status,
         }
-    } else if let Some(st) = json_str(obj.get("status")) {
-        match FinishStatus::parse(&st).ok() {
-            Some(FinishStatus::NearMiss) if verdict_agrees => {
-                Some(FinishStatus::EquivNonmatching)
-            }
-            other => other,
-        }
-    } else if let Some(stage) = json_str(obj.get("stage")) {
-        FinishStatus::parse(&stage).ok()
-    } else if let Some(verdict) = verdict_raw {
-        if verdict.eq_ignore_ascii_case("agrees") {
-            Some(FinishStatus::Decompiled)
-        } else {
-            FinishStatus::parse(&verdict).ok()
-        }
+    } else if verdict_agrees {
+        // Agreement alone provides no evidence that bytes were compared.
+        FinishStatus::Decompiled
     } else {
-        None
-    };
-
-    let Some(status) = status_opt else {
-        return Ok(None);
+        FinishStatus::parse(verdict_raw.as_deref()?).ok()?
     };
 
     let mut ev = ProgressEvent::new(rva, status);
@@ -1038,7 +1049,7 @@ fn build_c2_row_event(
         .map(ToOwned::to_owned)
         .or_else(|| json_str(obj.get("compiler")))
         .or_else(|| json_str(obj.get("c2")));
-    Ok(Some(ev.normalize()))
+    Some(ev.normalize())
 }
 
 /// Import `c2scope` verification JSON into normalized [`ProgressEvent`] rows.
@@ -1076,144 +1087,63 @@ pub fn import_c2scope_json_detailed(
     }
     let root: Value = serde_json::from_str(clean)?;
     let mut events = Vec::new();
-    let mut candidate_rows = 0usize;
     let mut skipped_rows = 0usize;
+    let effective_base = if image_base > 0 {
+        image_base
+    } else {
+        root.get("image_base")
+            .and_then(|v| json_addr(v, true).ok())
+            .unwrap_or(0)
+    };
+    let mut add_row = |rva, obj: &serde_json::Map<String, Value>, tool| {
+        match build_c2_row_event(rva, obj, default_compiler, default_tool.or(Some(tool))) {
+            Some(ev) => events.push(ev),
+            None => skipped_rows += 1,
+        }
+    };
 
-    match &root {
+    // Array and address-keyed reports may be wrapped in a top-level `rows` field.
+    // A single x64check result can also carry null wrapper metadata.
+    let single_row = root.get("va").is_some() || root.get("rva").is_some();
+    let wrapped = root.get("rows").filter(|v| !v.is_null() || !single_row);
+    match wrapped.unwrap_or(&root) {
         Value::Array(items) => {
             for item in items {
                 let obj = item.as_object().ok_or_else(|| {
                     DbError::Message("expected JSON objects in c2scope array".to_string())
                 })?;
-                let va_val = obj.get("va").or_else(|| obj.get("rva")).ok_or_else(|| {
-                    DbError::Message("c2scope array row missing `va` or `rva`".to_string())
-                })?;
-                let addr = json_addr(va_val, true)?;
-                candidate_rows += 1;
-                match build_c2_row_event(
-                    addr,
-                    obj,
-                    image_base,
-                    default_compiler,
-                    default_tool.or(Some("c2scope-liftprogress")),
-                )? {
-                    Some(ev) => events.push(ev),
-                    None => skipped_rows += 1,
-                }
+                add_row(c2_row_rva(obj, effective_base)?, obj, "c2scope-liftprogress");
             }
         }
+        Value::Object(obj) if wrapped.is_none() && single_row => {
+            add_row(c2_row_rva(obj, effective_base)?, obj, "c2scope-x64check");
+        }
         Value::Object(map) => {
-            let effective_base = if image_base > 0 {
-                image_base
-            } else {
-                map.get("image_base")
-                    .and_then(|v| json_addr(v, true).ok())
-                    .unwrap_or(0)
-            };
-
-            // Case 1: `x64check.py` single result object.
-            if let Some(va_val) = map
-                .get("va")
-                .or_else(|| map.get("rva"))
-                .filter(|_| has_c2_status_field(map))
-            {
-                let addr = json_addr(va_val, true)?;
-                candidate_rows += 1;
-                match build_c2_row_event(
-                    addr,
-                    map,
-                    effective_base,
-                    default_compiler,
-                    default_tool.or(Some("c2scope-x64check")),
-                )? {
-                    Some(ev) => events.push(ev),
-                    None => skipped_rows += 1,
+            for (key, value) in map {
+                // The compiler tag "c2" is also a valid hex address when it carries a row.
+                if wrapped.is_none() && key == "c2" && (value.is_string() || value.is_null()) {
+                    continue;
                 }
-            } else if let Some(rows_val) = map.get("rows") {
-                // Case 2 / 3: wrapped in `"rows"` (array for liftprogress, object for lbench64).
-                match rows_val {
-                    Value::Array(items) => {
-                        for item in items {
-                            let obj = item.as_object().ok_or_else(|| {
-                                DbError::Message("expected objects in `rows` array".to_string())
-                            })?;
-                            let va_val = obj.get("va").or_else(|| obj.get("rva")).ok_or_else(|| {
-                                DbError::Message("`rows` entry missing `va` or `rva`".to_string())
-                            })?;
-                            let addr = json_addr(va_val, true)?;
-                            candidate_rows += 1;
-                            match build_c2_row_event(
-                                addr,
-                                obj,
-                                effective_base,
-                                default_compiler,
-                                default_tool.or(Some("c2scope-liftprogress")),
-                            )? {
-                                Some(ev) => events.push(ev),
-                                None => skipped_rows += 1,
-                            }
-                        }
-                    }
-                    Value::Object(rows_map) => {
-                        for (k, v) in rows_map {
-                            let obj = v.as_object().ok_or_else(|| {
-                                DbError::Message(format!(
-                                    "expected object for c2scope row `{k}`"
-                                ))
-                            })?;
-                            let addr = parse_u64_addr(k, true)?;
-                            candidate_rows += 1;
-                            match build_c2_row_event(
-                                addr,
-                                obj,
-                                effective_base,
-                                default_compiler,
-                                default_tool.or(Some("c2scope-lbench64")),
-                            )? {
-                                Some(ev) => events.push(ev),
-                                None => skipped_rows += 1,
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(DbError::Message(
-                            "c2scope `rows` field must be an object or array".to_string(),
-                        ));
-                    }
-                }
-            } else {
-                // Raw `lbench64.py` VA-keyed object (`{"140001000": {...}, ...}`).
-                for (k, v) in map {
-                    let Some(obj) = v.as_object() else {
-                        continue;
-                    };
-                    if !has_c2_status_field(obj) {
-                        continue;
-                    }
-                    let Ok(addr) = parse_u64_addr(k, true) else {
-                        continue;
-                    };
-                    candidate_rows += 1;
-                    match build_c2_row_event(
-                        addr,
-                        obj,
-                        effective_base,
-                        default_compiler,
-                        default_tool.or(Some("c2scope-lbench64")),
-                    )? {
-                        Some(ev) => events.push(ev),
-                        None => skipped_rows += 1,
-                    }
-                }
+                // Identify rows by address so missing results cannot look like an empty report.
+                let addr = match parse_u64_addr(key, true) {
+                    Ok(addr) => addr,
+                    Err(_) if wrapped.is_none() => continue,
+                    Err(e) => return Err(e),
+                };
+                let obj = value.as_object().ok_or_else(|| {
+                    DbError::Message(format!("expected object for c2scope row `{key}`"))
+                })?;
+                add_row(va_to_rva(addr, effective_base)?, obj, "c2scope-lbench64");
             }
         }
         _ => {
             return Err(DbError::Message(
-                "c2scope JSON must be an object or array".to_string(),
+                "c2scope JSON or its `rows` field must be an object or array".to_string(),
             ));
         }
     }
 
+    let candidate_rows = events.len() + skipped_rows;
     if candidate_rows > 0 && events.is_empty() {
         return Err(DbError::Message(format!(
             "c2scope JSON had {candidate_rows} candidate row(s) but 0 usable events ({skipped_rows} skipped)"
@@ -1262,6 +1192,9 @@ pub struct FunctionProgress {
     pub class_name: Option<String>,
     /// Source was produced at some point. A later failed or running attempt does not remove it.
     pub has_source: bool,
+    /// Output evidence is cumulative since the last retraction, independent of the winning check.
+    pub has_disassembly: bool,
+    pub has_c_output: bool,
 }
 
 impl FunctionProgress {
@@ -1297,12 +1230,16 @@ impl FunctionProgress {
             }
         }
         self.has_source |= ev.status.has_source();
+        self.has_disassembly |= ev.asm_output;
+        self.has_c_output |= ev.c_output;
         if ev.status.is_match_checked() {
             self.check = Some(ev);
         } else {
             if ev.status == FinishStatus::Unstarted {
                 self.check = None;
                 self.has_source = false;
+                self.has_disassembly = false;
+                self.has_c_output = false;
             }
             self.draft = Some(ev);
         }
@@ -1320,6 +1257,8 @@ impl FunctionProgress {
             _ => false,
         };
         self.has_source == other.has_source
+            && self.has_disassembly == other.has_disassembly
+            && self.has_c_output == other.has_c_output
             && self.size_bytes == other.size_bytes
             && self.name == other.name
             && self.class_name == other.class_name
@@ -1414,6 +1353,8 @@ pub struct ProgressSummary {
     pub near_miss: usize,
     pub equiv_nonmatching: usize,
     pub decompiled: usize,
+    #[serde(default)]
+    pub disassembled: usize,
     pub in_progress: usize,
     pub build_error: usize,
     pub failed: usize,
@@ -1421,6 +1362,11 @@ pub struct ProgressSummary {
     pub not_byte_exact: usize,
     #[serde(default)]
     pub with_source: usize,
+    /// Unique functions with output evidence, including those later checked or retried.
+    #[serde(default)]
+    pub with_disassembly: usize,
+    #[serde(default)]
+    pub with_c_output: usize,
     pub match_checked: usize,
     #[serde(default)]
     pub drafted_pct: f64,
@@ -1432,6 +1378,11 @@ pub struct ProgressSummary {
     pub skipped_lines: usize,
     pub tracked_bytes: u64,
     pub byte_exact_bytes: u64,
+    /// Function sizes covered by each output kind. A combined output contributes to both.
+    #[serde(default)]
+    pub with_disassembly_bytes: u64,
+    #[serde(default)]
+    pub with_c_output_bytes: u64,
     pub by_cause: BTreeMap<String, usize>,
 }
 
@@ -1466,6 +1417,7 @@ pub fn summarize_progress(events: &[ProgressEvent]) -> ProgressSummary {
             FinishStatus::NearMiss => s.near_miss += 1,
             FinishStatus::EquivNonmatching => s.equiv_nonmatching += 1,
             FinishStatus::Decompiled => s.decompiled += 1,
+            FinishStatus::Disassembled => s.disassembled += 1,
             FinishStatus::InProgress => s.in_progress += 1,
             FinishStatus::BuildError => s.build_error += 1,
             FinishStatus::Failed => s.failed += 1,
@@ -1476,6 +1428,14 @@ pub fn summarize_progress(events: &[ProgressEvent]) -> ProgressSummary {
         }
         if fp.has_source {
             s.with_source += 1;
+        }
+        if fp.has_disassembly {
+            s.with_disassembly += 1;
+            s.with_disassembly_bytes += sz;
+        }
+        if fp.has_c_output {
+            s.with_c_output += 1;
+            s.with_c_output_bytes += sz;
         }
         match ev.status.byte_match() {
             Some(true) => s.match_checked += 1,
@@ -1700,9 +1660,121 @@ mod tests {
     }
 
     #[test]
+    fn legacy_disassembly_is_distinct_from_untyped_drafts_and_asm_matches() {
+        use FinishStatus::*;
+        for token in ["disassembled", "disasm", "ASM", "assembly", "asm-only"] {
+            assert_eq!(FinishStatus::parse(token).unwrap(), Disassembled);
+        }
+        assert_eq!(FinishStatus::parse("MATCH-ASM").unwrap(), ByteExactAsm);
+        let (events, skipped) = parse_progress_jsonl(
+            r#"{"rva":1,"status":"decompiled","tool":"callscope-disasm","byte_match":true}
+{"rva":2,"status":"decompiled"}
+{"rva":3,"status":"match-asm"}"#,
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(events[0].status, Disassembled);
+        assert_eq!(events[0].byte_match, None);
+        assert!(events[0].asm_output);
+        assert!(!events[0].status.has_source());
+        assert_eq!(events[1].status, Decompiled);
+        let generic = serde_json::to_value(&events[1]).unwrap();
+        assert!(generic.get("asm_output").is_none() && generic.get("c_output").is_none());
+        let s = summarize_progress(&events);
+        assert_eq!((s.disassembled, s.decompiled, s.with_source), (1, 1, 2));
+        assert_eq!((s.with_disassembly, s.with_c_output), (1, 0));
+        assert_eq!((s.match_checked, s.byte_exact_asm), (1, 1));
+    }
+
+    #[test]
+    fn output_coverage_counts_each_function_once_through_retries_and_checks() {
+        let (events, skipped) = parse_progress_jsonl(
+            r#"{"rva":1,"status":"asm","size_bytes":8}
+{"rva":1,"status":"decompiled","asm_output":true,"c_output":true}
+{"rva":1,"status":"byte_exact","size_bytes":12}
+{"rva":1,"status":"failed"}
+{"rva":2,"status":"failed","asm_output":true,"c_output":true,"size_bytes":5}
+{"rva":3,"status":"decompiled","c_output":true,"size_bytes":7}
+{"rva":3,"status":"in_progress"}
+{"rva":4,"status":"near_miss","c_output":true,"size_bytes":9}"#,
+        );
+        assert_eq!(skipped, 0);
+        assert!(events[1].asm_output && events[1].c_output);
+        assert!(!events[4].c_output && events[7].c_output);
+        let s = summarize_progress(&events);
+        assert_eq!((s.tracked_functions, s.tracked_bytes), (4, 33));
+        assert_eq!((s.with_disassembly, s.with_disassembly_bytes), (2, 17));
+        assert_eq!((s.with_c_output, s.with_c_output_bytes), (3, 28));
+        assert_eq!(
+            (s.disassembled, s.decompiled, s.failed, s.in_progress),
+            (0, 0, 1, 1)
+        );
+        assert_eq!(
+            (s.with_source, s.match_checked, s.byte_exact_bytes),
+            (3, 2, 12)
+        );
+    }
+
+    #[test]
+    fn retraction_clears_output_evidence_and_retries_keep_it_visible_to_comparison() {
+        use FinishStatus::*;
+        let mut ledger = ProgressLedger::default();
+        let mut c = ev(1, Decompiled);
+        c.c_output = true;
+        ledger.record(c);
+        ledger.record(ev(1, Failed));
+        let mut generic = ProgressLedger::default();
+        generic.record(ev(1, Decompiled));
+        generic.record(ev(1, Failed));
+        assert!(!ledger.get(1).unwrap().same_results(generic.get(1).unwrap()));
+        let prior = generic.get(1).unwrap().clone();
+        generic.record(ev(1, Disassembled));
+        generic.record(ev(1, Failed));
+        let before = generic.get(1).unwrap();
+        assert!(!prior.same_results(before));
+        assert!(before.has_disassembly && !before.has_c_output);
+
+        ledger.record(ev(1, Disassembled));
+        ledger.record(ev(1, ByteExact));
+        let mut reset = ev(1, Unstarted);
+        reset.asm_output = true;
+        reset.c_output = true;
+        ledger.record(reset);
+        let fp = ledger.get(1).unwrap();
+        assert!(!fp.has_source && !fp.has_disassembly && !fp.has_c_output);
+        let current = fp.current().unwrap();
+        assert_eq!(current.status, Unstarted);
+        assert!(!current.asm_output && !current.c_output);
+    }
+
+    #[test]
+    fn legacy_summary_defaults_to_no_explicit_output_coverage() {
+        let mut old = serde_json::to_value(ProgressSummary::default()).unwrap();
+        for key in [
+            "disassembled",
+            "with_disassembly",
+            "with_disassembly_bytes",
+            "with_c_output",
+            "with_c_output_bytes",
+        ] {
+            old.as_object_mut().unwrap().remove(key);
+        }
+        let summary: ProgressSummary = serde_json::from_value(old).unwrap();
+        assert_eq!(summary, ProgressSummary::default());
+    }
+
+    #[test]
+    fn c2_verdicts_do_not_infer_c_output() {
+        let rows = r#"[{"rva":1,"verdict":"agrees"},{"rva":2,"cpp":"DIFF","verdict":"agrees"}]"#;
+        let events = import_c2scope_json(rows, 0, None, None).unwrap();
+        let s = summarize_progress(&events);
+        assert_eq!((s.decompiled, s.equiv_nonmatching), (1, 1));
+        assert_eq!((s.with_c_output, s.with_disassembly), (0, 0));
+    }
+
+    #[test]
     fn a_draft_never_replaces_a_check_result() {
         use FinishStatus::*;
-        for draft in [Decompiled, InProgress, Failed] {
+        for draft in [Decompiled, Disassembled, InProgress, Failed] {
             let s = summarize_progress(&[ev(0x1000, ByteExact), ev(0x1000, draft)]);
             assert_eq!((s.byte_exact, s.match_checked), (1, 1), "{draft} erased a match");
             assert_eq!((s.decompiled, s.in_progress, s.failed), (0, 0, 0));
@@ -2019,6 +2091,81 @@ mod tests {
         assert_eq!(evs[0].rva, 0x1200);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn c2_explicit_rva_is_never_rebased_or_truncated() {
+        let base = 0x40_0000;
+        for payload in [
+            r#"{"rva":"401000","status":"MATCH"}"#,
+            r#"[{"rva":4198400,"status":"MATCH"}]"#,
+            r#"{"rows":[{"rva":"0x401000","status":"MATCH"}]}"#,
+        ] {
+            let events = import_c2scope_json(payload, base, None, None).unwrap();
+            assert_eq!(events[0].rva, 0x40_1000, "{payload}");
+        }
+        let mixed = r#"{"image_base":"400000","rows":[
+            {"rva":"401000","status":"MATCH"},
+            {"va":"401000","status":"DIFF"}
+        ]}"#;
+        let events = import_c2scope_json(mixed, 0, None, None).unwrap();
+        assert_eq!(summarize_progress(&events).tracked_functions, 2);
+        assert_eq!(events[0].rva, 0x1000);
+        assert_eq!(events[1].rva, 0x40_1000);
+        let oversized = r#"{"rva":"100001000","status":"MATCH"}"#;
+        assert!(import_c2scope_json(oversized, base, None, None).is_err());
+    }
+
+    #[test]
+    fn c2_null_metadata_does_not_hide_a_valid_result() {
+        let base = 0x40_0000;
+        for (payload, expected) in [
+            (r#"{"rva":null,"va":"401000","cpp":"MATCH-ASM"}"#, FinishStatus::ByteExactAsm),
+            (r#"{"rows":null,"va":"401000","cpp":"NOCOMPILE"}"#, FinishStatus::BuildError),
+            (r#"{"c2":null,"401000":{"status":"MATCH"}}"#, FinishStatus::ByteExact),
+        ] {
+            let events = import_c2scope_json(payload, base, None, None).unwrap();
+            assert_eq!((events[0].rva, events[0].status), (0x1000, expected), "{payload}");
+        }
+        assert!(import_c2scope_json(r#"{"rows":null}"#, base, None, None).is_err());
+    }
+
+    #[test]
+    fn c2_address_rows_without_results_are_not_empty_reports() {
+        for payload in [
+            r#"{"1000":{"size":4}}"#,
+            r#"{"rows":{"1000":{"size":4}}}"#,
+            r#"{"1000":null}"#,
+            r#"{"rows":{"1000":null}}"#,
+            r#"{"rva":"1000","size":4}"#,
+        ] {
+            assert!(import_c2scope_json(payload, 0, None, None).is_err(), "{payload}");
+        }
+        let mixed = r#"{"meta":{"size":4},"1000":{"size":4},"2000":{"status":"MATCH"}}"#;
+        let (events, skipped) = import_c2scope_json_detailed(mixed, 0, None, None).unwrap();
+        assert_eq!((events.len(), events[0].rva, skipped), (1, 0x2000, 1));
+        let metadata = r#"{"image_base":"400000","c2":"19.29","meta":{"size":4}}"#;
+        assert_eq!(
+            import_c2scope_json_detailed(metadata, 0, None, None).unwrap(),
+            (Vec::new(), 0)
+        );
+        let address = r#"{"c2":{"status":"MATCH"}}"#;
+        let events = import_c2scope_json(address, 0, None, None).unwrap();
+        assert_eq!(events[0].rva, 0xc2);
+    }
+
+    #[test]
+    fn c2_agreement_applies_to_all_near_miss_aliases() {
+        for field in ["cpp", "status", "stage"] {
+            for token in ["DIFF", "DIFFERS", "near_miss", "no match"] {
+                let payload = format!(
+                    r#"{{"rva":"1000","{field}":"{token}","verdict":"agrees"}}"#
+                );
+                let events = import_c2scope_json(&payload, 0, None, None).unwrap();
+                assert_eq!(events[0].status, FinishStatus::EquivNonmatching, "{payload}");
+                assert_eq!(events[0].byte_match, Some(false));
+            }
+        }
     }
 
     #[test]
