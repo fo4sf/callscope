@@ -15,11 +15,11 @@ use addrlib::{
     PluginScanReport, ScanOptions,
 };
 use db::{
-    append_progress_event, import_c2scope_json, ingest_bundle_json, parse_u64_addr,
-    read_all_progress_events, summarize_progress, write_cache_db_direct, AddNoteRequest, CacheDb, CacheEdgeBrief,
-    CacheFunctionCatalogRow, CarryOverRequest, CarryOverSummary, DbError, FinishStatus,
-    MapConfidence, MapDb, MapEntityKind, ProgressEvent, ProgressLogWriter, RosettaSeedRequest, RosettaSeedSummary,
-    SetNameRequest,
+    append_progress_event, decode_utf8_no_bom, import_c2scope_json_detailed, ingest_bundle_json,
+    parse_u64_addr, read_all_progress_events, summarize_progress, write_cache_db_direct,
+    AddNoteRequest, CacheDb, CacheEdgeBrief, CacheFunctionCatalogRow, CarryOverRequest,
+    CarryOverSummary, DbError, FinishStatus, MapConfidence, MapDb, MapEntityKind, ProgressEvent,
+    ProgressLogWriter, RosettaSeedRequest, RosettaSeedSummary, SetNameRequest,
 };
 use decomp::{
     check_target_unpacked, disassemble_function, filter_discovered_functions, locate_worker,
@@ -9472,14 +9472,15 @@ impl ProgressLogSink {
 
 /// Describe one finished decompiler job as a progress row.
 fn decomp_progress_event(df: &DecompiledFunction, size_bytes: Option<u32>) -> ProgressEvent {
+    let is_icf_twin = df.deduped_from_rva.is_some();
     let (status, cause, note) = match df.status {
         DecompStatus::Ok => (FinishStatus::Decompiled, None, df.signature.clone()),
         DecompStatus::DedupedIcf { canonical_rva } if df.c_code.is_some() => (
             FinishStatus::Decompiled,
-            Some("icf_dedup"),
+            None,
             Some(format!("ICF twin of 0x{canonical_rva:x}")),
         ),
-        // The original of this group of identical functions failed, so there is no code here either.
+        // Defensive fallback if a caller passes DedupedIcf without code.
         DecompStatus::DedupedIcf { canonical_rva } => (
             FinishStatus::Failed,
             Some("icf_source_failed"),
@@ -9488,9 +9489,33 @@ fn decomp_progress_event(df: &DecompiledFunction, size_bytes: Option<u32>) -> Pr
                 df.error.as_deref().unwrap_or("no code was produced")
             )),
         ),
-        DecompStatus::TimedOut => (FinishStatus::Failed, Some("timeout"), df.error.clone()),
-        DecompStatus::Crashed => (FinishStatus::Failed, Some("crashed"), df.error.clone()),
-        DecompStatus::Error => (FinishStatus::Failed, Some("decomp_error"), df.error.clone()),
+        DecompStatus::TimedOut => (
+            FinishStatus::Failed,
+            Some(if is_icf_twin {
+                "icf_source_failed"
+            } else {
+                "timeout"
+            }),
+            df.error.clone(),
+        ),
+        DecompStatus::Crashed => (
+            FinishStatus::Failed,
+            Some(if is_icf_twin {
+                "icf_source_failed"
+            } else {
+                "crashed"
+            }),
+            df.error.clone(),
+        ),
+        DecompStatus::Error => (
+            FinishStatus::Failed,
+            Some(if is_icf_twin {
+                "icf_source_failed"
+            } else {
+                "decomp_error"
+            }),
+            df.error.clone(),
+        ),
     };
     let mut ev = ProgressEvent::new(df.primary_rva, status);
     ev.name = Some(df.name.clone());
@@ -9508,17 +9533,31 @@ fn build_pe_view_seed(
     global: &GlobalOpts,
     guard: &MemoryGuard,
 ) -> Result<PeViewSeed, CommandError> {
-    let ctx = AnalysisContext::load_with_profile(pe_path, global, false, guard, None)?;
+    // Do not overlay `--map` statically onto PE symbols; `view` loads and watches `--map` live.
+    let mut load_global = global.clone();
+    load_global.map = None;
+    let ctx = AnalysisContext::load_with_profile(pe_path, &load_global, false, guard, None)?;
     print_packing_warnings(&ctx.pe);
-    let pe_sha256 = read_pe_build_meta(pe_path, None).ok().map(|m| m.sha256);
+    let pe_sha256 = Some(ctx.pe.sha256_hex());
     let binary_name = pe_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| pe_path.display().to_string());
 
+    // Sort vtables deterministically (primary first, lowest subobject offset, class name, RVA)
+    // to match CacheDb::live_catalog's class ownership order.
+    let mut sorted_vtables: Vec<&VtableInfo> = ctx.rtti.vtables.iter().collect();
+    sorted_vtables.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.subobject_offset.cmp(&b.subobject_offset))
+            .then_with(|| a.class_name.cmp(&b.class_name))
+            .then_with(|| a.vtable_rva.cmp(&b.vtable_rva))
+    });
+
     let mut class_by_rva: HashMap<u32, String> = HashMap::new();
     let mut vtable_slots: HashMap<u32, Vec<String>> = HashMap::new();
-    for vt in &ctx.rtti.vtables {
+    for vt in sorted_vtables {
         for slot in &vt.slots {
             let target = slot.resolved_target_rva;
             class_by_rva
@@ -9555,7 +9594,7 @@ fn build_pe_view_seed(
             has_cold_chunks: gf.chunks.len() > 1,
             callers_count: ctx.graph.callers(gf.primary_rva).len() as u32,
             callees_count: ctx.graph.callees(gf.primary_rva, 1).len() as u32,
-            provenance: "pdata".to_string(),
+            provenance: gf.provenance.as_str().to_string(),
             class_name: class_by_rva.get(&gf.primary_rva).cloned(),
         });
     }
@@ -9617,7 +9656,7 @@ fn cmd_view(
     };
     let cfg = LiveViewConfig {
         db: args.db.clone(),
-        map: args.map.clone(),
+        map: args.map.clone().or_else(|| global.map.clone()),
         progress: args.progress.clone(),
         c2_json: args.c2_json.clone(),
         pe: args.pe.clone(),
@@ -9627,6 +9666,7 @@ fn cmd_view(
         port: args.port,
         poll_ms: args.poll_ms,
         open_browser: args.open,
+        snapshot_include_unstarted: args.snapshot_include_unstarted,
     };
 
     let pe_seed = if cfg.db.is_none() {
@@ -9641,6 +9681,13 @@ fn cmd_view(
 
     if let Some(snap_path) = &args.snapshot_html {
         let html = build_snapshot_html(&cfg, pe_seed).map_err(CommandError::Message)?;
+        if html.len() > 50 * 1024 * 1024 {
+            eprintln!(
+                "warning: offline snapshot HTML is {} ({} bytes), which may be slow to open in a browser; omit --snapshot-include-unstarted or use `callscope view` live mode for very large binaries",
+                format_bytes(html.len() as u64),
+                html.len()
+            );
+        }
         guard
             .write_file_checked(snap_path, html.as_bytes())
             .map_err(map_write_err)?;
@@ -9723,39 +9770,51 @@ fn cmd_progress(
             compiler,
             tool,
         } => {
-            let text = fs::read_to_string(input).map_err(|e| {
+            let bytes = fs::read(input).map_err(|e| {
                 CommandError::Message(format!("failed to read `{}`: {e}", input.display()))
             })?;
-            let events = import_c2scope_json(
-                &text,
+            let text = decode_utf8_no_bom(&bytes)?;
+            let (events, skipped) = import_c2scope_json_detailed(
+                text,
                 *image_base,
                 compiler.as_deref(),
                 tool.as_deref(),
             )?;
             let mut log = ProgressLogWriter::open(out_file)?;
-            for ev in &events {
-                log.append(ev)?;
-            }
+            let written = log.write_batch(&events)?;
             let summary = summarize_progress(&events);
             if global.json {
                 return Ok(CommandOutcome::ok(to_pretty_json(&serde_json::json!({
-                    "imported": events.len(),
+                    "imported": written,
+                    "skipped": skipped,
                     "out_file": out_file.display().to_string(),
                     "summary": summary,
                 }))?));
             }
+            let skipped_note = if skipped > 0 {
+                format!(", skipped={skipped}")
+            } else {
+                String::new()
+            };
             Ok(CommandOutcome::ok(format!(
-                "Imported {} event(s) from {} into {} (byte_exact={} near_miss={} build_error={} failed={})\n",
-                events.len(),
+                "Imported {} event(s) from {} into {} (byte_exact={} near_miss={} build_error={} failed={}{})\n",
+                written,
                 input.display(),
                 out_file.display(),
                 summary.byte_exact + summary.byte_exact_asm,
                 summary.near_miss,
                 summary.build_error,
                 summary.failed,
+                skipped_note,
             )))
         }
         ProgressArgs::Summary { file } => {
+            if !file.exists() {
+                return Err(CommandError::Message(format!(
+                    "progress log `{}` does not exist",
+                    file.display()
+                )));
+            }
             let (events, skipped_lines) = read_all_progress_events(file)?;
             if events.is_empty() && skipped_lines > 0 {
                 return Err(CommandError::Message(format!(
@@ -9918,13 +9977,34 @@ mod tests {
         let twin = DecompStatus::DedupedIcf { canonical_rva: 0x1000 };
         let ok = decomp_progress_event(&finished(twin.clone(), Some("int f();")), Some(8));
         assert_eq!(ok.status, FinishStatus::Decompiled);
-        assert_eq!(ok.diff_cause.as_deref(), Some("icf_dedup"));
+        assert_eq!(ok.diff_cause, None);
+        assert!(ok.note.as_deref().unwrap_or("").contains("0x1000"));
 
-        let failed = decomp_progress_event(&finished(twin, None), Some(8));
-        assert_eq!(failed.status, FinishStatus::Failed);
-        assert_eq!(failed.diff_cause.as_deref(), Some("icf_source_failed"));
-        let note = failed.note.unwrap();
+        let failed_legacy = decomp_progress_event(&finished(twin, None), Some(8));
+        assert_eq!(failed_legacy.status, FinishStatus::Failed);
+        assert_eq!(failed_legacy.diff_cause.as_deref(), Some("icf_source_failed"));
+        let note = failed_legacy.note.unwrap();
         assert!(note.contains("0x1000") && note.contains("timed out"), "{note}");
+
+        let mut twin_timeout = finished(DecompStatus::TimedOut, None);
+        twin_timeout.deduped_from_rva = Some(0x1000);
+        let failed_pool = decomp_progress_event(&twin_timeout, Some(8));
+        assert_eq!(failed_pool.status, FinishStatus::Failed);
+        assert_eq!(failed_pool.diff_cause.as_deref(), Some("icf_source_failed"));
+
+        let direct_timeout = decomp_progress_event(&finished(DecompStatus::TimedOut, None), Some(8));
+        assert_eq!(direct_timeout.status, FinishStatus::Failed);
+        assert_eq!(direct_timeout.diff_cause.as_deref(), Some("timeout"));
+    }
+
+    #[test]
+    fn progress_summary_fails_on_missing_file() {
+        let missing = temp_file("missing_summary");
+        let _ = fs::remove_file(&missing);
+        let err = run_args(&["progress", "summary", missing.to_str().unwrap()])
+            .err()
+            .expect("missing log must fail");
+        assert!(err.to_string().contains("does not exist"), "{err}");
     }
 
     #[test]

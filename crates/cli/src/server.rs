@@ -23,13 +23,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 use db::{
-    current_result, import_c2scope_json, parse_u64_addr, percent, shareable_cause, CacheDb,
-    CacheEdgeBrief, CacheFunctionCatalogRow, CacheFunctionDetail, FinishStatus, MapDb,
-    MapLiveAnchor, NoteRecord, ProgressEvent, ProgressLedger, ProgressTailer,
+    current_result, decode_utf8_no_bom, import_c2scope_json_detailed, parse_u64_addr, percent,
+    shareable_cause, CacheDb, CacheEdgeBrief, CacheFunctionCatalogRow, CacheFunctionDetail,
+    FinishStatus, MapDb, MapLiveAnchor, MapLiveSnapshot, NoteRecord, ProgressEvent,
+    ProgressLedger, ProgressTailer,
 };
-use export::{
-    check_clean_room_leaks, render_live_view_html, render_live_view_html_with_badge,
-};
+use export::{check_clean_room_leaks, render_live_view_html_with_badge};
 use serde::Serialize;
 use serde_json::json;
 
@@ -39,6 +38,8 @@ const MAX_CONCURRENT_SSE: usize = 16;
 const MAX_TIMELINE_PER_FUNC: usize = 64;
 const MAX_REQUEST_HEAD_BYTES: usize = 16 * 1024;
 const REQUEST_HEAD_DEADLINE: Duration = Duration::from_secs(5);
+const SSE_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Configuration for the loopback HTTP/SSE live view server and snapshot builder.
 #[derive(Debug, Clone)]
@@ -56,6 +57,8 @@ pub struct LiveViewConfig {
     pub port: u16,
     pub poll_ms: u64,
     pub open_browser: bool,
+    /// Include untouched unstarted rows in `--snapshot-html` output (omitted by default).
+    pub snapshot_include_unstarted: bool,
 }
 
 impl Default for LiveViewConfig {
@@ -72,6 +75,7 @@ impl Default for LiveViewConfig {
             port: 7842,
             poll_ms: 500,
             open_browser: false,
+            snapshot_include_unstarted: false,
         }
     }
 }
@@ -130,24 +134,36 @@ struct MergedFunctionRow {
     rva_hex: String,
     va_hex: String,
     name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     class_name: Option<String>,
     size_bytes: u32,
     insn_count: u32,
     callers_count: u32,
     callees_count: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     map_confidence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     map_agent: Option<String>,
     map_note_count: usize,
     status: FinishStatus,
     has_source: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     byte_match: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     diff_bytes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     diff_insns: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     diff_cause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     compiler: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     elapsed_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     updated_at_utc: Option<String>,
 }
 
@@ -169,6 +185,19 @@ struct OverviewPayload {
     by_cause: BTreeMap<String, usize>,
     build_id: Option<String>,
     build_label: Option<String>,
+    map_loaded: bool,
+    map_configured: bool,
+    waiting_for: Vec<String>,
+    source_errors: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct SnapshotPayload<'a> {
+    overview: OverviewPayload,
+    functions: Vec<MergedFunctionRow>,
+    feed: Vec<&'a ProgressEvent>,
+    safe_summary_md: String,
+    omitted_unstarted: usize,
 }
 
 struct InnerState {
@@ -180,6 +209,10 @@ struct InnerState {
     map_pin: Option<String>,
     build_id: Option<String>,
     build_label: Option<String>,
+    map_configured: bool,
+    map_loaded: bool,
+    waiting_sources: BTreeMap<&'static str, String>,
+    source_errors: BTreeMap<&'static str, String>,
     revision: u64,
     /// Rows read from the progress log.
     log_events: usize,
@@ -195,26 +228,160 @@ struct InnerState {
     recent_rvas: Vec<String>,
 }
 
-/// What tells one state of a map file from another: its change counters and its builds.
-type MapWatermark = ((i64, i64, i64, i64), Vec<(String, String)>);
+/// What tells one state of a map file from another: its 5 change counters and its builds.
+type MapWatermark = ((i64, i64, i64, i64, i64), Vec<(String, String)>);
 
 fn map_watermark(db: &MapDb) -> Option<MapWatermark> {
     Some((db.change_watermark().ok()?, db.builds_identity().ok()?))
 }
 
-/// Read the c2scope file. `Ok(None)` means that it could not be opened right now, for example
-/// because its writer still holds it, and that it is worth trying again.
-fn load_c2(c2_path: &Path, image_base: u64) -> Result<Option<ProgressLedger>, String> {
-    let Ok(text) = fs::read_to_string(c2_path) else {
-        return Ok(None);
+fn short_source_label(kind: &str, path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    format!("{kind}: {name}")
+}
+
+fn status_has_cause(status: FinishStatus) -> bool {
+    matches!(
+        status,
+        FinishStatus::NearMiss
+            | FinishStatus::EquivNonmatching
+            | FinishStatus::BuildError
+            | FinishStatus::Failed
+    )
+}
+
+fn format_u64_commas(n: u64) -> String {
+    let s = n.to_string();
+    let len = s.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn audit_json_strings(val: &serde_json::Value, leaks: &mut Vec<String>) {
+    match val {
+        serde_json::Value::String(s) => leaks.extend(check_clean_room_leaks(s)),
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                audit_json_strings(item, leaks);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map {
+                leaks.extend(check_clean_room_leaks(k));
+                audit_json_strings(v, leaks);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+struct LoadedMap {
+    watermark: Option<MapWatermark>,
+    snapshot: Option<MapLiveSnapshot>,
+}
+
+/// Hash of the build whose names are shown. Refuses to guess between several builds in a map,
+/// because names would land on wrong functions.
+fn pick_map_build_from_db(
+    db: &MapDb,
+    pe_sha256: Option<&str>,
+    map_pin: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(sha) = pe_sha256 {
+        return Ok(Some(sha.to_string()));
+    }
+    let builds = db
+        .builds_identity()
+        .map_err(|e| format!("failed to read the builds in `--map`: {e}"))?;
+    if let Some(pin) = map_pin {
+        if builds.iter().any(|(sha, _)| sha == pin) {
+            return Ok(Some(pin.to_string()));
+        }
+    }
+    match builds.as_slice() {
+        [] => Ok(None),
+        [(sha, _)] => Ok(Some(sha.clone())),
+        _ => Err(format!(
+            "`--map` holds names for {} builds and it is not known which one is shown; pass --pe <game.exe> to pick the right one",
+            builds.len()
+        )),
+    }
+}
+
+/// Read the map watermark and active function snapshot strictly outside `InnerState`'s write lock.
+fn load_map_from_db(
+    db: &MapDb,
+    pe_sha256: Option<&str>,
+    map_pin: Option<&str>,
+) -> Result<LoadedMap, String> {
+    let watermark = map_watermark(db);
+    let sha = pick_map_build_from_db(db, pe_sha256, map_pin)?;
+    let snapshot = match sha {
+        Some(sha) => db
+            .live_snapshot(Some(&sha), 0)
+            .map_err(|e| format!("failed to read map snapshot: {e}"))?,
+        None => None,
     };
-    let events = import_c2scope_json(&text, image_base, None, None)
-        .map_err(|e| format!("failed to parse c2scope JSON: {e}"))?;
+    Ok(LoadedMap {
+        watermark,
+        snapshot,
+    })
+}
+
+enum C2LoadOutcome {
+    Loaded {
+        ledger: ProgressLedger,
+        skipped: usize,
+    },
+    /// File could not be opened/read right now (for example because its writer still holds it).
+    Busy(String),
+    /// File was read, but decoding or JSON parsing failed.
+    Invalid(String),
+}
+
+/// Read and parse the c2scope JSON file outside `InnerState`'s locks.
+fn load_c2(c2_path: &Path, image_base: u64) -> C2LoadOutcome {
+    let bytes = match fs::read(c2_path) {
+        Ok(b) => b,
+        Err(e) => {
+            return C2LoadOutcome::Busy(format!(
+                "failed to read c2scope JSON `{}`: {e}",
+                c2_path.display()
+            ));
+        }
+    };
+    let text = match decode_utf8_no_bom(&bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            return C2LoadOutcome::Invalid(format!(
+                "failed to decode c2scope JSON `{}`: {e}",
+                c2_path.display()
+            ));
+        }
+    };
+    let (events, skipped) = match import_c2scope_json_detailed(text, image_base, None, None) {
+        Ok(pair) => pair,
+        Err(e) => {
+            return C2LoadOutcome::Invalid(format!(
+                "failed to parse c2scope JSON `{}`: {e}",
+                c2_path.display()
+            ));
+        }
+    };
     let mut ledger = ProgressLedger::default();
     for ev in events {
         ledger.record(ev);
     }
-    Ok(Some(ledger))
+    C2LoadOutcome::Loaded { ledger, skipped }
 }
 
 /// A new state of the c2scope results, compared with the one on the page.
@@ -228,6 +395,7 @@ impl InnerState {
     fn from_sources(
         cfg: &LiveViewConfig,
         pe_seed: Option<PeViewSeed>,
+        strict_missing: bool,
     ) -> Result<(Self, Option<MapWatermark>, FileStamp), String> {
         let mut binary_name = String::new();
         let mut image_base = 0u64;
@@ -256,7 +424,10 @@ impl InnerState {
         }
 
         if let Some(sha) = &cfg.pe_sha256 {
-            if pe_sha256.as_ref().is_some_and(|known| known != sha) {
+            if pe_sha256
+                .as_ref()
+                .is_some_and(|known| !known.eq_ignore_ascii_case(sha))
+            {
                 return Err(
                     "`--db` was made from a different program than the one given with `--pe`"
                         .to_string(),
@@ -283,6 +454,10 @@ impl InnerState {
             map_pin: None,
             build_id: None,
             build_label: None,
+            map_configured: cfg.map.is_some(),
+            map_loaded: false,
+            waiting_sources: BTreeMap::new(),
+            source_errors: BTreeMap::new(),
             revision: 1,
             log_events: 0,
             catalog,
@@ -297,10 +472,19 @@ impl InnerState {
 
         let mut map_watermark = None;
         if let Some(map_path) = &cfg.map {
-            if let Ok(db) = MapDb::open_readonly(map_path) {
-                state.pick_map_build(&db)?;
+            if !map_path.exists() {
+                if strict_missing {
+                    return Err(format!("map DB `{}` does not exist", map_path.display()));
+                }
+                eprintln!("waiting for map: {}", map_path.display());
+                state.set_waiting("map", Some(short_source_label("map", map_path)));
+            } else {
+                let db = MapDb::open_readonly(map_path)
+                    .map_err(|e| format!("failed to open map DB `{}`: {e}", map_path.display()))?;
+                let loaded = load_map_from_db(&db, state.pe_sha256.as_deref(), None)?;
                 let guessed = state.pe_sha256.is_none() && cfg.db.is_some();
-                map_watermark = state.reload_map(&db).ok().flatten();
+                map_watermark = loaded.watermark.clone();
+                state.apply_map(loaded, false, false);
                 if guessed && state.build_id.is_some() {
                     eprintln!(
                         "warning: `--db` does not say which program it was made from; using the only build in `--map`. Pass --pe to be sure the names belong to it."
@@ -315,93 +499,147 @@ impl InnerState {
             modified: None,
         };
         if let Some(c2_path) = &cfg.c2_json {
-            let stamp = file_stamp(c2_path);
-            match load_c2(c2_path, state.image_base) {
-                Ok(Some(next)) => {
-                    let update = state.compare_c2(next);
-                    state.apply_c2(update);
-                    c2_stamp = stamp;
+            if !c2_path.exists() {
+                if strict_missing {
+                    return Err(format!(
+                        "c2scope JSON `{}` does not exist",
+                        c2_path.display()
+                    ));
                 }
-                // Unreadable right now: keep the "missing" stamp, so that it is tried again.
-                Ok(None) => {}
-                Err(_) => c2_stamp = stamp,
+                eprintln!("waiting for c2-json: {}", c2_path.display());
+                state.set_waiting("c2_json", Some(short_source_label("c2-json", c2_path)));
+            } else {
+                let stamp = file_stamp(c2_path);
+                match load_c2(c2_path, state.image_base) {
+                    C2LoadOutcome::Loaded { ledger, skipped } => {
+                        if skipped > 0 {
+                            eprintln!(
+                                "warning: skipped {skipped} unreadable row(s) in `{}`",
+                                c2_path.display()
+                            );
+                        }
+                        let update = state.compare_c2(ledger);
+                        state.apply_c2(update);
+                        c2_stamp = stamp;
+                    }
+                    C2LoadOutcome::Busy(msg) | C2LoadOutcome::Invalid(msg) => {
+                        return Err(msg);
+                    }
+                }
             }
         }
 
         Ok((state, map_watermark, c2_stamp))
     }
 
-    /// Hash of the build whose names are shown. Refuses to guess between several builds in a map,
-    /// because names would land on wrong functions.
-    fn pick_map_build(&self, db: &MapDb) -> Result<Option<String>, String> {
-        if self.pe_sha256.is_some() {
-            return Ok(self.pe_sha256.clone());
-        }
-        let builds = db
-            .builds_identity()
-            .map_err(|e| format!("failed to read the builds in `--map`: {e}"))?;
-        if let Some(pin) = &self.map_pin {
-            if builds.iter().any(|(sha, _)| sha == pin) {
-                return Ok(Some(pin.clone()));
-            }
-        }
-        match builds.as_slice() {
-            [] => Ok(None),
-            [(sha, _)] => Ok(Some(sha.clone())),
-            _ => Err(format!(
-                "`--map` holds names for {} builds and it is not known which one is shown; pass --pe <game.exe> to pick the right one",
-                builds.len()
-            )),
+    fn set_waiting(&mut self, key: &'static str, msg: Option<String>) -> bool {
+        match msg {
+            Some(v) => self.waiting_sources.insert(key, v.clone()).as_deref() != Some(v.as_str()),
+            None => self.waiting_sources.remove(key).is_some(),
         }
     }
 
-    /// Forget all names, for a map that was deleted or no longer has this build.
+    fn set_source_error(&mut self, key: &'static str, msg: Option<String>) -> bool {
+        match msg {
+            Some(v) => self.source_errors.insert(key, v.clone()).as_deref() != Some(v.as_str()),
+            None => self.source_errors.remove(key).is_some(),
+        }
+    }
+
+    fn push_recent_rva(&mut self, rva_hex: String) {
+        if !self.recent_rvas.iter().any(|r| r == &rva_hex) {
+            self.recent_rvas.push(rva_hex);
+            if self.recent_rvas.len() > 24 {
+                self.recent_rvas.remove(0);
+            }
+        }
+    }
+
+    /// Forget all names, for a map that was deleted, unreadable, or no longer has this build.
     fn clear_map(&mut self) -> bool {
-        let had_names = !self.map_anchors.is_empty() || self.build_id.is_some();
+        let had_names = !self.map_anchors.is_empty() || self.build_id.is_some() || self.map_loaded;
         self.map_anchors.clear();
         self.map_pin = None;
         self.build_id = None;
         self.build_label = None;
+        self.map_loaded = false;
         had_names
     }
 
-    fn reload_map(&mut self, db: &MapDb) -> Result<Option<MapWatermark>, String> {
-        let wm = map_watermark(db);
-        let sha = match self.pick_map_build(db) {
-            Ok(Some(sha)) => sha,
-            Ok(None) => {
-                self.clear_map();
-                return Ok(wm);
+    /// Apply a map snapshot loaded outside the write lock, recording only changed RVAs in
+    /// `recent_rvas` when `record_highlights` is true. Returns `(changed, image_base_changed)`.
+    fn apply_map(
+        &mut self,
+        loaded: LoadedMap,
+        record_highlights: bool,
+        clear_prev_highlights: bool,
+    ) -> (bool, bool) {
+        let base_before = self.image_base;
+        let was_loaded = self.map_loaded;
+        self.map_loaded = true;
+        let Some(snap) = loaded.snapshot else {
+            let had_data = !self.map_anchors.is_empty()
+                || self.build_id.is_some()
+                || self.build_label.is_some();
+            if record_highlights && !self.map_anchors.is_empty() {
+                if clear_prev_highlights {
+                    self.recent_rvas.clear();
+                }
+                let mut removed: Vec<u32> = self.map_anchors.keys().copied().collect();
+                removed.sort_unstable();
+                for rva in removed {
+                    self.push_recent_rva(format!("0x{rva:x}"));
+                }
             }
-            Err(e) => {
-                self.clear_map();
-                return Err(e);
-            }
+            self.map_anchors.clear();
+            self.map_pin = None;
+            self.build_id = None;
+            self.build_label = None;
+            return (had_data || !was_loaded, false);
         };
-        let snap_opt = db
-            .live_snapshot(Some(&sha), 50)
-            .map_err(|e| format!("failed to read map snapshot: {e}"))?;
-        let Some(snap) = snap_opt else {
-            self.clear_map();
-            return Ok(wm);
-        };
+
         if self.image_base == 0 && snap.image_base > 0 {
             self.image_base = snap.image_base;
         }
+        let build_changed = self.build_id.as_deref() != Some(snap.build_id.as_str())
+            || self.build_label.as_deref() != Some(snap.build_label.as_str());
         // Stay on this build, also when names for another one are added later.
         self.map_pin = Some(snap.pe_sha256);
         self.build_id = Some(snap.build_id);
         self.build_label = Some(snap.build_label);
-        self.map_anchors.clear();
+
+        let mut next_anchors = HashMap::with_capacity(snap.anchors.len());
         for a in snap.anchors {
-            self.recent_rvas.push(format!("0x{:x}", a.rva));
-            self.map_anchors.insert(a.rva, a);
+            next_anchors.insert(a.rva, a);
         }
-        if self.recent_rvas.len() > 24 {
-            let drain = self.recent_rvas.len() - 24;
-            self.recent_rvas.drain(..drain);
+
+        let mut diff_rvas: Vec<u32> = Vec::new();
+        for (&rva, new_a) in &next_anchors {
+            if self.map_anchors.get(&rva) != Some(new_a) {
+                diff_rvas.push(rva);
+            }
         }
-        Ok(wm)
+        for &rva in self.map_anchors.keys() {
+            if !next_anchors.contains_key(&rva) {
+                diff_rvas.push(rva);
+            }
+        }
+        diff_rvas.sort_unstable();
+
+        let anchors_changed = !diff_rvas.is_empty();
+        self.map_anchors = next_anchors;
+        if record_highlights && anchors_changed {
+            if clear_prev_highlights {
+                self.recent_rvas.clear();
+            }
+            for rva in diff_rvas {
+                self.push_recent_rva(format!("0x{rva:x}"));
+            }
+        }
+
+        let changed =
+            anchors_changed || build_changed || !was_loaded || self.image_base != base_before;
+        (changed, self.image_base != base_before)
     }
 
     /// Compare newly read c2scope results with the ones on the page. Needs no write access, so
@@ -446,11 +684,6 @@ impl InnerState {
         had_rows
     }
 
-    /// The result that counts for one function. See the rule in `db::progress`.
-    fn current(&self, rva: u32) -> Option<&ProgressEvent> {
-        current_result(self.log.get(rva), self.c2.get(rva))
-    }
-
     fn reset_progress_events(&mut self) {
         self.log.clear();
         self.log_events = 0;
@@ -485,11 +718,86 @@ impl InnerState {
         while self.feed.len() > MAX_FEED_EVENTS {
             self.feed.pop_back();
         }
-        if !self.recent_rvas.iter().any(|r| r == &rva_hex) {
-            self.recent_rvas.push(rva_hex);
-            if self.recent_rvas.len() > 24 {
-                self.recent_rvas.remove(0);
-            }
+        self.push_recent_rva(rva_hex);
+    }
+
+    fn has_function(&self, rva: u32) -> bool {
+        self.catalog.contains_key(&rva)
+            || self.map_anchors.contains_key(&rva)
+            || self.log.get(rva).is_some()
+            || self.c2.get(rva).is_some()
+    }
+
+    /// Build the merged metadata row for one RVA in O(log N) without scanning the full catalog.
+    fn build_merged_row(&self, rva: u32) -> MergedFunctionRow {
+        let cat = self.catalog.get(&rva);
+        let map = self.map_anchors.get(&rva);
+        let log_fp = self.log.get(rva);
+        let c2_fp = self.c2.get(rva);
+        let ev = current_result(log_fp, c2_fp);
+        // Check the winning source's carried metadata first, then the other source.
+        let log_won = matches!(
+            (ev, log_fp.and_then(|f| f.current())),
+            (Some(w), Some(l)) if std::ptr::eq(w, l)
+        );
+        let known = if log_won {
+            [log_fp, c2_fp]
+        } else {
+            [c2_fp, log_fp]
+        };
+        let has_source = known.iter().flatten().any(|k| k.has_source);
+        let mut known = known.iter().flatten();
+
+        let name = map
+            .map(|m| m.name.clone())
+            .or_else(|| ev.and_then(|e| e.name.clone()))
+            .or_else(|| cat.and_then(|c| c.name.clone()))
+            .or_else(|| known.clone().find_map(|k| k.name.clone()))
+            .or_else(|| cat.map(|c| c.display_name.clone()))
+            .unwrap_or_else(|| format!("sub_{rva:x}"));
+        let class_name = cat
+            .and_then(|c| c.class_name.clone())
+            .or_else(|| ev.and_then(|e| e.class_name.clone()))
+            .or_else(|| known.clone().find_map(|k| k.class_name.clone()));
+        let size_bytes = cat
+            .map(|c| c.size_bytes)
+            .or_else(|| ev.and_then(|e| e.size_bytes))
+            .or_else(|| known.find_map(|k| k.size_bytes))
+            .unwrap_or(0);
+        let insn_count = cat.map(|c| c.insn_count).unwrap_or(0);
+        let status = ev.map(|e| e.status).unwrap_or(FinishStatus::Unstarted);
+        let va = self.image_base.saturating_add(u64::from(rva));
+
+        MergedFunctionRow {
+            rva,
+            rva_hex: format!("0x{rva:x}"),
+            va_hex: if self.image_base > 0 {
+                format!("0x{va:x}")
+            } else {
+                String::new()
+            },
+            name,
+            class_name,
+            size_bytes,
+            insn_count,
+            callers_count: cat.map(|c| c.callers_count).unwrap_or(0),
+            callees_count: cat.map(|c| c.callees_count).unwrap_or(0),
+            map_confidence: map.map(|m| m.confidence.as_str().to_string()),
+            map_agent: map.map(|m| m.agent_id.clone()),
+            map_note_count: map.map(|m| m.note_count).unwrap_or(0),
+            status,
+            has_source,
+            byte_match: status.byte_match(),
+            diff_bytes: ev.and_then(|e| e.diff_bytes),
+            diff_insns: ev.and_then(|e| e.diff_insns),
+            diff_cause: ev.and_then(|e| e.diff_cause.clone()),
+            agent: ev.and_then(|e| e.agent.clone()),
+            tool: ev.and_then(|e| e.tool.clone()),
+            compiler: ev.and_then(|e| e.compiler.clone()),
+            elapsed_ms: ev.and_then(|e| e.elapsed_ms),
+            updated_at_utc: ev
+                .map(|e| e.timestamp_utc.clone())
+                .or_else(|| map.map(|m| m.updated_at_utc.clone())),
         }
     }
 
@@ -507,65 +815,7 @@ impl InnerState {
 
         let mut rows = Vec::with_capacity(rvas.len());
         for rva in rvas.into_keys() {
-            let cat = self.catalog.get(&rva);
-            let map = self.map_anchors.get(&rva);
-            let ev = self.current(rva);
-            // Size, name and class given by earlier rows, for rows that leave them out.
-            let known = [self.log.get(rva), self.c2.get(rva)];
-            let has_source = known.iter().flatten().any(|k| k.has_source);
-            let mut known = known.iter().flatten();
-
-            let name = map
-                .map(|m| m.name.clone())
-                .or_else(|| ev.and_then(|e| e.name.clone()))
-                .or_else(|| cat.and_then(|c| c.name.clone()))
-                .or_else(|| known.clone().find_map(|k| k.name.clone()))
-                .or_else(|| cat.map(|c| c.display_name.clone()))
-                .unwrap_or_else(|| format!("sub_{rva:x}"));
-            let class_name = cat
-                .and_then(|c| c.class_name.clone())
-                .or_else(|| ev.and_then(|e| e.class_name.clone()))
-                .or_else(|| known.clone().find_map(|k| k.class_name.clone()));
-            let size_bytes = cat
-                .map(|c| c.size_bytes)
-                .or_else(|| ev.and_then(|e| e.size_bytes))
-                .or_else(|| known.find_map(|k| k.size_bytes))
-                .unwrap_or(0);
-            let insn_count = cat.map(|c| c.insn_count).unwrap_or(0);
-            let status = ev.map(|e| e.status).unwrap_or(FinishStatus::Unstarted);
-            let va = self.image_base.saturating_add(u64::from(rva));
-
-            rows.push(MergedFunctionRow {
-                rva,
-                rva_hex: format!("0x{rva:x}"),
-                va_hex: if self.image_base > 0 {
-                    format!("0x{va:x}")
-                } else {
-                    String::new()
-                },
-                name,
-                class_name,
-                size_bytes,
-                insn_count,
-                callers_count: cat.map(|c| c.callers_count).unwrap_or(0),
-                callees_count: cat.map(|c| c.callees_count).unwrap_or(0),
-                map_confidence: map.map(|m| m.confidence.as_str().to_string()),
-                map_agent: map.map(|m| m.agent_id.clone()),
-                map_note_count: map.map(|m| m.note_count).unwrap_or(0),
-                status,
-                has_source,
-                byte_match: status.byte_match(),
-                diff_bytes: ev.and_then(|e| e.diff_bytes),
-                diff_insns: ev.and_then(|e| e.diff_insns),
-                diff_cause: ev.and_then(|e| e.diff_cause.clone()),
-                agent: ev.and_then(|e| e.agent.clone()),
-                tool: ev.and_then(|e| e.tool.clone()),
-                compiler: ev.and_then(|e| e.compiler.clone()),
-                elapsed_ms: ev.and_then(|e| e.elapsed_ms),
-                updated_at_utc: ev
-                    .map(|e| e.timestamp_utc.clone())
-                    .or_else(|| map.map(|m| m.updated_at_utc.clone())),
-            });
+            rows.push(self.build_merged_row(rva));
         }
         rows
     }
@@ -619,13 +869,7 @@ impl InnerState {
             *map_counts.entry(mc_key.clone()).or_insert(0) += 1;
             *map_bytes.entry(mc_key).or_insert(0) += sz;
 
-            if matches!(
-                r.status,
-                FinishStatus::NearMiss
-                    | FinishStatus::EquivNonmatching
-                    | FinishStatus::BuildError
-                    | FinishStatus::Failed
-            ) {
+            if status_has_cause(r.status) {
                 if let Some(c) = &r.diff_cause {
                     *by_cause.entry(c.clone()).or_insert(0) += 1;
                 }
@@ -691,6 +935,10 @@ impl InnerState {
             by_cause,
             build_id: self.build_id.clone(),
             build_label: self.build_label.clone(),
+            map_loaded: self.map_loaded,
+            map_configured: self.map_configured,
+            waiting_for: self.waiting_sources.values().cloned().collect(),
+            source_errors: self.source_errors.values().cloned().collect(),
         }
     }
 
@@ -720,6 +968,18 @@ impl InnerState {
         let carry = ov.map_counts.get("carried_over").copied().unwrap_or(0);
         let ai = ov.map_counts.get("ai_guess").copied().unwrap_or(0);
 
+        let mapped_line = if ov.map_loaded {
+            format!(
+                "{} (confirmed: {}, carried over: {}, ai_guess: {})",
+                conf + carry + ai,
+                conf,
+                carry,
+                ai,
+            )
+        } else {
+            "none (no map loaded)".to_string()
+        };
+
         let md = format!(
             "# CallScope Clean-Room Progress Summary\n\
              - Tracked functions: {}\n\
@@ -732,9 +992,9 @@ impl InnerState {
              - Tool failed: {}\n\
              - In progress: {}\n\
              - Unstarted: {}\n\
-             - Mapped names: {} (confirmed: {}, carried over: {}, ai_guess: {})\n",
-            ov.total_functions,
-            ov.total_bytes,
+             - Mapped names: {}\n",
+            format_u64_commas(ov.total_functions as u64),
+            format_u64_commas(ov.total_bytes),
             with_source,
             drafted_pct,
             checked,
@@ -750,10 +1010,7 @@ impl InnerState {
             failed,
             working,
             unstarted,
-            conf + carry + ai,
-            conf,
-            carry,
-            ai,
+            mapped_line,
         );
 
         let mut safe_causes: BTreeMap<String, usize> = BTreeMap::new();
@@ -779,6 +1036,7 @@ impl InnerState {
             "drafts_ready": decomp,
             "in_progress": working,
             "unstarted": unstarted,
+            "map_loaded": ov.map_loaded,
             "mapped_confirmed": conf,
             "mapped_carried_over": carry,
             "mapped_ai_guess": ai,
@@ -786,9 +1044,11 @@ impl InnerState {
             "markdown": md,
         });
 
-        let payload_str = serde_json::to_string(&payload)
-            .map_err(|e| format!("failed to serialize safe summary: {e}"))?;
-        let leaks = check_clean_room_leaks(&payload_str);
+        // Audit every string value and object key in the JSON payload (including `markdown` and
+        // `by_cause`) rather than raw JSON integers, so large byte totals in 140M..=189.9M do not
+        // false-positive as bare Win64 virtual addresses while any real text leak still fails closed.
+        let mut leaks = Vec::new();
+        audit_json_strings(&payload, &mut leaks);
         if !leaks.is_empty() {
             return Err(format!(
                 "clean-room leak guard blocked safe summary: {}",
@@ -807,6 +1067,7 @@ struct SharedServer {
     inner: RwLock<InnerState>,
     notifier: (Mutex<u64>, Condvar),
     shutdown: AtomicBool,
+    shutdown_signal: (Mutex<bool>, Condvar),
     active_conns: AtomicUsize,
     active_sse: AtomicUsize,
 }
@@ -855,6 +1116,11 @@ impl RunningServer {
 
     fn stop_inner(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
+        let (sd_lock, sd_cv) = &self.shared.shutdown_signal;
+        if let Ok(mut stopped) = sd_lock.lock() {
+            *stopped = true;
+            sd_cv.notify_all();
+        }
         let (lock, cv) = &self.shared.notifier;
         if let Ok(mut n) = lock.lock() {
             *n = n.wrapping_add(1);
@@ -880,30 +1146,58 @@ pub fn build_snapshot_html(
     cfg: &LiveViewConfig,
     pe_seed: Option<PeViewSeed>,
 ) -> Result<String, String> {
-    let (mut inner, _, _) = InnerState::from_sources(cfg, pe_seed)?;
+    let (mut inner, _, _) = InnerState::from_sources(cfg, pe_seed, true)?;
     if let Some(prog_path) = &cfg.progress {
-        if prog_path.exists() {
-            let mut tailer = ProgressTailer::new(prog_path);
-            let (evs, _) = tailer
-                .poll()
-                .map_err(|e| format!("failed to read progress log: {e}"))?;
-            for ev in evs {
-                inner.record_event(ev);
-            }
+        if !prog_path.exists() {
+            return Err(format!(
+                "progress log `{}` does not exist",
+                prog_path.display()
+            ));
+        }
+        let mut tailer = ProgressTailer::new(prog_path);
+        let (evs, _) = tailer
+            .poll()
+            .map_err(|e| format!("failed to read progress log: {e}"))?;
+        for ev in evs {
+            inner.record_event(ev);
         }
     }
+    let (safe_summary_md, _) = inner.safe_summary()?;
     let title = inner.binary_name.clone();
     let overview = inner.overview();
-    let functions = inner.merged_rows();
-    let feed: Vec<ProgressEvent> = inner.feed.iter().cloned().collect();
-    let snap = json!({
-        "overview": overview,
-        "functions": functions,
-        "feed": feed,
-    });
+    let all_rows = inner.merged_rows();
+    let mut omitted_unstarted = 0usize;
+    let functions = if cfg.snapshot_include_unstarted {
+        all_rows
+    } else {
+        let mut kept = Vec::new();
+        for row in all_rows {
+            let untouched_unstarted = row.status == FinishStatus::Unstarted
+                && !row.has_source
+                && row.map_confidence.is_none()
+                && row.map_note_count == 0;
+            if untouched_unstarted {
+                omitted_unstarted += 1;
+            } else {
+                kept.push(row);
+            }
+        }
+        kept
+    };
+    let snap = SnapshotPayload {
+        overview,
+        functions,
+        feed: inner.feed.iter().collect(),
+        safe_summary_md,
+        omitted_unstarted,
+    };
     let snap_json = serde_json::to_string(&snap)
         .map_err(|e| format!("failed to serialize snapshot JSON: {e}"))?;
-    Ok(render_live_view_html(Some(&snap_json), &title))
+    Ok(render_live_view_html_with_badge(
+        Some(&snap_json),
+        &title,
+        "OFFLINE SNAPSHOT",
+    ))
 }
 
 /// Resolve `--bind`, refusing addresses that other computers can reach unless that was allowed.
@@ -938,10 +1232,17 @@ pub fn start_server(
     pe_seed: Option<PeViewSeed>,
 ) -> Result<RunningServer, String> {
     let bind_addrs = resolve_bind(&cfg)?;
-    let (mut inner, init_map_watermark, init_c2_stamp) = InnerState::from_sources(&cfg, pe_seed)?;
+    let (mut inner, init_map_watermark, init_c2_stamp) =
+        InnerState::from_sources(&cfg, pe_seed, false)?;
     let mut tailer = cfg.progress.as_ref().map(ProgressTailer::new);
-    if let Some(t) = tailer.as_mut() {
-        if let Ok((evs, _)) = t.poll() {
+    if let Some(prog_path) = &cfg.progress {
+        if !prog_path.exists() {
+            eprintln!("waiting for progress: {}", prog_path.display());
+            inner.set_waiting("progress", Some(short_source_label("progress", prog_path)));
+        } else if let Some(t) = tailer.as_mut() {
+            let (evs, _) = t.poll().map_err(|e| {
+                format!("failed to read progress log `{}`: {e}", prog_path.display())
+            })?;
             for ev in evs {
                 inner.record_event(ev);
             }
@@ -962,6 +1263,11 @@ pub fn start_server(
         .map_err(|e| format!("failed to configure nonblocking listener: {e}"))?;
 
     let init_rev = inner.revision;
+    let init_prog_waiting = inner.waiting_sources.contains_key("progress");
+    let init_c2_waiting = inner.waiting_sources.contains_key("c2_json");
+    let init_c2_loaded = !inner.c2.is_empty();
+    let init_map_waiting = inner.waiting_sources.contains_key("map");
+    let init_map_loaded = inner.map_loaded;
     let shared = Arc::new(SharedServer {
         cfg: cfg.clone(),
         badge: if addr.ip().is_loopback() {
@@ -972,6 +1278,7 @@ pub fn start_server(
         inner: RwLock::new(inner),
         notifier: (Mutex::new(init_rev), Condvar::new()),
         shutdown: AtomicBool::new(false),
+        shutdown_signal: (Mutex::new(false), Condvar::new()),
         active_conns: AtomicUsize::new(0),
         active_sse: AtomicUsize::new(0),
     });
@@ -981,102 +1288,261 @@ pub fn start_server(
     let watch_thread = thread::spawn(move || {
         let mut last_map_watermark = init_map_watermark;
         let mut last_c2_stamp = init_c2_stamp;
+        let mut prog_waiting = init_prog_waiting;
+        let mut last_prog_error = String::new();
+        let mut c2_was_missing = init_c2_waiting;
+        let mut c2_waiting = init_c2_waiting;
+        let mut c2_cleared = !init_c2_loaded;
+        let mut c2_retry_needed = false;
+        let mut last_c2_error = String::new();
+        let mut last_c2_skipped = 0usize;
+        let mut map_was_missing = init_map_waiting;
+        let mut map_waiting = init_map_waiting;
+        let mut map_cleared = !init_map_loaded;
         let mut last_map_error = String::new();
-        let mut map_was_missing = false;
         let poll_dur = Duration::from_millis(watch_shared.cfg.poll_ms.max(25));
+        let (sd_lock, sd_cv) = &watch_shared.shutdown_signal;
 
         while !watch_shared.shutdown.load(Ordering::Relaxed) {
-            thread::sleep(poll_dur);
+            if let Ok(guard) = sd_lock.lock() {
+                if !*guard {
+                    let _ = sd_cv.wait_timeout(guard, poll_dur);
+                }
+            }
             if watch_shared.shutdown.load(Ordering::Relaxed) {
                 break;
             }
             let mut changed = false;
+            let mut cleared_highlights = false;
 
             // 1. Tail progress JSONL ledger.
-            if let Some(t) = tailer.as_mut() {
-                if let Ok((evs, was_reset)) = t.poll() {
-                    if was_reset || !evs.is_empty() {
+            if let (Some(prog_path), Some(t)) = (&watch_shared.cfg.progress, tailer.as_mut()) {
+                if !prog_path.exists() {
+                    let was_reset = matches!(t.poll(), Ok((_, true)));
+                    if was_reset || !prog_waiting || !last_prog_error.is_empty() {
                         let mut g = watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
                         if was_reset {
                             g.reset_progress_events();
                         }
-                        for ev in evs {
-                            g.record_event(ev);
-                        }
+                        g.set_waiting("progress", Some(short_source_label("progress", prog_path)));
+                        g.set_source_error("progress", None);
+                        prog_waiting = true;
+                        last_prog_error.clear();
                         changed = true;
                     }
-                }
-            }
-
-            // 2. Watch c2scope JSON file mtime/len (deduplicates unchanged entries).
-            if let Some(c2_path) = &watch_shared.cfg.c2_json {
-                let st = file_stamp(c2_path);
-                if !st.exists && !last_c2_stamp.exists {
-                    // Missing twice in a row: deleted, and not just being replaced.
-                    let mut g = watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
-                    changed |= g.clear_c2();
-                } else if !st.exists {
-                    last_c2_stamp = st;
-                } else if st != last_c2_stamp {
-                    let image_base = watch_shared.read_inner().image_base;
-                    match load_c2(c2_path, image_base) {
-                        Ok(Some(next)) => {
-                            last_c2_stamp = st;
-                            let update = watch_shared.read_inner().compare_c2(next);
-                            if !update.changed.is_empty() || update.removed > 0 {
-                                changed = true;
+                } else {
+                    match t.poll() {
+                        Ok((evs, was_reset)) => {
+                            if was_reset
+                                || !evs.is_empty()
+                                || prog_waiting
+                                || !last_prog_error.is_empty()
+                            {
                                 let mut g =
                                     watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
-                                let old = g.apply_c2(update);
-                                drop(g);
-                                drop(old);
+                                if (was_reset || !evs.is_empty()) && !cleared_highlights {
+                                    g.recent_rvas.clear();
+                                    cleared_highlights = true;
+                                }
+                                if was_reset {
+                                    g.reset_progress_events();
+                                }
+                                for ev in evs {
+                                    g.record_event(ev);
+                                }
+                                g.set_waiting("progress", None);
+                                g.set_source_error("progress", None);
+                                prog_waiting = false;
+                                last_prog_error.clear();
+                                changed = true;
                             }
                         }
-                        // Its writer still holds it: the old stamp makes the next poll try again.
-                        Ok(None) => {}
-                        // Not valid yet. A finished write changes the stamp again.
-                        Err(_) => last_c2_stamp = st,
+                        Err(e) => {
+                            let msg = format!("progress log error: {e}");
+                            if msg != last_prog_error || prog_waiting {
+                                let mut g =
+                                    watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
+                                g.set_waiting("progress", None);
+                                g.set_source_error("progress", Some(msg.clone()));
+                                prog_waiting = false;
+                                last_prog_error = msg;
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
 
-            // 3. Poll MapDb cross-connection watermark directly so WAL updates are detected even
-            // when file mtime/len stay constant on Windows or Linux.
-            if let Some(map_path) = &watch_shared.cfg.map {
-                if !map_path.exists() {
-                    // As above: gone twice in a row means deleted.
-                    if map_was_missing {
-                        let mut g = watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
-                        changed |= g.clear_map();
-                        last_map_watermark = None;
+            // 2. Watch c2scope JSON file mtime/len (reads & parses strictly outside write lock).
+            if let Some(c2_path) = &watch_shared.cfg.c2_json {
+                let st = file_stamp(c2_path);
+                if !st.exists {
+                    if c2_was_missing {
+                        if !c2_cleared || !c2_waiting || !last_c2_error.is_empty() {
+                            let mut g =
+                                watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
+                            changed |= g.clear_c2();
+                            changed |= g.set_waiting(
+                                "c2_json",
+                                Some(short_source_label("c2-json", c2_path)),
+                            );
+                            changed |= g.set_source_error("c2_json", None);
+                            c2_cleared = true;
+                            c2_waiting = true;
+                            c2_retry_needed = false;
+                            last_c2_error.clear();
+                            last_c2_stamp = st;
+                        }
+                    } else {
+                        c2_was_missing = true;
                     }
-                    map_was_missing = true;
-                } else if let Ok(db) = MapDb::open_readonly(map_path) {
-                    map_was_missing = false;
-                    let wm = map_watermark(&db);
-                    if wm != last_map_watermark {
-                        let mut g = watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
-                        let base_before = g.image_base;
-                        match g.reload_map(&db) {
-                            Ok(new_wm) => {
-                                last_map_watermark = new_wm;
-                                last_map_error.clear();
-                                changed = true;
-                                // The c2scope rows depend on the image base: read them again.
-                                if g.image_base != base_before {
-                                    last_c2_stamp = FileStamp {
-                                        exists: true,
-                                        len: u64::MAX,
-                                        modified: None,
-                                    };
+                } else {
+                    c2_was_missing = false;
+                    if st != last_c2_stamp || c2_retry_needed {
+                        let image_base = watch_shared.read_inner().image_base;
+                        match load_c2(c2_path, image_base) {
+                            C2LoadOutcome::Loaded { ledger, skipped } => {
+                                last_c2_stamp = st;
+                                c2_retry_needed = false;
+                                c2_cleared = false;
+                                if skipped > 0 && skipped != last_c2_skipped {
+                                    eprintln!(
+                                        "warning: skipped {skipped} unreadable row(s) in `{}`",
+                                        c2_path.display()
+                                    );
+                                    last_c2_skipped = skipped;
                                 }
-                            }
-                            Err(e) => {
-                                if e != last_map_error {
-                                    eprintln!("warning: {e}");
-                                    last_map_error = e;
+                                let update = watch_shared.read_inner().compare_c2(ledger);
+                                let has_delta = !update.changed.is_empty() || update.removed > 0;
+                                if has_delta || c2_waiting || !last_c2_error.is_empty() {
+                                    let mut g = watch_shared
+                                        .inner
+                                        .write()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    if has_delta && !cleared_highlights {
+                                        g.recent_rvas.clear();
+                                        cleared_highlights = true;
+                                    }
+                                    let old = g.apply_c2(update);
+                                    g.set_waiting("c2_json", None);
+                                    g.set_source_error("c2_json", None);
+                                    drop(g);
+                                    drop(old);
+                                    c2_waiting = false;
+                                    last_c2_error.clear();
                                     changed = true;
                                 }
+                            }
+                            C2LoadOutcome::Busy(msg) | C2LoadOutcome::Invalid(msg) => {
+                                // Keep old stamp so next poll retries cleanly once the write completes.
+                                c2_retry_needed = true;
+                                if msg != last_c2_error || c2_waiting {
+                                    let mut g = watch_shared
+                                        .inner
+                                        .write()
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    g.set_waiting("c2_json", None);
+                                    g.set_source_error("c2_json", Some(msg.clone()));
+                                    c2_waiting = false;
+                                    last_c2_error = msg;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Poll MapDb cross-connection watermark & load snapshot strictly outside write lock.
+            if let Some(map_path) = &watch_shared.cfg.map {
+                if !map_path.exists() {
+                    if map_was_missing {
+                        if !map_cleared || !map_waiting || !last_map_error.is_empty() {
+                            let mut g =
+                                watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
+                            changed |= g.clear_map();
+                            changed |=
+                                g.set_waiting("map", Some(short_source_label("map", map_path)));
+                            changed |= g.set_source_error("map", None);
+                            map_cleared = true;
+                            map_waiting = true;
+                            last_map_watermark = None;
+                            last_map_error.clear();
+                        }
+                    } else {
+                        map_was_missing = true;
+                    }
+                } else {
+                    map_was_missing = false;
+                    match MapDb::open_readonly(map_path) {
+                        Ok(db) => {
+                            let wm = map_watermark(&db);
+                            if wm != last_map_watermark || map_waiting || !last_map_error.is_empty()
+                            {
+                                let (pe_sha256, map_pin) = {
+                                    let g = watch_shared.read_inner();
+                                    (g.pe_sha256.clone(), g.map_pin.clone())
+                                };
+                                let loaded_res = load_map_from_db(
+                                    &db,
+                                    pe_sha256.as_deref(),
+                                    map_pin.as_deref(),
+                                );
+                                drop(db);
+                                match loaded_res {
+                                    Ok(loaded) => {
+                                        let new_wm = loaded.watermark.clone();
+                                        let mut g = watch_shared
+                                            .inner
+                                            .write()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        let (map_changed, base_changed) =
+                                            g.apply_map(loaded, true, !cleared_highlights);
+                                        let w_ch = g.set_waiting("map", None);
+                                        let e_ch = g.set_source_error("map", None);
+                                        drop(g);
+                                        last_map_watermark = new_wm;
+                                        map_cleared = false;
+                                        map_waiting = false;
+                                        last_map_error.clear();
+                                        if map_changed || w_ch || e_ch {
+                                            changed = true;
+                                        }
+                                        if base_changed {
+                                            c2_retry_needed = true;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        last_map_watermark = wm;
+                                        if e != last_map_error || !map_cleared || map_waiting {
+                                            eprintln!("warning: {e}");
+                                            let mut g = watch_shared
+                                                .inner
+                                                .write()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            g.clear_map();
+                                            g.set_waiting("map", None);
+                                            g.set_source_error("map", Some(e.clone()));
+                                            map_cleared = true;
+                                            map_waiting = false;
+                                            last_map_error = e;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg =
+                                format!("failed to open map DB `{}`: {e}", map_path.display());
+                            if msg != last_map_error || map_waiting {
+                                let mut g =
+                                    watch_shared.inner.write().unwrap_or_else(|e| e.into_inner());
+                                g.set_waiting("map", None);
+                                g.set_source_error("map", Some(msg.clone()));
+                                map_waiting = false;
+                                last_map_error = msg;
+                                changed = true;
                             }
                         }
                     }
@@ -1090,6 +1556,13 @@ pub fn start_server(
     });
 
     // Accept loop thread.
+    struct ConnGuard(Arc<SharedServer>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.active_conns.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     let accept_shared = Arc::clone(&shared);
     let accept_thread = thread::spawn(move || {
         while !accept_shared.shutdown.load(Ordering::Relaxed) {
@@ -1097,20 +1570,30 @@ pub fn start_server(
                 Ok((stream, _peer)) => {
                     if accept_shared.active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_CONNS {
                         let mut s = stream;
+                        let _ = s.set_nonblocking(false);
+                        let _ = s.set_write_timeout(Some(Duration::from_millis(250)));
                         let _ = write_http_response(
                             &mut s,
                             "503 Service Unavailable",
                             "application/json",
                             br#"{"error":"server busy"}"#,
+                            false,
                         );
                         continue;
                     }
                     let conn_shared = Arc::clone(&accept_shared);
                     conn_shared.active_conns.fetch_add(1, Ordering::Relaxed);
-                    thread::spawn(move || {
-                        let _ = handle_connection(stream, &conn_shared);
-                        conn_shared.active_conns.fetch_sub(1, Ordering::Relaxed);
-                    });
+                    let conn_guard = ConnGuard(Arc::clone(&conn_shared));
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            let _guard = conn_guard;
+                            let _ = handle_connection(stream, &conn_shared);
+                        })
+                        .is_err()
+                    {
+                        // `conn_guard` was moved into closure; if spawn fails before running, it
+                        // is dropped cleanly by `Builder::spawn`, releasing `active_conns`.
+                    }
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(50));
@@ -1154,7 +1637,12 @@ pub fn run_server_blocking(
     if open {
         // 0.0.0.0 and [::] mean "every address" and cannot be opened themselves.
         if ip.is_unspecified() {
-            open_in_browser(&format!("http://127.0.0.1:{}", server.addr.port()));
+            let local = if ip.is_ipv6() {
+                format!("http://[::1]:{}", server.addr.port())
+            } else {
+                format!("http://127.0.0.1:{}", server.addr.port())
+            };
+            open_in_browser(&local);
         } else {
             open_in_browser(&url);
         }
@@ -1190,7 +1678,25 @@ enum RequestHead {
     Closed,
 }
 
+/// Return the byte offset immediately after the first HTTP header terminator (`\r\n\r\n`,
+/// `\n\n`, or `\n\r\n`), if present in `buf`.
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    for i in 0..buf.len() {
+        if i + 4 <= buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+            return Some(i + 4);
+        }
+        if i + 2 <= buf.len() && &buf[i..i + 2] == b"\n\n" {
+            return Some(i + 2);
+        }
+        if i + 3 <= buf.len() && &buf[i..i + 3] == b"\n\r\n" {
+            return Some(i + 3);
+        }
+    }
+    None
+}
+
 /// Read the request line and headers, with one limit on their size and one on the total time.
+/// Truncates strictly at the header terminator so pipelined/body bytes never enter header parsing.
 fn read_request_head(stream: &mut TcpStream) -> io::Result<RequestHead> {
     let deadline = Instant::now() + REQUEST_HEAD_DEADLINE;
     let mut head: Vec<u8> = Vec::with_capacity(1024);
@@ -1210,22 +1716,25 @@ fn read_request_head(stream: &mut TcpStream) -> io::Result<RequestHead> {
             }
             Err(e) => return Err(e),
         };
-        let from = head.len().saturating_sub(2);
+        let scan_from = head.len().saturating_sub(3);
         head.extend_from_slice(&buf[..n]);
-        let tail = &head[from..];
-        let ended = tail.windows(2).any(|w| w == b"\n\n") || tail.windows(3).any(|w| w == b"\n\r\n");
-        if head.len() > MAX_REQUEST_HEAD_BYTES {
-            return Ok(RequestHead::TooLarge);
-        }
-        if ended {
+        if let Some(rel_end) = find_header_end(&head[scan_from..]) {
+            let end = scan_from + rel_end;
+            if end > MAX_REQUEST_HEAD_BYTES {
+                return Ok(RequestHead::TooLarge);
+            }
+            head.truncate(end);
             return Ok(RequestHead::Complete(
                 String::from_utf8_lossy(&head).into_owned(),
             ));
         }
+        if head.len() > MAX_REQUEST_HEAD_BYTES {
+            return Ok(RequestHead::TooLarge);
+        }
     }
 }
 
-/// The host part of a `Host` header, without its port. `None` when it is malformed.
+/// The host part of a `Host` header (or `Origin` authority), without its port. `None` when malformed.
 fn host_without_port(raw: &str) -> Option<&str> {
     let raw = raw.trim();
     let (host, port) = if raw.starts_with('[') {
@@ -1236,10 +1745,18 @@ fn host_without_port(raw: &str) -> Option<&str> {
         (&raw[..end], &raw[end..])
     };
     let port_ok = port.is_empty()
-        || port
-            .strip_prefix(':')
-            .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()));
+        || port.strip_prefix(':').is_some_and(|p| {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+        });
     (port_ok && !host.is_empty()).then_some(host)
+}
+
+fn host_name_allowed(host: &str, cfg: &LiveViewConfig) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.eq_ignore_ascii_case(bare_host(&cfg.bind))
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback() || cfg.allow_lan)
 }
 
 /// Whether the request was meant for this server.
@@ -1251,6 +1768,7 @@ fn host_is_allowed(head: &str, cfg: &LiveViewConfig) -> bool {
     let mut hosts = head
         .lines()
         .skip(1)
+        .take_while(|line| !line.is_empty())
         .filter_map(|line| line.split_once(':'))
         .filter(|(name, _)| name.trim().eq_ignore_ascii_case("host"))
         .map(|(_, value)| value);
@@ -1260,11 +1778,34 @@ fn host_is_allowed(head: &str, cfg: &LiveViewConfig) -> bool {
     let Some(host) = host_without_port(raw) else {
         return false;
     };
-    host.eq_ignore_ascii_case("localhost")
-        || host.eq_ignore_ascii_case(bare_host(&cfg.bind))
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback() || cfg.allow_lan)
+    host_name_allowed(host, cfg)
+}
+
+/// Refuse cross-origin browser requests whose `Origin` header points outside the allowed host set.
+fn origin_is_allowed(head: &str, cfg: &LiveViewConfig) -> bool {
+    let mut origins = head
+        .lines()
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("origin"))
+        .map(|(_, value)| value.trim());
+    let Some(raw) = origins.next() else {
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some(authority) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    if authority.contains('/') || authority.contains('@') {
+        return false;
+    }
+    host_without_port(authority).is_some_and(|host| host_name_allowed(host, cfg))
 }
 
 fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result<()> {
@@ -1280,6 +1821,7 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result
                 "408 Request Timeout",
                 "text/plain; charset=utf-8",
                 b"request took too long",
+                false,
             );
         }
         RequestHead::TooLarge => {
@@ -1288,6 +1830,7 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result
                 "431 Request Header Fields Too Large",
                 "text/plain; charset=utf-8",
                 b"request headers too large",
+                false,
             )?;
             // Closing with unread data would reset the connection before the answer arrives.
             let _ = stream.shutdown(Shutdown::Write);
@@ -1301,12 +1844,13 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result
             return Ok(());
         }
     };
-    if !host_is_allowed(&head, &shared.cfg) {
+    if !host_is_allowed(&head, &shared.cfg) || !origin_is_allowed(&head, &shared.cfg) {
         return write_http_response(
             &mut stream,
             "403 Forbidden",
             "text/plain; charset=utf-8",
             b"this address is not served here; open the page by its IP address or as localhost",
+            false,
         );
     }
 
@@ -1320,8 +1864,10 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result
             "405 Method Not Allowed",
             "application/json",
             br#"{"error":"only GET allowed"}"#,
+            false,
         );
     }
+    let head_only = method == "HEAD";
 
     let (path, query_str) = raw_target
         .split_once('?')
@@ -1336,16 +1882,22 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result
                 .map(|g| g.binary_name.clone())
                 .unwrap_or_else(|_| "CallScope Live".to_string());
             let html = render_live_view_html_with_badge(None, &title, &shared.badge);
-            write_http_response(&mut stream, "200 OK", "text/html; charset=utf-8", html.as_bytes())
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+                head_only,
+            )
         }
         "/api/overview" => {
             let ov = shared.inner.read().unwrap_or_else(|e| e.into_inner()).overview();
             let body = serde_json::to_vec(&ov).unwrap_or_else(|_| b"{}".to_vec());
-            write_http_response(&mut stream, "200 OK", "application/json", &body)
+            write_http_response(&mut stream, "200 OK", "application/json", &body, head_only)
         }
         "/api/functions" => {
             let body = handle_api_functions(shared, &query);
-            write_http_response(&mut stream, "200 OK", "application/json", &body)
+            write_http_response(&mut stream, "200 OK", "application/json", &body, head_only)
         }
         "/api/feed" => {
             let limit = query
@@ -1364,14 +1916,14 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result
                 .collect();
             let body = serde_json::to_vec(&json!({ "events": events }))
                 .unwrap_or_else(|_| b"{}".to_vec());
-            write_http_response(&mut stream, "200 OK", "application/json", &body)
+            write_http_response(&mut stream, "200 OK", "application/json", &body, head_only)
         }
         "/api/safe-summary" => {
             let res = shared.inner.read().unwrap_or_else(|e| e.into_inner()).safe_summary();
             match res {
                 Ok((_, payload)) => {
                     let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-                    write_http_response(&mut stream, "200 OK", "application/json", &body)
+                    write_http_response(&mut stream, "200 OK", "application/json", &body, head_only)
                 }
                 Err(msg) => {
                     let body = serde_json::to_vec(&json!({ "error": msg }))
@@ -1381,19 +1933,32 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result
                         "500 Internal Server Error",
                         "application/json",
                         &body,
+                        head_only,
                     )
                 }
             }
         }
+        "/api/events" if head_only => {
+            let header = "HTTP/1.1 200 OK\r\n\
+                          Content-Type: text/event-stream; charset=utf-8\r\n\
+                          Cache-Control: no-cache\r\n\
+                          X-Content-Type-Options: nosniff\r\n\
+                          X-Frame-Options: DENY\r\n\
+                          Referrer-Policy: no-referrer\r\n\
+                          Connection: close\r\n\r\n";
+            stream.write_all(header.as_bytes())?;
+            stream.flush()
+        }
         "/api/events" => handle_sse(stream, shared),
         p if p.starts_with("/api/function/") => {
-            let raw_rva = pct_decode(&p["/api/function/".len()..]);
+            let raw_rva = pct_decode_path(&p["/api/function/".len()..]);
             let Ok(addr) = parse_u64_addr(&raw_rva, true) else {
                 return write_http_response(
                     &mut stream,
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"invalid rva"}"#,
+                    head_only,
                 );
             };
             let Ok(rva) = u32::try_from(addr) else {
@@ -1402,16 +1967,18 @@ fn handle_connection(mut stream: TcpStream, shared: &SharedServer) -> io::Result
                     "400 Bad Request",
                     "application/json",
                     br#"{"error":"rva out of range"}"#,
+                    head_only,
                 );
             };
             let (status, body) = handle_api_function_detail(shared, rva);
-            write_http_response(&mut stream, status, "application/json", &body)
+            write_http_response(&mut stream, status, "application/json", &body, head_only)
         }
         _ => write_http_response(
             &mut stream,
             "404 Not Found",
             "application/json",
             br#"{"error":"not found"}"#,
+            head_only,
         ),
     }
 }
@@ -1456,6 +2023,8 @@ fn handle_api_functions(shared: &SharedServer, query: &HashMap<String, String>) 
             "equiv_nonmatching" => r.status == FinishStatus::EquivNonmatching,
             "decompiled" => r.status == FinishStatus::Decompiled,
             "in_progress" => r.status == FinishStatus::InProgress,
+            "failed" => r.status == FinishStatus::Failed,
+            "build_error" => r.status == FinishStatus::BuildError,
             "failed_any" => matches!(r.status, FinishStatus::Failed | FinishStatus::BuildError),
             "mapped" => r.map_confidence.is_some(),
             "conf_confirmed" => r.map_confidence.as_deref() == Some("confirmed"),
@@ -1476,7 +2045,7 @@ fn handle_api_functions(shared: &SharedServer, query: &HashMap<String, String>) 
             if cause_filter.is_empty() {
                 return true;
             }
-            r.diff_cause.as_deref() == Some(cause_filter.as_str())
+            status_has_cause(r.status) && r.diff_cause.as_deref() == Some(cause_filter.as_str())
         })
         .filter(|r| {
             if q.is_empty() {
@@ -1535,7 +2104,7 @@ fn handle_api_functions(shared: &SharedServer, query: &HashMap<String, String>) 
 fn handle_api_function_detail(shared: &SharedServer, rva: u32) -> (&'static str, Vec<u8>) {
     let (row_opt, timeline, build_id_opt, pe_seed_detail) = {
         let g = shared.inner.read().unwrap_or_else(|e| e.into_inner());
-        let row_opt = g.merged_rows().into_iter().find(|r| r.rva == rva);
+        let row_opt = g.has_function(rva).then(|| g.build_merged_row(rva));
         let timeline: Vec<ProgressEvent> = g
             .timelines
             .get(&rva)
@@ -1618,14 +2187,63 @@ fn handle_api_function_detail(shared: &SharedServer, rva: u32) -> (&'static str,
     )
 }
 
+fn sse_peer_closed(stream: &mut TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    let closed = match stream.read(&mut buf) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+            false
+        }
+        Err(_) => true,
+    };
+    let _ = stream.set_nonblocking(false);
+    closed
+}
+
+fn try_acquire_sse(active_sse: &AtomicUsize) -> bool {
+    let mut cur = active_sse.load(Ordering::Relaxed);
+    while cur < MAX_CONCURRENT_SSE {
+        match active_sse.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
+}
+
 fn handle_sse(mut stream: TcpStream, shared: &SharedServer) -> io::Result<()> {
-    if shared.active_sse.fetch_add(1, Ordering::Relaxed) >= MAX_CONCURRENT_SSE {
-        shared.active_sse.fetch_sub(1, Ordering::Relaxed);
+    let mut acquired = try_acquire_sse(&shared.active_sse);
+    if !acquired {
+        // Wake parked SSE handlers so any closed peer releases its slot immediately instead of
+        // waiting for the next poll interval.
+        let (lock, cv) = &shared.notifier;
+        for _ in 0..20 {
+            if let Ok(_guard) = lock.lock() {
+                cv.notify_all();
+            }
+            thread::sleep(Duration::from_millis(15));
+            if try_acquire_sse(&shared.active_sse) {
+                acquired = true;
+                break;
+            }
+        }
+    }
+    if !acquired {
         return write_http_response(
             &mut stream,
             "503 Service Unavailable",
             "text/plain; charset=utf-8",
             b"too many SSE clients",
+            false,
         );
     }
     struct SseGuard<'a>(&'a AtomicUsize);
@@ -1640,54 +2258,69 @@ fn handle_sse(mut stream: TcpStream, shared: &SharedServer) -> io::Result<()> {
                   Content-Type: text/event-stream; charset=utf-8\r\n\
                   Cache-Control: no-cache\r\n\
                   Connection: keep-alive\r\n\
-                  X-Accel-Buffering: no\r\n\r\n";
+                  X-Accel-Buffering: no\r\n\
+                  X-Content-Type-Options: nosniff\r\n\
+                  X-Frame-Options: DENY\r\n\
+                  Referrer-Policy: no-referrer\r\n\r\n";
     stream.write_all(header.as_bytes())?;
     stream.flush()?;
 
-    let mut last_rev = {
-        let g = shared.inner.read().unwrap_or_else(|e| e.into_inner());
+    // Format initial frame under `inner.read()`, drop the guard, then perform network I/O.
+    let (mut last_rev, init_frame) = {
+        let g = shared.read_inner();
         let msg = json!({
             "revision": g.revision,
             "recent_rvas": g.recent_rvas,
         });
-        write!(stream, "event: update\ndata: {msg}\n\n")?;
-        stream.flush()?;
-        g.revision
+        (g.revision, format!("event: update\ndata: {msg}\n\n"))
     };
+    stream.write_all(init_frame.as_bytes())?;
+    stream.flush()?;
 
+    let mut last_write = Instant::now();
     let (lock, cv) = &shared.notifier;
     while !shared.shutdown.load(Ordering::Relaxed) {
-        let guard = match lock.lock() {
-            Ok(g) => g,
-            Err(_) => break,
+        let cur_rev = {
+            let guard = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => break,
+            };
+            // Check before waiting so a revision bump right after the initial frame is never lost.
+            if *guard != last_rev || shared.shutdown.load(Ordering::Relaxed) {
+                *guard
+            } else {
+                let (guard, _) = match cv.wait_timeout(guard, SSE_POLL_INTERVAL) {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                *guard
+            }
         };
-        let (guard, timeout_res) = match cv.wait_timeout(guard, Duration::from_secs(15)) {
-            Ok(pair) => pair,
-            Err(_) => break,
-        };
-        let cur_rev = *guard;
-        drop(guard);
         if shared.shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        if sse_peer_closed(&mut stream) {
             break;
         }
         if cur_rev != last_rev {
             last_rev = cur_rev;
-            let recent_rvas = shared
-                .inner
-                .read()
-                .map(|g| g.recent_rvas.clone())
-                .unwrap_or_default();
-            let msg = json!({
-                "revision": cur_rev,
-                "recent_rvas": recent_rvas,
-            });
-            if write!(stream, "event: update\ndata: {msg}\n\n").is_err() || stream.flush().is_err() {
+            let frame = {
+                let g = shared.read_inner();
+                let msg = json!({
+                    "revision": cur_rev,
+                    "recent_rvas": g.recent_rvas,
+                });
+                format!("event: update\ndata: {msg}\n\n")
+            };
+            if stream.write_all(frame.as_bytes()).is_err() || stream.flush().is_err() {
                 break;
             }
-        } else if timeout_res.timed_out()
-            && (stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err())
-        {
-            break;
+            last_write = Instant::now();
+        } else if last_write.elapsed() >= SSE_KEEPALIVE_INTERVAL {
+            if stream.write_all(b": keepalive\n\n").is_err() || stream.flush().is_err() {
+                break;
+            }
+            last_write = Instant::now();
         }
     }
     Ok(())
@@ -1698,28 +2331,39 @@ fn write_http_response(
     status: &str,
     content_type: &str,
     body: &[u8],
+    head_only: bool,
 ) -> io::Result<()> {
+    let csp = if content_type.starts_with("text/html") {
+        "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:\r\n"
+    } else {
+        ""
+    };
     let header = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
+         X-Frame-Options: DENY\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         {csp}\
          Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
+    if !head_only {
+        stream.write_all(body)?;
+    }
     stream.flush()
 }
 
-fn pct_decode(raw: &str) -> String {
+fn pct_decode_inner(raw: &str, plus_as_space: bool) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'+' => {
+            b'+' if plus_as_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -1739,6 +2383,14 @@ fn pct_decode(raw: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn pct_decode(raw: &str) -> String {
+    pct_decode_inner(raw, true)
+}
+
+fn pct_decode_path(raw: &str) -> String {
+    pct_decode_inner(raw, false)
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -2401,7 +3053,7 @@ mod tests {
             ..Default::default()
         };
         let (mut state, _, _) =
-            InnerState::from_sources(&LiveViewConfig::default(), Some(seed)).unwrap();
+            InnerState::from_sources(&LiveViewConfig::default(), Some(seed), false).unwrap();
         for rva in [1, 2, 3] {
             let mut named = ProgressEvent::new(rva, FinishStatus::NearMiss);
             named.name = Some("Logged::Name".to_string());
@@ -2416,5 +3068,508 @@ mod tests {
             .collect();
         let expected = [("Program::Name", 16), ("Logged::Name", 16), ("Logged::Name", 99)];
         assert_eq!(rows, expected.map(|(n, s)| (n.to_string(), s)));
+    }
+
+    fn read_sse_frame(stream: &mut TcpStream, carry: &mut String) -> String {
+        let mut buf = [0u8; 1024];
+        loop {
+            if let Some(pos) = carry.find("event: update") {
+                if let Some(end) = carry[pos..].find("\n\n") {
+                    let frame = carry[pos..pos + end + 2].to_string();
+                    *carry = carry[pos + end + 2..].to_string();
+                    return frame;
+                }
+            }
+            let n = stream.read(&mut buf).expect("read SSE stream");
+            assert!(n > 0, "SSE closed before event: update ({carry:?})");
+            carry.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+    }
+
+    #[test]
+    fn sse_closed_tabs_release_slots_promptly() {
+        let dir = temp_dir("sse_slots");
+        let srv = start_server(watch_cfg(&dir.join("p.jsonl"), None), None).unwrap();
+        let addr = srv.addr();
+
+        // Fill all 16 SSE slots simultaneously, then drop all 16 at once.
+        let mut burst = Vec::with_capacity(MAX_CONCURRENT_SSE);
+        for _ in 0..MAX_CONCURRENT_SSE {
+            let mut s = TcpStream::connect(addr).expect("connect burst SSE");
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            write!(
+                s,
+                "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n"
+            )
+            .unwrap();
+            s.flush().unwrap();
+            let mut carry = String::new();
+            let frame = read_sse_frame(&mut s, &mut carry);
+            assert!(frame.contains("event: update"));
+            burst.push(s);
+        }
+        drop(burst);
+
+        // Sequentially open & drop 4 more (total 20 > MAX_CONCURRENT_SSE), then assert #21 works in < 2s.
+        for _ in 0..4 {
+            let mut s = TcpStream::connect(addr).expect("connect sequential SSE");
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(
+                s,
+                "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n"
+            )
+            .unwrap();
+            s.flush().unwrap();
+            let mut carry = String::new();
+            let frame = read_sse_frame(&mut s, &mut carry);
+            assert!(frame.contains("event: update"));
+        }
+
+        let start = Instant::now();
+        let mut s21 = TcpStream::connect(addr).expect("connect SSE #21");
+        s21.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(
+            s21,
+            "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n"
+        )
+        .unwrap();
+        s21.flush().unwrap();
+        let mut carry = String::new();
+        let frame = read_sse_frame(&mut s21, &mut carry);
+        assert!(frame.contains("event: update"), "SSE #21 frame: {frame:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "SSE #21 took too long: {:?}",
+            start.elapsed()
+        );
+        drop(s21);
+
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn head_requests_return_empty_body_and_never_stream_sse() {
+        let dir = temp_dir("head");
+        let prog = dir.join("p.jsonl");
+        log(&prog, 0x1000, FinishStatus::ByteExact);
+        let srv = start_server(watch_cfg(&prog, None), None).unwrap();
+        let addr = srv.addr();
+
+        // HEAD /api/overview must return headers + non-zero Content-Length with 0 body bytes.
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        write!(
+            s,
+            "HEAD /api/overview HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        s.flush().unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        let (hdr, body) = raw.split_once("\r\n\r\n").expect("HTTP header separator");
+        assert!(hdr.starts_with("HTTP/1.1 200 OK"), "{hdr}");
+        let content_len: usize = hdr
+            .lines()
+            .find_map(|l| l.strip_prefix("Content-Length: "))
+            .and_then(|v| v.trim().parse().ok())
+            .expect("Content-Length header");
+        assert!(content_len > 0);
+        assert!(body.is_empty(), "HEAD body must be empty, got {body:?}");
+
+        // HEAD /api/events must close immediately with 0 body bytes and never enter SSE streaming.
+        let start = Instant::now();
+        let mut sse_head = TcpStream::connect(addr).unwrap();
+        sse_head
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            sse_head,
+            "HEAD /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        sse_head.flush().unwrap();
+        let mut sse_raw = String::new();
+        sse_head.read_to_string(&mut sse_raw).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let (sse_hdr, sse_body) = sse_raw
+            .split_once("\r\n\r\n")
+            .expect("SSE HEAD header separator");
+        assert!(sse_hdr.starts_with("HTTP/1.1 200 OK"), "{sse_hdr}");
+        assert!(sse_hdr.contains("text/event-stream"), "{sse_hdr}");
+        assert!(sse_body.is_empty(), "HEAD /api/events returned body: {sse_body:?}");
+
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_origin_pipelined_and_security_headers_enforced() {
+        let dir = temp_dir("sec_headers");
+        let srv = start_server(watch_cfg(&dir.join("p.jsonl"), None), None).unwrap();
+        let addr = srv.addr();
+        let ask = |headers: &str| {
+            raw_status(
+                addr,
+                format!("GET /api/overview HTTP/1.1\r\n{headers}\r\n").as_bytes(),
+            )
+        };
+
+        for bad in [
+            "Host: 127.0.0.1:\r\n",
+            "Host: 127.0.0.1:99999\r\n",
+            "Host: 127.0.0.1:+80\r\n",
+            "Host: [::1]:\r\n",
+            "Host: 127.0.0.1\r\nOrigin: http://evil.example\r\n",
+            "Host: 127.0.0.1\r\nOrigin: null\r\n",
+            "Host: 127.0.0.1\r\nOrigin: http://127.0.0.1@evil.example\r\n",
+            "Host: 127.0.0.1\r\nOrigin: http://127.0.0.1\r\nOrigin: http://127.0.0.1\r\n",
+        ] {
+            assert!(ask(bad).contains("403"), "{bad:?}: {}", ask(bad));
+        }
+
+        for good in [
+            "Host: 127.0.0.1\r\nOrigin: http://127.0.0.1:7842\r\n",
+            "Host: localhost\r\nOrigin: http://localhost:7842\r\n",
+        ] {
+            assert!(ask(good).contains("200"), "{good:?}: {}", ask(good));
+        }
+
+        // Pipelined bytes after the first `\r\n\r\n` must never pollute Host header validation.
+        let pipelined = raw_status(
+            addr,
+            b"GET /api/overview HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET / HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        );
+        assert!(pipelined.contains("200"), "pipelined status: {pipelined:?}");
+
+        let (html_hdr, _) = http_get(addr, "/");
+        assert!(html_hdr.contains("Content-Security-Policy:"), "{html_hdr}");
+        assert!(html_hdr.contains("X-Frame-Options: DENY"), "{html_hdr}");
+        assert!(html_hdr.contains("Referrer-Policy: no-referrer"), "{html_hdr}");
+        assert!(
+            html_hdr.contains("X-Content-Type-Options: nosniff"),
+            "{html_hdr}"
+        );
+
+        let (api_hdr, _) = http_get(addr, "/api/overview");
+        assert!(api_hdr.contains("X-Frame-Options: DENY"), "{api_hdr}");
+        assert!(api_hdr.contains("Referrer-Policy: no-referrer"), "{api_hdr}");
+        assert!(
+            api_hdr.contains("X-Content-Type-Options: nosniff"),
+            "{api_hdr}"
+        );
+        assert!(!api_hdr.contains("Content-Security-Policy:"), "{api_hdr}");
+
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_reload_highlights_only_changed_rva() {
+        let dir = temp_dir("map_diff_hl");
+        let map_path = dir.join("m.sqlite3");
+        let sha = "c".repeat(64);
+        let mut map = MapDb::init(&map_path, Some("synthetic")).unwrap();
+        for i in 0u32..30 {
+            let rva = 0x1000 + i * 0x10;
+            map.set_name(&SetNameRequest {
+                pe_sha256: sha.clone(),
+                build_label: Some("v1".to_string()),
+                image_base: 0x1_4000_0000,
+                timestamp: 1,
+                size_of_image: 0x10000,
+                rva,
+                kind: MapEntityKind::Function,
+                name: format!("Widget::Fn_{i}"),
+                signature: None,
+                confidence: MapConfidence::Confirmed,
+                agent_id: "t".to_string(),
+                batch_id: "b0".to_string(),
+                evidence_ref: "seed".to_string(),
+                force: true,
+            })
+            .unwrap();
+        }
+
+        let cfg = LiveViewConfig {
+            map: Some(map_path.clone()),
+            port: 0,
+            poll_ms: 25,
+            ..Default::default()
+        };
+        let srv = start_server(cfg, None).unwrap();
+        let addr = srv.addr();
+
+        let mut sse = TcpStream::connect(addr).unwrap();
+        sse.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(
+            sse,
+            "GET /api/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\n\r\n"
+        )
+        .unwrap();
+        sse.flush().unwrap();
+        let mut carry = String::new();
+        let _init = read_sse_frame(&mut sse, &mut carry);
+
+        // Edit only 1 of the 30 anchors (`0x1050`).
+        map.set_name(&SetNameRequest {
+            pe_sha256: sha,
+            build_label: Some("v1".to_string()),
+            image_base: 0x1_4000_0000,
+            timestamp: 1,
+            size_of_image: 0x10000,
+            rva: 0x1050,
+            kind: MapEntityKind::Function,
+            name: "Widget::EditedTarget".to_string(),
+            signature: None,
+            confidence: MapConfidence::Confirmed,
+            agent_id: "t".to_string(),
+            batch_id: "b1".to_string(),
+            evidence_ref: "edit".to_string(),
+            force: true,
+        })
+        .unwrap();
+
+        let upd = read_sse_frame(&mut sse, &mut carry);
+        let data_line = upd
+            .lines()
+            .find_map(|l| l.strip_prefix("data: "))
+            .expect("SSE data line");
+        let parsed: serde_json::Value = serde_json::from_str(data_line).unwrap();
+        assert_eq!(parsed["recent_rvas"], json!(["0x1050"]), "full frame: {upd}");
+
+        drop(sse);
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_summary_allows_large_code_byte_totals_without_va_false_positive() {
+        for total_size in [145_678_901u32, 184_321_098u32] {
+            let dir = temp_dir(&format!("large_bytes_{total_size}"));
+            let prog = dir.join("p.jsonl");
+            let mut ev1 = ProgressEvent::new(0x1000, FinishStatus::NearMiss);
+            ev1.diff_cause = Some("TESObjectREFR".to_string());
+            append_progress_event(&prog, &ev1).unwrap();
+            let mut ev2 = ProgressEvent::new(0x2000, FinishStatus::NearMiss);
+            ev2.diff_cause = Some("reg_alloc".to_string());
+            append_progress_event(&prog, &ev2).unwrap();
+
+            let seed = PeViewSeed {
+                binary_name: "big_binary.exe".to_string(),
+                image_base: 0x1_4000_0000,
+                functions: vec![CacheFunctionCatalogRow {
+                    primary_rva: 0x1000,
+                    name: None,
+                    display_name: "sub_1000".to_string(),
+                    size_bytes: total_size,
+                    insn_count: 100,
+                    is_thunk: false,
+                    has_cold_chunks: false,
+                    callers_count: 0,
+                    callees_count: 0,
+                    provenance: "pdata".to_string(),
+                    class_name: None,
+                }],
+                ..Default::default()
+            };
+
+            let srv = start_server(watch_cfg(&prog, None), Some(seed)).unwrap();
+            let (hdr, body) = http_get(srv.addr(), "/api/safe-summary");
+            assert!(
+                hdr.starts_with("HTTP/1.1 200 OK"),
+                "expected 200 OK for total_bytes={total_size}, got {hdr} / {body}"
+            );
+            let safe: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(safe["total_code_bytes"].as_u64(), Some(u64::from(total_size)));
+            assert_eq!(safe["by_cause"], json!({ "other": 1, "reg_alloc": 1 }));
+            let md = safe["markdown"].as_str().expect("markdown field");
+            assert_eq!(check_clean_room_leaks(md), Vec::<String>::new(), "{md}");
+            srv.shutdown();
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn snapshot_omits_untouched_unstarted_by_default_and_embeds_clean_safe_summary() {
+        let dir = temp_dir("snap_compact");
+        let prog = dir.join("p.jsonl");
+        let map_path = dir.join("m.sqlite3");
+        let sha = "d".repeat(64);
+        log(&prog, 0x1000, FinishStatus::ByteExact);
+
+        let mut map = MapDb::init(&map_path, Some("synthetic")).unwrap();
+        map.set_name(&SetNameRequest {
+            pe_sha256: sha.clone(),
+            build_label: Some("v1".to_string()),
+            image_base: 0x1_4000_0000,
+            timestamp: 1,
+            size_of_image: 0x8000,
+            rva: 0x1010,
+            kind: MapEntityKind::Function,
+            name: "Mapped::Unstarted".to_string(),
+            signature: None,
+            confidence: MapConfidence::Confirmed,
+            agent_id: "t".to_string(),
+            batch_id: "b1".to_string(),
+            evidence_ref: "seed".to_string(),
+            force: true,
+        })
+        .unwrap();
+
+        let functions: Vec<CacheFunctionCatalogRow> = (0u32..5)
+            .map(|i| CacheFunctionCatalogRow {
+                primary_rva: 0x1000 + i * 0x10,
+                name: None,
+                display_name: format!("sub_{:x}", 0x1000 + i * 0x10),
+                size_bytes: 32,
+                insn_count: 8,
+                is_thunk: false,
+                has_cold_chunks: false,
+                callers_count: 0,
+                callees_count: 0,
+                provenance: "pdata".to_string(),
+                class_name: None,
+            })
+            .collect();
+        let seed = PeViewSeed {
+            binary_name: "compact.dll".to_string(),
+            image_base: 0x1_4000_0000,
+            pe_sha256: Some(sha),
+            functions,
+            ..Default::default()
+        };
+
+        let mut cfg = LiveViewConfig {
+            map: Some(map_path),
+            progress: Some(prog),
+            ..Default::default()
+        };
+        let html_default = build_snapshot_html(&cfg, Some(seed.clone())).unwrap();
+        assert!(html_default.contains("OFFLINE SNAPSHOT"));
+        assert!(!html_default.contains("[LOCAL-ONLY"));
+        let (_, rest) = html_default
+            .split_once("id=\"callscope-snapshot\" type=\"application/json\">")
+            .unwrap();
+        let snap: serde_json::Value =
+            serde_json::from_str(rest.split_once("</script>").unwrap().0).unwrap();
+        assert_eq!(snap["overview"]["total_functions"], 5);
+        assert_eq!(snap["overview"]["status_counts"]["unstarted"], 4);
+        assert_eq!(snap["overview"]["map_loaded"], true);
+        assert_eq!(snap["overview"]["map_configured"], true);
+        assert_eq!(snap["functions"].as_array().unwrap().len(), 2);
+        assert_eq!(snap["omitted_unstarted"], 3);
+        let safe_md = snap["safe_summary_md"].as_str().unwrap();
+        assert!(!safe_md.is_empty());
+        assert_eq!(check_clean_room_leaks(safe_md), Vec::<String>::new());
+
+        cfg.snapshot_include_unstarted = true;
+        let html_full = build_snapshot_html(&cfg, Some(seed)).unwrap();
+        let (_, rest_full) = html_full
+            .split_once("id=\"callscope-snapshot\" type=\"application/json\">")
+            .unwrap();
+        let snap_full: serde_json::Value =
+            serde_json::from_str(rest_full.split_once("</script>").unwrap().0).unwrap();
+        assert_eq!(snap_full["functions"].as_array().unwrap().len(), 5);
+        assert_eq!(snap_full["omitted_unstarted"], 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_fails_on_corrupt_sources_and_reports_waiting_and_no_map() {
+        let dir = temp_dir("startup_errors");
+        let bad_c2 = dir.join("corrupt.json");
+        fs::write(&bad_c2, "{not valid json").unwrap();
+        assert!(
+            start_server(watch_cfg(&dir.join("p.jsonl"), Some(&bad_c2)), None).is_err(),
+            "corrupt --c2-json must fail at startup"
+        );
+
+        let bad_map = dir.join("corrupt.sqlite3");
+        fs::write(&bad_map, b"not a sqlite database").unwrap();
+        let bad_map_cfg = LiveViewConfig {
+            map: Some(bad_map),
+            port: 0,
+            ..Default::default()
+        };
+        assert!(
+            start_server(bad_map_cfg, None).is_err(),
+            "corrupt --map must fail at startup"
+        );
+
+        let pending_prog = dir.join("pending.jsonl");
+        assert!(
+            build_snapshot_html(&watch_cfg(&pending_prog, None), None).is_err(),
+            "snapshot must fail if explicit --progress does not exist"
+        );
+
+        // In live mode, a missing --progress enters waiting_for and clears once created.
+        let srv = start_server(watch_cfg(&pending_prog, None), None).unwrap();
+        let ov0 = overview_of(srv.addr());
+        assert_eq!(ov0["map_configured"], false);
+        assert_eq!(ov0["map_loaded"], false);
+        assert_eq!(ov0["waiting_for"], json!(["progress: pending.jsonl"]));
+        assert_eq!(ov0["source_errors"], json!([]));
+
+        let (_, ss_body) = http_get(srv.addr(), "/api/safe-summary");
+        let ss: serde_json::Value = serde_json::from_str(&ss_body).unwrap();
+        assert_eq!(ss["map_loaded"], false);
+        assert!(
+            ss["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("none (no map loaded)"),
+            "{ss}"
+        );
+
+        log(&pending_prog, 0x1000, FinishStatus::ByteExact);
+        wait_for(srv.addr(), "pending log created", |ov| {
+            ov["total_functions"] == 1
+                && ov["waiting_for"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+        });
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_wakes_watch_thread_without_waiting_full_poll_ms() {
+        let dir = temp_dir("fast_shutdown");
+        let mut cfg = watch_cfg(&dir.join("p.jsonl"), None);
+        cfg.poll_ms = 10_000;
+        let srv = start_server(cfg, None).unwrap();
+        let start = Instant::now();
+        srv.shutdown();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "shutdown waited too long: {:?}",
+            start.elapsed()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cause_filter_excludes_non_failure_statuses() {
+        let dir = temp_dir("cause_filter");
+        let prog = dir.join("p.jsonl");
+        let mut ev1 = ProgressEvent::new(0x1000, FinishStatus::NearMiss);
+        ev1.diff_cause = Some("reg_alloc".to_string());
+        append_progress_event(&prog, &ev1).unwrap();
+        let mut ev2 = ProgressEvent::new(0x2000, FinishStatus::Decompiled);
+        ev2.diff_cause = Some("reg_alloc".to_string());
+        append_progress_event(&prog, &ev2).unwrap();
+
+        let srv = start_server(watch_cfg(&prog, None), None).unwrap();
+        let ov = overview_of(srv.addr());
+        assert_eq!(ov["by_cause"], json!({ "reg_alloc": 1 }));
+
+        let (_, body) = http_get(srv.addr(), "/api/functions?cause=reg_alloc");
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(list["total"], 1);
+        assert_eq!(list["rows"][0]["rva"], 0x1000);
+        srv.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

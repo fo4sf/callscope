@@ -462,6 +462,7 @@ pub struct ViewArgs {
     pub poll_ms: u64,
     pub open: bool,
     pub snapshot_html: Option<PathBuf>,
+    pub snapshot_include_unstarted: bool,
 }
 
 /// Subcommands for `callscope progress`.
@@ -2719,6 +2720,7 @@ fn parse_view(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
     let mut poll_ms = 500u64;
     let mut open = false;
     let mut snapshot_html = None;
+    let mut snapshot_include_unstarted = false;
     let mut literal = false;
 
     while let Some(tok) = cur.next() {
@@ -2773,11 +2775,27 @@ fn parse_view(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
                 "--snapshot-html" => {
                     snapshot_html = Some(PathBuf::from(cur.take_value("--snapshot-html", inline)?));
                 }
+                "--snapshot-include-unstarted" => {
+                    if inline.is_some() {
+                        return Err(
+                            "`--snapshot-include-unstarted` does not accept a value".to_string()
+                        );
+                    }
+                    snapshot_include_unstarted = true;
+                }
                 _ => return Err(format!("unknown option `{tok}` for `view`")),
             }
             continue;
         }
         return Err(format!("unexpected positional argument `{tok}` for `view`"));
+    }
+
+    // Inherit a global `--map` passed before `view`, and clear `global.map` so `--pe`
+    // loading never statically bakes map names into the PE catalog as "unmapped".
+    if map.is_none() {
+        map = global.map.take();
+    } else {
+        global.map = None;
     }
 
     if db.is_none() && map.is_none() && progress.is_none() && c2_json.is_none() && pe.is_none() {
@@ -2799,6 +2817,7 @@ fn parse_view(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, S
         poll_ms,
         open,
         snapshot_html,
+        snapshot_include_unstarted,
     }))
 }
 
@@ -2841,50 +2860,46 @@ fn parse_progress(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Comman
                 continue;
             }
             match flag {
-                "--name" => name = Some(cur.take_value("--name", inline)?),
-                "--class" => class_name = Some(cur.take_value("--class", inline)?),
-                "--size" => {
+                "--name" if action == "log" => name = Some(cur.take_value("--name", inline)?),
+                "--class" if action == "log" => {
+                    class_name = Some(cur.take_value("--class", inline)?);
+                }
+                "--size" if action == "log" => {
                     let v = cur.take_value("--size", inline)?;
                     size_bytes = Some(parse_u32_auto(&v, "--size")?);
                 }
-                "--matched-bytes" => {
+                "--matched-bytes" if action == "log" => {
                     let v = cur.take_value("--matched-bytes", inline)?;
                     matched_bytes = Some(parse_u32_auto(&v, "--matched-bytes")?);
                 }
-                "--diff-bytes" => {
+                "--diff-bytes" if action == "log" => {
                     let v = cur.take_value("--diff-bytes", inline)?;
                     diff_bytes = Some(parse_u32_auto(&v, "--diff-bytes")?);
                 }
-                "--diff-insns" => {
+                "--diff-insns" if action == "log" => {
                     let v = cur.take_value("--diff-insns", inline)?;
                     diff_insns = Some(parse_u32_auto(&v, "--diff-insns")?);
                 }
-                "--cause" => cause = Some(cur.take_value("--cause", inline)?),
-                "--tool" => tool = Some(cur.take_value("--tool", inline)?),
-                "--agent" => agent = Some(cur.take_value("--agent", inline)?),
-                "--compiler" => compiler = Some(cur.take_value("--compiler", inline)?),
-                "--elapsed-ms" => {
+                "--cause" if action == "log" => cause = Some(cur.take_value("--cause", inline)?),
+                "--tool" if matches!(action.as_str(), "log" | "import-c2") => {
+                    tool = Some(cur.take_value("--tool", inline)?);
+                }
+                "--agent" if action == "log" => agent = Some(cur.take_value("--agent", inline)?),
+                "--compiler" if matches!(action.as_str(), "log" | "import-c2") => {
+                    compiler = Some(cur.take_value("--compiler", inline)?);
+                }
+                "--elapsed-ms" if action == "log" => {
                     let v = cur.take_value("--elapsed-ms", inline)?;
                     elapsed_ms = Some(
                         v.parse::<u64>()
                             .map_err(|_| format!("invalid integer `{v}` for `--elapsed-ms`"))?,
                     );
                 }
-                "--note" => note = Some(cur.take_value("--note", inline)?),
-                "--image-base" => {
+                "--note" if action == "log" => note = Some(cur.take_value("--note", inline)?),
+                "--image-base" if action == "import-c2" => {
                     let v = cur.take_value("--image-base", inline)?;
-                    let trimmed = v.trim();
-                    image_base = if let Some(h) = trimmed
-                        .strip_prefix("0x")
-                        .or_else(|| trimmed.strip_prefix("0X"))
-                    {
-                        u64::from_str_radix(h, 16)
-                            .map_err(|_| format!("invalid hex `--image-base` value `{v}`"))?
-                    } else {
-                        trimmed
-                            .parse::<u64>()
-                            .map_err(|_| format!("invalid `--image-base` value `{v}`"))?
-                    };
+                    image_base = db::parse_u64_addr(&v, true)
+                        .map_err(|_| format!("invalid hex `--image-base` value `{v}`"))?;
                 }
                 _ => return Err(format!("unknown option `{tok}` for `progress {action}`")),
             }
@@ -3234,7 +3249,7 @@ Options:
   --limit <N>                  Cap displayed rows (summary keeps full counts)"
             .to_string(),
         Some("view") => "\
-callscope view [--db <cache.sqlite3>] [--map <game.map.sqlite3>] [--progress <progress.jsonl>] [--c2-json <file.json>] [--pe <game.exe>] [--bind <ip>] [--allow-lan] [--port <N>] [--poll-ms <MS>] [--open] [--snapshot-html <out.html>]
+callscope view [--db <cache.sqlite3>] [--map <game.map.sqlite3>] [--progress <progress.jsonl>] [--c2-json <file.json>] [--pe <game.exe>] [--bind <ip>] [--allow-lan] [--port <N>] [--poll-ms <MS>] [--open] [--snapshot-html <out.html>] [--snapshot-include-unstarted]
 
 Start a local-only loopback HTTP + SSE live progress dashboard showing mapping
 confidence, decompilation completions, and whether each finished function is
@@ -3250,19 +3265,20 @@ NOTE (D-PIP-34 Tier A / local-only): Binds to 127.0.0.1 by default. Never expose
 raw RVAs or game names publicly; use the Copy Safe Summary button or /api/safe-summary.
 
 Options:
-  --db <cache.sqlite3>         Load function catalog, edges, and vtables from SQLite cache
-  --map <game.map.sqlite3>     Watch live WAL updates from a callscope.map.v1 annotation map
-  --progress <progress.jsonl>  Tail append-only callscope.progress.v1 JSONL events live
-  --c2-json <file.json>        Watch a c2scope JSON result file (x64check / lbench64 / now.json)
-  --pe <game.exe>              Load function catalog directly from a PE32+; with --db, only
-                               identifies the program so that --map uses the right names
-  --bind <ip>                  Bind address (default: 127.0.0.1)
-  --allow-lan                  Allow a --bind address that other computers can reach. The page
-                               has no password: anyone who can reach it can read everything
-  --port <N>                   Listen port (default: 7842; pass 0 for ephemeral port)
-  --poll-ms <MS>               Poll interval in milliseconds (default: 500)
-  --open                       Open the dashboard URL in the default browser
-  --snapshot-html <out.html>   Write a standalone offline HTML snapshot and exit"
+  --db <cache.sqlite3>          Load function catalog, edges, and vtables from SQLite cache
+  --map <game.map.sqlite3>      Watch live WAL updates from a callscope.map.v1 annotation map
+  --progress <progress.jsonl>   Tail append-only callscope.progress.v1 JSONL events live
+  --c2-json <file.json>         Watch a c2scope JSON result file (x64check / lbench64 / now.json)
+  --pe <game.exe>               Load function catalog directly from a PE32+; with --db, only
+                                identifies the program so that --map uses the right names
+  --bind <ip>                   Bind address (default: 127.0.0.1)
+  --allow-lan                   Allow a --bind address that other computers can reach. The page
+                                has no password: anyone who can reach it can read everything
+  --port <N>                    Listen port (default: 7842; pass 0 for ephemeral port)
+  --poll-ms <MS>                Poll interval in milliseconds (default: 500)
+  --open                        Open the dashboard URL in the default browser
+  --snapshot-html <out.html>    Write a standalone offline HTML snapshot and exit
+  --snapshot-include-unstarted  Include untouched unstarted rows in --snapshot-html (larger output)"
             .to_string(),
         Some("progress") => "\
 callscope progress <log | import-c2 | summary> [args...]
@@ -3276,6 +3292,7 @@ Subcommands:
       <rva> is always hexadecimal: 1180 and 0x1180 are the same function.
       Status `unstarted` takes back the results logged so far for that function.
   import-c2 <c2.json> --out <file.jsonl> --image-base <va> [--compiler <c2>] [--tool <t>]
+      --image-base is hexadecimal with or without 0x (e.g. 140000000 or 0x140000000).
   summary <file.jsonl> [--json]"
             .to_string(),
         _ => format!(
@@ -3763,12 +3780,40 @@ mod tests {
                     assert_eq!(v.poll_ms, 100);
                     assert!(v.open);
                     assert_eq!(v.snapshot_html, Some(PathBuf::from("snap.html")));
+                    assert!(!v.snapshot_include_unstarted);
                 }
                 other => panic!("unexpected command: {other:?}"),
             },
             other => panic!("unexpected action: {other:?}"),
         }
         assert!(parse_args(["view"]).is_err());
+
+        // Global --map placed before `view` is inherited into ViewArgs.map and cleared from global.
+        match parse_args([
+            "--map",
+            "pre.map.sqlite3",
+            "view",
+            "--pe",
+            "game.exe",
+            "--allow-lan",
+            "--snapshot-include-unstarted",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { global, command } => {
+                assert_eq!(global.map, None);
+                match *command {
+                    Command::View(v) => {
+                        assert_eq!(v.map, Some(PathBuf::from("pre.map.sqlite3")));
+                        assert!(v.allow_lan);
+                        assert!(v.snapshot_include_unstarted);
+                    }
+                    other => panic!("unexpected command: {other:?}"),
+                }
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(parse_args(["view", "--pe", "a.exe", "--snapshot-include-unstarted=1"]).is_err());
 
         match parse_args([
             "progress",
@@ -3845,6 +3890,29 @@ mod tests {
             },
             other => panic!("unexpected action: {other:?}"),
         }
+
+        // Bare hex --image-base (without 0x) parses as hex, not decimal.
+        match parse_args([
+            "progress",
+            "import-c2",
+            "lbench.json",
+            "--out",
+            "prog.jsonl",
+            "--image-base",
+            "140000000",
+        ])
+        .unwrap()
+        {
+            CliAction::Run { command, .. } => match *command {
+                Command::Progress(ProgressArgs::ImportC2 { image_base, .. }) => {
+                    assert_eq!(image_base, 0x1_4000_0000);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            },
+            other => panic!("unexpected action: {other:?}"),
+        }
+        // Flags for `log` are rejected on `summary`.
+        assert!(parse_args(["progress", "summary", "prog.jsonl", "--diff-bytes", "4"]).is_err());
 
         match parse_args([
             "dump",

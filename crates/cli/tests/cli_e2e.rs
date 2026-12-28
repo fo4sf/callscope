@@ -4187,6 +4187,25 @@ fn live_view_progress_dump_and_snapshot_e2e() {
         ]),
         "dump --mode asm --progress-log",
     );
+    let dump_log = fs::read_to_string(&prog_path).expect("dump must create progress log");
+    let dump_rows: Vec<Value> = dump_log
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid progress JSONL row"))
+        .collect();
+    assert_eq!(
+        dump_rows.len(),
+        3,
+        "expected 3 rows from dump --limit 3 --progress-log, got {}: {dump_log}",
+        dump_rows.len()
+    );
+    assert!(
+        dump_rows
+            .iter()
+            .all(|r| r["status"].as_str() == Some("decompiled")
+                && r["schema"].as_str() == Some("callscope.progress.v1")),
+        "unexpected dump progress rows: {dump_rows:?}"
+    );
 
     // 2. progress log adds explicit byte_exact, near_miss, and build_error events.
     let log_j = assert_json_ok(
@@ -4298,11 +4317,37 @@ fn live_view_progress_dump_and_snapshot_e2e() {
         "view --snapshot-html",
     );
     let html = fs::read_to_string(&snap_path).expect("read snapshot.html");
-    assert!(html.contains("LOCAL-ONLY"));
+    assert!(html.contains("OFFLINE SNAPSHOT"));
+    assert!(!html.contains("[LOCAL-ONLY"));
     assert!(html.contains("callscope-snapshot"));
     assert!(html.contains("Fixture::Alpha"));
     assert!(!html.contains("https://"));
     assert!(!html.contains("http://"));
+    let (_, after_tag) = html
+        .split_once("id=\"callscope-snapshot\" type=\"application/json\">")
+        .expect("snapshot script tag");
+    let snap_json = after_tag.split_once("</script>").expect("closing script").0;
+    let snap_val: Value = serde_json::from_str(snap_json).expect("valid snapshot JSON");
+    let safe_md = snap_val["safe_summary_md"]
+        .as_str()
+        .expect("embedded safe_summary_md");
+    assert!(!safe_md.is_empty());
+    assert_eq!(
+        check_clean_room_leaks(safe_md),
+        Vec::<String>::new(),
+        "snapshot safe_summary_md leaked: {safe_md}"
+    );
+    assert_eq!(snap_val["overview"]["map_loaded"].as_bool(), Some(true));
+    assert_eq!(snap_val["overview"]["map_configured"].as_bool(), Some(true));
+
+    // Missing progress file must fail `progress summary` with non-zero status.
+    let missing_prog = dir.join("does_not_exist.jsonl");
+    assert!(
+        !run_cli(["progress", "summary", missing_prog.to_str().unwrap()])
+            .status
+            .success(),
+        "progress summary on missing file must fail"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -4363,6 +4408,13 @@ fn live_view_server_streams_live_updates_e2e() {
     let mut reader = BufReader::new(stdout);
     let mut url_line = String::new();
     reader.read_line(&mut url_line).expect("read bound url line");
+    // Keep draining stdout so the child never hits BrokenPipe if it logs more lines.
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        while matches!(reader.read_line(&mut sink), Ok(n) if n > 0) {
+            sink.clear();
+        }
+    });
     let url = url_line
         .split_whitespace()
         .find(|t| t.starts_with("http://127.0.0.1:"))
