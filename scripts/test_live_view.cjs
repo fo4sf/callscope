@@ -15,14 +15,14 @@ const script = source.match(/const LIVE_SCRIPT: &str = r###"([\s\S]*?)"###;/);
 assert.ok(script, "expected the embedded LIVE_SCRIPT");
 const client = new vm.Script(script[1].replace(/\}\)\(\);\s*$/, [
   "globalThis.page = { state, matchesFilter, compareSnapshotRows,",
-  "  connectSSE, refreshAll, openDrawer };",
+  "  connectSSE, refreshAll, openDrawer, setFilter, renderOverview };",
   "})();",
 ].join("\n")), { filename: "live_view.rs:LIVE_SCRIPT" });
 
-function setup() {
+function setup(snapshot) {
   const nodes = new Map();
   const pending = [];
-  let stream, poll, visibilityChange;
+  let stream, poll, visibilityChange, copied;
 
   function getElementById(id) {
     if (!nodes.has(id)) {
@@ -39,7 +39,7 @@ function setup() {
   // Start hidden so each test can control the first connection and all replies.
   const document = {
     hidden: true,
-    body: { dataset: { mode: "live" } },
+    body: { dataset: { mode: snapshot ? "snapshot" : "live" } },
     getElementById,
     querySelectorAll: () => [],
     addEventListener(name, callback) {
@@ -48,6 +48,7 @@ function setup() {
   };
   const context = {
     document, URLSearchParams,
+    navigator: { clipboard: { async writeText(text) { copied = text; } } },
     window: { addEventListener() {} },
     EventSource: class {
       constructor() { stream = this; }
@@ -63,6 +64,7 @@ function setup() {
       return new Promise(resolve => pending.push({ url, resolve }));
     },
   };
+  if (snapshot) getElementById("callscope-snapshot").textContent = JSON.stringify(snapshot);
   client.runInNewContext(context);
   document.hidden = false;
 
@@ -91,6 +93,10 @@ function setup() {
 
   return {
     ...context.page, getElementById, take, reply, update, publish,
+    async copySummary() {
+      await getElementById("btn-safe-summary").onclick();
+      return copied;
+    },
     open: () => stream.onopen(),
     error: () => stream.onerror(),
     poll: () => poll(),
@@ -114,11 +120,102 @@ test("snapshot cause counts include only nonmatches and failures", () => {
   state.causeFilter = "reg_alloc";
   const statuses = [
     "near_miss", "decompiled", "failed", "unstarted", "byte_exact",
-    "build_error", "equiv_nonmatching", "in_progress", "byte_exact_asm",
+    "build_error", "equiv_nonmatching", "in_progress", "byte_exact_asm", "disassembled",
   ];
   const visible = statuses.filter(status => matchesFilter({ status, diff_cause: "reg_alloc" }));
   assert.deepEqual(visible, ["near_miss", "failed", "build_error", "equiv_nonmatching"]);
   assert.equal(matchesFilter({ status: "near_miss", diff_cause: "other" }), false);
+});
+
+function outputSnapshot() {
+  const functions = [
+    { status: "disassembled", has_disassembly: true },
+    { status: "decompiled", has_source: true },
+    { status: "byte_exact", has_source: true, has_disassembly: true, has_c_output: true },
+    { status: "near_miss", has_source: true, has_c_output: true },
+    { status: "byte_exact_asm", has_source: true },
+  ].map((row, i) => ({ ...row, rva: i + 1, rva_hex: "0x" + (i + 1), name: "Private" + i }));
+  const statuses = { disassembled: 1, decompiled: 1, byte_exact: 1, near_miss: 1, byte_exact_asm: 1 };
+  const overview = {
+    total_functions: 5, with_source: 4, with_disassembly: 2, with_c_output: 2,
+    total_bytes: 150, with_source_bytes: 140, with_disassembly_bytes: 40, with_c_output_bytes: 70,
+    status_counts: statuses,
+    status_bytes: { disassembled: 10, decompiled: 20, byte_exact: 30, near_miss: 40, byte_exact_asm: 50 },
+    classes: [{
+      class_name: "PrivateClass", total: 5, ...statuses, not_byte_exact: 1,
+      with_disassembly: 2, with_c_output: 2,
+    }],
+  };
+  return { functions, overview };
+}
+
+test("output filters retain evidence independently of the current status or byte check", async () => {
+  const page = setup(outputSnapshot());
+  const live = setup();
+  for (const [filter, expected] of [
+    ["asm_output", [1, 3]], ["c_output", [3, 4]], ["st_disassembled", [1]],
+    ["disassembled", [1]],
+    ["decompiled", [2]], ["byte_exact_any", [3, 5]], ["not_byte_exact", [4]],
+  ]) {
+    page.setFilter(filter);
+    assert.deepEqual(Array.from(page.state.functions, row => row.rva), expected, filter);
+    live.setFilter(filter);
+    const request = live.take();
+    assert.equal(new URLSearchParams(request[0].url.split("?")[1]).get("filter"), filter);
+    live.reply(1, "fresh", request);
+  }
+  await page.openDrawer("0x3");
+  assert.match(page.getElementById("drw-body").innerHTML, /ASM \+ C/);
+  await page.openDrawer("0x2");
+  assert.match(page.getElementById("drw-body").innerHTML, /Logged output<\/div><div class="v">—/);
+  assert.equal(page.take().length, 0);
+});
+
+test("output coverage overlaps, while status counts and byte matches remain exclusive", () => {
+  const page = setup(outputSnapshot());
+  const cards = () => page.getElementById("kpi-grid").innerHTML.replace(/<[^>]*>/g, "");
+  assert.match(cards(), /ASM output2/);
+  assert.match(cards(), /C output2/);
+  assert.match(cards(), /Compared3/);
+  assert.match(cards(), /Byte-Exact266.7% of compared/);
+  assert.match(page.getElementById("legend-decomp").innerHTML, /data-seg="st_disassembled"/);
+  assert.match(page.getElementById("legend-decomp").innerHTML, /Draft:/);
+  assert.match(page.getElementById("legend-decomp").innerHTML, /Byte-Exact \(asm\/goto\):/);
+  const classes = page.getElementById("tbody-classes").innerHTML;
+  const cells = Array.from(classes.matchAll(/<td class="num[^"]*">(\d+)<\/td>/g), m => Number(m[1]));
+  assert.deepEqual(cells, [5, 2, 1, 1, 1, 2, 2, 0, 0]);
+  const widths = Array.from(classes.matchAll(/width:([\d.]+)%/g), m => Number(m[1]));
+  assert.equal(widths.reduce((a, b) => a + b, 0), 100);
+  page.state.metric = "bytes";
+  page.renderOverview();
+  assert.match(cards(), /ASM output40 B/);
+  assert.match(cards(), /C output70 B/);
+  assert.match(cards(), /Compared120 B/);
+  assert.match(cards(), /Byte-Exact80 B66.7% of compared/);
+});
+
+test("snapshot summary fallback includes separate output totals without row or class names", async () => {
+  const page = setup(outputSnapshot());
+  const text = await page.copySummary();
+  assert.match(text, /With assembly output: 2 \(40 code bytes\)/);
+  assert.match(text, /With C output: 2 \(70 code bytes\)/);
+  assert.match(text, /Byte-exact: 2 \(66.7% of compared\)/);
+  assert.match(text, /Current assembly results: 1/);
+  assert.match(text, /Drafts not compared: 1/);
+  assert.doesNotMatch(text, /Private|0x/);
+});
+
+test("legacy snapshots do not invent output evidence from source or check counts", async () => {
+  const page = setup({
+    overview: { total_functions: 2, with_source: 2, status_counts: { byte_exact_asm: 1, decompiled: 1 } },
+    functions: [{ status: "byte_exact_asm" }, { status: "decompiled" }],
+  });
+  assert.match(page.getElementById("kpi-grid").innerHTML, /unavailable/);
+  assert.doesNotMatch(await page.copySummary(), /With assembly output|With C output|disassembly results/);
+  for (const filter of ["asm_output", "c_output"]) {
+    page.setFilter(filter);
+    assert.equal(page.state.functions.length, 0);
+  }
 });
 
 test("snapshot search uses the API's six fields independently and folds only ASCII", () => {

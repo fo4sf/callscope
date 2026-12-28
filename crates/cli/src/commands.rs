@@ -8280,12 +8280,17 @@ fn cmd_dump(
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             dis.notes = collect_notes(dis.primary_rva)?;
             if let Some(log) = &mut log {
-                let mut ev = ProgressEvent::new(dis.primary_rva, FinishStatus::Decompiled);
+                let status = if dis.emitted_insns > 0 {
+                    FinishStatus::Disassembled
+                } else {
+                    FinishStatus::Failed
+                };
+                let mut ev = ProgressEvent::new(dis.primary_rva, status);
                 ev.name = Some(dis.name.clone());
                 ev.size_bytes = ctx.graph.func(dis.primary_rva).map(|gf| gf.size_bytes);
                 ev.tool = Some("callscope-disasm".to_string());
                 ev.elapsed_ms = Some(elapsed_ms);
-                ev.note = Some("disassembled (asm mode)".to_string());
+                ev.note = Some(format!("emitted {} instructions (asm mode)", dis.emitted_insns));
                 log.append(&ev)?;
             }
             functions.push(dis);
@@ -8325,7 +8330,9 @@ fn cmd_dump(
         ))),
         None => None,
     };
-    if let Some(sink) = &log_sink {
+    // In both mode the worker has only completed the C half. Log one combined
+    // row once disassembly has actually run, including when the C job failed.
+    if let Some(sink) = log_sink.as_ref().filter(|_| mode == "c") {
         let sink = std::sync::Arc::clone(sink);
         let sizes: HashMap<u32, u32> = ctx
             .graph
@@ -8354,11 +8361,13 @@ fn cmd_dump(
     .map_err(map_decomp_err)?;
 
     // The decompiled output is still printed when the log could not be written, but the run fails.
-    let log_error = log_sink.as_ref().and_then(|s| s.first_error());
-    if let Some(e) = &log_error {
-        eprintln!("error: some results are missing from the progress log: {e}");
-    }
-    let finish = |output: String| CommandOutcome::with_code(output, u8::from(log_error.is_some()));
+    let finish = |output: String| {
+        let log_error = log_sink.as_ref().and_then(|s| s.first_error());
+        if let Some(e) = &log_error {
+            eprintln!("error: some results are missing from the progress log: {e}");
+        }
+        CommandOutcome::with_code(output, u8::from(log_error.is_some()))
+    };
 
     let discovered_candidates = if args.discover {
         Some(filter_discovered_functions(
@@ -8427,6 +8436,11 @@ fn cmd_dump(
         .map_err(|e: DumpError| CommandError::Message(e.to_string()))?;
         let notes = collect_notes(dis.primary_rva)?;
         dis.notes = notes.clone();
+        if let Some(sink) = &log_sink {
+            let mut ev = decomp_progress_event(&df, Some(dis.size_bytes));
+            ev.asm_output = dis.emitted_insns > 0;
+            sink.append(&ev);
+        }
         entries.push(DumpBothEntry {
             notes,
             asm: dis,
@@ -9473,9 +9487,15 @@ impl ProgressLogSink {
 /// Describe one finished decompiler job as a progress row.
 fn decomp_progress_event(df: &DecompiledFunction, size_bytes: Option<u32>) -> ProgressEvent {
     let is_icf_twin = df.deduped_from_rva.is_some();
+    let has_code = df.c_code.as_deref().is_some_and(|c| !c.trim().is_empty());
     let (status, cause, note) = match df.status {
-        DecompStatus::Ok => (FinishStatus::Decompiled, None, df.signature.clone()),
-        DecompStatus::DedupedIcf { canonical_rva } if df.c_code.is_some() => (
+        DecompStatus::Ok if has_code => (FinishStatus::Decompiled, None, df.signature.clone()),
+        DecompStatus::Ok => (
+            FinishStatus::Failed,
+            Some("decomp_error"),
+            Some("Worker returned no C output".into()),
+        ),
+        DecompStatus::DedupedIcf { canonical_rva } if has_code => (
             FinishStatus::Decompiled,
             None,
             Some(format!("ICF twin of 0x{canonical_rva:x}")),
@@ -9518,6 +9538,7 @@ fn decomp_progress_event(df: &DecompiledFunction, size_bytes: Option<u32>) -> Pr
         ),
     };
     let mut ev = ProgressEvent::new(df.primary_rva, status);
+    ev.c_output = status == FinishStatus::Decompiled;
     ev.name = Some(df.name.clone());
     ev.size_bytes = size_bytes;
     ev.diff_cause = cause.map(ToOwned::to_owned);
@@ -9845,7 +9866,17 @@ fn cmd_progress(
             );
             write_kv(
                 &mut out,
-                "Decompiled",
+                "Assembly Output",
+                format!("{} ({} bytes)", summary.with_disassembly, summary.with_disassembly_bytes),
+            );
+            write_kv(
+                &mut out,
+                "C Output",
+                format!("{} ({} bytes)", summary.with_c_output, summary.with_c_output_bytes),
+            );
+            write_kv(
+                &mut out,
+                "With Source",
                 format!("{} ({:.1}% of tracked)", summary.with_source, summary.drafted_pct),
             );
             write_kv(
@@ -9949,6 +9980,23 @@ mod tests {
         assert!(text.contains("Skipped Lines"), "{text}");
         fs::write(&path, "not a log\nat all\n").unwrap();
         assert!(run_args(&["progress", "summary", p]).is_err(), "nothing was readable");
+    }
+
+    #[test]
+    fn c_output_requires_nonempty_code_and_a_successful_worker_result() {
+        for (status, code, has_c) in [
+            (DecompStatus::Ok, Some("void f() {}"), true),
+            (DecompStatus::Ok, Some(" \n"), false),
+            (DecompStatus::Ok, None, false),
+            (DecompStatus::TimedOut, Some("partial"), false),
+            (DecompStatus::DedupedIcf { canonical_rva: 1 }, Some(" "), false),
+        ] {
+            let ev = decomp_progress_event(&finished(status, code), Some(17));
+            assert_eq!(ev.c_output, has_c);
+            assert!(!ev.asm_output);
+            assert_eq!(ev.status == FinishStatus::Failed, !has_c);
+            assert_eq!(ev.byte_match, None);
+        }
     }
 
     fn finished(status: DecompStatus, c_code: Option<&str>) -> DecompiledFunction {
