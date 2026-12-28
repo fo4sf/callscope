@@ -1077,4 +1077,136 @@ fn cache_live_catalog_and_function_detail_return_metadata_and_edges() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn cache_ingest_pe_sha256_deterministic_vtable_tiebreak_and_error_propagation() {
+    let dir = temp_dir("pe_sha_and_vtable_tiebreak");
+    let bundle_path = dir.join("bundle.json");
+    let db_path = dir.join("cache.sqlite3");
+    let expected_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    let bundle_json = serde_json::json!({
+        "schema": "callmap.v1",
+        "binary_name": "synthetic_tiebreak.dll",
+        "image_base": 0x1_4000_0000u64,
+        "pe_sha256": expected_sha.to_ascii_uppercase(),
+        "pe_summary": {},
+        "graph_summary": { "function_count": 1, "call_edge_count": 0, "indirect_call_count": 0 },
+        "rtti_summary": { "class_count": 2, "vtable_count": 2, "vcall_count": 0 },
+        "functions": [
+            {
+                "primary_rva": 0x1000,
+                "name": "SharedBase::Tick",
+                "display_name": "SharedBase::Tick",
+                "primary_end": 0x1020,
+                "chunk_count": 1,
+                "chunks": [[0x1000, 0x1020]],
+                "size_bytes": 32,
+                "insn_count": 8,
+                "is_leaf_inferred": false,
+                "is_thunk": false,
+                "has_cold_chunks": false,
+                "prolog_size": 4,
+                "stack_alloc_bytes": 0,
+                "has_ehandler": false,
+                "eh_kind": "None",
+                "callers_count": 0,
+                "callees_count": 0,
+                "provenance": "pdata"
+            }
+        ],
+        "call_edges": [],
+        "indirect_calls": [],
+        "classes": [
+            {
+                "demangled_name": "ZetaDerived",
+                "mangled_name": ".?AVZetaDerived@@",
+                "type_descriptor_rva": 0x2000,
+                "hierarchy_rva": 0x2100,
+                "attributes": 0,
+                "has_multiple_inheritance": false,
+                "has_virtual_inheritance": false,
+                "direct_bases": [],
+                "derived_classes": [],
+                "bases": [],
+                "ctors": [],
+                "dtors": [],
+                "vtable_count": 1
+            },
+            {
+                "demangled_name": "AlphaBase",
+                "mangled_name": ".?AVAlphaBase@@",
+                "type_descriptor_rva": 0x2200,
+                "hierarchy_rva": 0x2300,
+                "attributes": 0,
+                "has_multiple_inheritance": false,
+                "has_virtual_inheritance": false,
+                "direct_bases": [],
+                "derived_classes": [],
+                "bases": [],
+                "ctors": [],
+                "dtors": [],
+                "vtable_count": 1
+            }
+        ],
+        "vtables": [
+            {
+                "vtable_rva": 0x3000,
+                "class_name": "ZetaDerived",
+                "mangled_class_name": ".?AVZetaDerived@@",
+                "col_rva": 0x2400,
+                "subobject_offset": 0,
+                "cd_offset": 0,
+                "is_primary": true,
+                "slots": [
+                    {
+                        "slot_index": 0,
+                        "byte_offset": 0,
+                        "func_rva": 0x1000,
+                        "is_pure_stub": false,
+                        "resolved_target_rva": 0x1000
+                    }
+                ]
+            },
+            {
+                "vtable_rva": 0x3100,
+                "class_name": "AlphaBase",
+                "mangled_class_name": ".?AVAlphaBase@@",
+                "col_rva": 0x2500,
+                "subobject_offset": 0,
+                "cd_offset": 0,
+                "is_primary": true,
+                "slots": [
+                    {
+                        "slot_index": 0,
+                        "byte_offset": 0,
+                        "func_rva": 0x1000,
+                        "is_pure_stub": false,
+                        "resolved_target_rva": 0x1000
+                    }
+                ]
+            }
+        ],
+        "vcall_resolutions": []
+    });
+    fs::write(&bundle_path, serde_json::to_string(&bundle_json).unwrap()).unwrap();
+    ingest_bundle_json(&bundle_path, &db_path, true, None).expect("ingest cache");
+
+    let db = CacheDb::open_readonly(&db_path).expect("open readonly");
+    let cat = db.live_catalog().expect("live_catalog");
+    assert_eq!(cat.pe_sha256.as_deref(), Some(expected_sha));
+    assert_eq!(cat.functions[0].class_name.as_deref(), Some("AlphaBase"));
+
+    let detail = db.function_detail(0x1000, 10).expect("detail").expect("exists");
+    assert_eq!(detail.row.class_name.as_deref(), Some("AlphaBase"));
+
+    // Verify schema errors propagate instead of being masked as Ok(None).
+    let wrong_db = dir.join("empty.sqlite3");
+    let conn = Connection::open(&wrong_db).expect("create empty sqlite");
+    drop(conn);
+    let bad = CacheDb::open_readonly(&wrong_db).expect("open empty sqlite readonly");
+    assert!(bad.function_detail(0x1000, 10).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
 

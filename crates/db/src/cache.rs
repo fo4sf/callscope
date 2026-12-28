@@ -18,7 +18,7 @@ use rtti::{
 };
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
-use rusqlite::{params, Connection, OpenFlags, Transaction};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension as _, Transaction};
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1476,6 +1476,7 @@ struct IngestState<'tx, 'conn, 'g> {
     schema: Option<String>,
     binary_name: Option<String>,
     image_base: Option<u64>,
+    pe_sha256: Option<String>,
     declared_functions: Option<u64>,
     declared_call_edges: Option<u64>,
     declared_indirect_calls: Option<u64>,
@@ -1507,6 +1508,7 @@ impl<'tx, 'conn, 'g> IngestState<'tx, 'conn, 'g> {
             schema: None,
             binary_name: None,
             image_base: None,
+            pe_sha256: None,
             declared_functions: None,
             declared_call_edges: None,
             declared_indirect_calls: None,
@@ -2390,6 +2392,21 @@ impl<'de> Visitor<'de> for BundleStreamSeed<'_, '_, '_, '_> {
                     })?;
                     self.state.image_base = Some(base);
                 }
+                "pe_sha256" => {
+                    let val: Value = map.next_value()?;
+                    if !val.is_null() {
+                        let sha = val.as_str().ok_or_else(|| {
+                            self.state.fail(DbError::Message(
+                                "invalid callmap.v1 bundle: field `pe_sha256` must be a string"
+                                    .to_string(),
+                            ))
+                        })?;
+                        let trimmed = sha.trim();
+                        if !trimmed.is_empty() {
+                            self.state.pe_sha256 = Some(trimmed.to_ascii_lowercase());
+                        }
+                    }
+                }
                 "pe_summary" => {
                     let val: Value = map.next_value()?;
                     if !val.is_object() {
@@ -2764,6 +2781,9 @@ pub fn ingest_bundle_json(
             ("source_bundle", source_bundle.as_str()),
         ] {
             state.insert_meta(k, v)?;
+        }
+        if let Some(sha) = state.pe_sha256.clone() {
+            state.insert_meta("pe_sha256", &sha)?;
         }
 
         if !state.pending_hook_va.is_empty() {
@@ -4084,7 +4104,8 @@ impl CacheDb {
                     f.provenance,
                     (SELECT vs.class_name FROM vtable_slots vs
                      WHERE vs.resolved_target_rva = f.primary_rva
-                     ORDER BY vs.is_primary DESC, vs.subobject_offset ASC, vs.slot_index ASC
+                     ORDER BY vs.is_primary DESC, vs.subobject_offset ASC, vs.slot_index ASC,
+                              vs.class_name ASC, vs.vtable_rva ASC
                      LIMIT 1) AS class_name
              FROM functions f
              ORDER BY f.primary_rva",
@@ -4126,6 +4147,7 @@ impl CacheDb {
         edge_limit: usize,
     ) -> Result<Option<CacheFunctionDetail>, DbError> {
         let rva_i = rva as i64;
+        let lim_i = i64::try_from(edge_limit).unwrap_or(i64::MAX);
         let row_opt = self
             .conn
             .query_row(
@@ -4134,7 +4156,8 @@ impl CacheDb {
                         f.provenance,
                         (SELECT vs.class_name FROM vtable_slots vs
                          WHERE vs.resolved_target_rva = f.primary_rva
-                         ORDER BY vs.is_primary DESC, vs.subobject_offset ASC, vs.slot_index ASC
+                         ORDER BY vs.is_primary DESC, vs.subobject_offset ASC, vs.slot_index ASC,
+                                  vs.class_name ASC, vs.vtable_rva ASC
                          LIMIT 1) AS class_name
                  FROM functions f
                  WHERE f.primary_rva = ?",
@@ -4155,7 +4178,7 @@ impl CacheDb {
                     })
                 },
             )
-            .ok();
+            .optional()?;
         let Some(row) = row_opt else {
             return Ok(None);
         };
@@ -4165,11 +4188,11 @@ impl CacheDb {
              FROM call_edges e
              LEFT JOIN functions f ON f.primary_rva = e.caller_rva
              WHERE e.callee_rva = ?
-             ORDER BY e.caller_rva
+             ORDER BY e.caller_rva, e.kind
              LIMIT ?",
         )?;
         let mut callers = Vec::new();
-        let mut crows = callers_stmt.query(params![rva_i, edge_limit as i64])?;
+        let mut crows = callers_stmt.query(params![rva_i, lim_i])?;
         while let Some(r) = crows.next()? {
             let crva = r.get::<_, i64>(0)? as u32;
             callers.push(CacheEdgeBrief {
@@ -4187,11 +4210,11 @@ impl CacheDb {
              FROM call_edges e
              LEFT JOIN functions f ON f.primary_rva = e.callee_rva
              WHERE e.caller_rva = ?
-             ORDER BY e.callee_rva
+             ORDER BY e.callee_rva, e.kind
              LIMIT ?",
         )?;
         let mut callees = Vec::new();
-        let mut erows = callees_stmt.query(params![rva_i, edge_limit as i64])?;
+        let mut erows = callees_stmt.query(params![rva_i, lim_i])?;
         while let Some(r) = erows.next()? {
             let erva = r.get::<_, i64>(0)? as u32;
             callees.push(CacheEdgeBrief {

@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reloc::rosetta::{RosettaAgreement, RosettaConfidence};
 use reloc::{RelocReport, RelocStatus, RosettaReport};
-use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension as _, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -1995,17 +1995,19 @@ impl MapDb {
         Ok(ver)
     }
 
-    /// Query a cross-connection watermark `(max_claim_hist_id, max_anchor_hist_id, max_note_id, build_count)`
-    /// so freshly opened read-only polling handles reliably detect WAL updates.
-    pub fn change_watermark(&self) -> Result<(i64, i64, i64, i64), DbError> {
+    /// Query a cross-connection watermark
+    /// `(max_claim_hist_id, max_anchor_hist_id, max_note_id, build_count, active_note_count)`
+    /// so freshly opened read-only polling handles reliably detect WAL updates, including note rollbacks.
+    pub fn change_watermark(&self) -> Result<(i64, i64, i64, i64, i64), DbError> {
         let wm = self.conn.query_row(
             "SELECT \
                (SELECT COALESCE(MAX(id), 0) FROM claim_history), \
                (SELECT COALESCE(MAX(id), 0) FROM anchor_history), \
                (SELECT COALESCE(MAX(note_id), 0) FROM notes), \
-               (SELECT COUNT(*) FROM builds)",
+               (SELECT COUNT(*) FROM builds), \
+               (SELECT COUNT(*) FROM notes WHERE status = 'active')",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )?;
         Ok(wm)
     }
@@ -2020,7 +2022,7 @@ impl MapDb {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Look up an entity detail by `(build_id, rva)` anchor, returning `None` if absent.
+    /// Look up an active entity detail by `(build_id, rva)` anchor, returning `None` if absent.
     pub fn show_by_build_anchor(
         &self,
         build_id: &str,
@@ -2029,11 +2031,11 @@ impl MapDb {
         let entity_id: Option<i64> = self
             .conn
             .query_row(
-                "SELECT entity_id FROM build_anchors WHERE build_id = ? AND rva = ?",
+                "SELECT entity_id FROM build_anchors WHERE build_id = ? AND rva = ? AND status = 'active'",
                 params![build_id, rva as i64],
                 |r| r.get(0),
             )
-            .ok();
+            .optional()?;
         match entity_id {
             Some(eid) => Ok(Some(self.show_entity(eid)?)),
             None => Ok(None),
@@ -2049,6 +2051,9 @@ impl MapDb {
         pe_sha256: Option<&str>,
         recent_limit: usize,
     ) -> Result<Option<MapLiveSnapshot>, DbError> {
+        // Hold a single deferred read transaction across all queries for WAL snapshot isolation.
+        let _read_tx = ReadTxGuard::begin(&self.conn)?;
+
         let build_opt = if let Some(sha_raw) = pe_sha256 {
             let sha = normalize_sha(sha_raw)?;
             self.conn
@@ -2064,7 +2069,7 @@ impl MapDb {
                         ))
                     },
                 )
-                .ok()
+                .optional()?
         } else {
             self.conn
                 .query_row(
@@ -2079,7 +2084,7 @@ impl MapDb {
                         ))
                     },
                 )
-                .ok()
+                .optional()?
         };
 
         let Some((build_id, build_label, build_sha, image_base)) = build_opt else {
@@ -2127,6 +2132,22 @@ impl MapDb {
             anchors,
             recent_claims,
         }))
+    }
+}
+
+/// RAII guard for a SQLite `BEGIN DEFERRED` read snapshot on a shared `&Connection`.
+struct ReadTxGuard<'a>(&'a Connection);
+
+impl<'a> ReadTxGuard<'a> {
+    fn begin(conn: &'a Connection) -> Result<Self, DbError> {
+        conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for ReadTxGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.execute_batch("ROLLBACK");
     }
 }
 

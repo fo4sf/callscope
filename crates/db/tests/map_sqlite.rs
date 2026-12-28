@@ -1122,3 +1122,74 @@ fn map_live_snapshot_lists_functions_only() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn map_change_watermark_detects_note_only_rollback_and_errors_propagate() {
+    let dir = temp_dir("watermark_note_rollback");
+    let map_path = dir.join("wm.map.sqlite3");
+    let sha = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    let mut writer = MapDb::init(&map_path, Some("synthetic")).expect("init map");
+    let build = writer
+        .register_build("build-1", sha, 0x1_4000_0000, 1, 0x10_000)
+        .expect("register build");
+
+    writer
+        .set_name(&SetNameRequest {
+            pe_sha256: sha.to_string(),
+            build_label: Some("build-1".to_string()),
+            image_base: 0x1_4000_0000,
+            timestamp: 1,
+            size_of_image: 0x10_000,
+            rva: 0x1000,
+            kind: MapEntityKind::Function,
+            name: "Actor::Tick".to_string(),
+            signature: None,
+            confidence: MapConfidence::Confirmed,
+            agent_id: "tester".to_string(),
+            batch_id: "b1".to_string(),
+            evidence_ref: "synthetic".to_string(),
+            force: false,
+        })
+        .expect("set_name");
+    writer
+        .add_note(&AddNoteRequest {
+            entity_id: None,
+            pe_sha256: Some(sha.to_string()),
+            build_label: Some("build-1".to_string()),
+            image_base: 0x1_4000_0000,
+            timestamp: 1,
+            size_of_image: 0x10_000,
+            rva: Some(0x1000),
+            kind: MapEntityKind::Function,
+            body: "temporary note".to_string(),
+            confidence: MapConfidence::Confirmed,
+            agent_id: "tester".to_string(),
+            batch_id: "b2_note_only".to_string(),
+            evidence_ref: "synthetic".to_string(),
+        })
+        .expect("add_note");
+
+    let reader = MapDb::open_readonly(&map_path).expect("open readonly");
+    let wm1 = reader.change_watermark().expect("wm1");
+    assert_eq!(wm1.4, 1, "expected 1 active note before rollback");
+
+    let rb = writer
+        .rollback_batch("b2_note_only", "tester")
+        .expect("rollback note-only batch");
+    assert_eq!(rb.notes_retracted, 1);
+
+    let wm2 = reader.change_watermark().expect("wm2");
+    assert_eq!(wm2.4, 0, "expected 0 active notes after rollback");
+    assert_ne!(wm1, wm2, "note-only rollback must change change_watermark()");
+
+    // Verify SQLite schema errors propagate instead of being masked as Ok(None).
+    let wrong_db_path = dir.join("empty.sqlite3");
+    let conn = rusqlite::Connection::open(&wrong_db_path).expect("create empty sqlite");
+    drop(conn);
+    let bad_map = MapDb::open_readonly(&wrong_db_path).expect("open empty sqlite readonly");
+    assert!(bad_map.live_snapshot(None, 10).is_err());
+    assert!(bad_map.show_by_build_anchor(&build.build_id, 0x1000).is_err());
+
+    let _ = fs::remove_dir_all(&dir);
+}

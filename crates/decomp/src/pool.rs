@@ -642,12 +642,11 @@ impl DecompPool {
             .lock()
             .map_err(|_| DecompError::Message("worker result mutex poisoned".to_string()))?;
         let mut ordered = Vec::with_capacity(resolved_primaries.len());
-        let mut emitted_canonicals = HashSet::new();
         for (i, &primary) in resolved_primaries.iter().enumerate() {
             let canonical = canonical_for_pos[i];
             let Some(base) = map_guard.get(&canonical) else {
                 summary.errors += 1;
-                ordered.push(DecompiledFunction {
+                let missing = DecompiledFunction {
                     primary_rva: primary,
                     primary_rva_hex: format!("0x{primary:x}"),
                     va: pe.rva_to_va(primary),
@@ -667,11 +666,16 @@ impl DecompPool {
                     deduped_from_rva: None,
                     worker_pid: None,
                     error: Some("missing worker result".to_string()),
-                });
+                };
+                if let Some(cb) = &cfg.on_function_done {
+                    cb(&missing);
+                }
+                ordered.push(missing);
                 continue;
             };
 
-            if primary == canonical && emitted_canonicals.insert(canonical) {
+            if primary == canonical {
+                // Canonical function (or duplicate of it in target_rvas): never self-dedup.
                 match base.status {
                     DecompStatus::Ok => summary.succeeded += 1,
                     DecompStatus::TimedOut => summary.timed_out += 1,
@@ -680,7 +684,7 @@ impl DecompPool {
                     DecompStatus::DedupedIcf { .. } => summary.deduped_icf += 1,
                 }
                 ordered.push(base.clone());
-            } else {
+            } else if base.status == DecompStatus::Ok {
                 summary.deduped_icf += 1;
                 let mut cloned = base.clone();
                 cloned.primary_rva = primary;
@@ -696,6 +700,40 @@ impl DecompPool {
                 };
                 cloned.deduped_from_rva = Some(canonical);
                 cloned.elapsed_ms = 0;
+                if let Some(cb) = &cfg.on_function_done {
+                    cb(&cloned);
+                }
+                ordered.push(cloned);
+            } else {
+                // Canonical function failed: propagate its failure status instead of falsely
+                // reporting the ICF twin as a successful ICF deduplication.
+                match base.status {
+                    DecompStatus::TimedOut => summary.timed_out += 1,
+                    DecompStatus::Crashed => summary.crashed += 1,
+                    DecompStatus::Error | DecompStatus::Ok | DecompStatus::DedupedIcf { .. } => {
+                        summary.errors += 1;
+                    }
+                }
+                let mut cloned = base.clone();
+                cloned.primary_rva = primary;
+                cloned.primary_rva_hex = format!("0x{primary:x}");
+                cloned.va = pe.rva_to_va(primary);
+                cloned.va_hex = format!("0x{:x}", cloned.va);
+                cloned.name = names_by_rva
+                    .get(&primary)
+                    .cloned()
+                    .unwrap_or_else(|| format!("sub_{primary:x}"));
+                cloned.status = base.status.clone();
+                cloned.c_code = None;
+                cloned.deduped_from_rva = Some(canonical);
+                cloned.elapsed_ms = 0;
+                let base_err = base
+                    .error
+                    .as_deref()
+                    .unwrap_or("canonical function failed");
+                cloned.error = Some(format!(
+                    "ICF twin of canonical 0x{canonical:x} which failed: {base_err}"
+                ));
                 if let Some(cb) = &cfg.on_function_done {
                     cb(&cloned);
                 }

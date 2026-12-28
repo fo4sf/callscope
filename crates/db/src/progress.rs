@@ -271,6 +271,12 @@ pub struct ProgressEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pe_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compiler_flags: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     #[serde(default = "now_utc_iso")]
     pub timestamp_utc: String,
@@ -299,6 +305,9 @@ impl ProgressEvent {
             agent: None,
             compiler: None,
             elapsed_ms: None,
+            pe_sha256: None,
+            compiler_flags: None,
+            source_fingerprint: None,
             note: None,
             timestamp_utc: now_utc_iso(),
         }
@@ -310,13 +319,29 @@ impl ProgressEvent {
             self.schema = PROGRESS_SCHEMA_V1.to_string();
         }
         self.rva_hex = format!("0x{:x}", self.rva);
+        self.name = self.name.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self.class_name = self.class_name.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
         // The status is the only source of truth, so a row can never contradict itself.
         self.byte_match = self.status.byte_match();
         if self.timestamp_utc.trim().is_empty() {
             self.timestamp_utc = now_utc_iso();
         }
         if self.matched_bytes.is_none() {
-            if let Some(sz) = self.size_bytes {
+            if let Some(sz) = self.size_bytes.filter(|&sz| sz > 0) {
                 if self.status.is_byte_exact() {
                     self.matched_bytes = Some(sz);
                 } else if let Some(db) = self.diff_bytes {
@@ -326,6 +351,35 @@ impl ProgressEvent {
         }
         self
     }
+}
+
+/// Reject UTF-16 BOMs with a clear error, strip any leading UTF-8 BOM, and validate UTF-8.
+pub fn decode_utf8_no_bom(bytes: &[u8]) -> Result<&str, DbError> {
+    check_utf16_bom(bytes)?;
+    let rest = strip_utf8_bom_bytes(bytes);
+    std::str::from_utf8(rest).map_err(|e| DbError::Message(format!("file is not valid UTF-8: {e}")))
+}
+
+fn check_utf16_bom(bytes: &[u8]) -> Result<(), DbError> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        return Err(DbError::Message(
+            "file starts with a UTF-16LE BOM (FF FE); please convert it to UTF-8".to_string(),
+        ));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        return Err(DbError::Message(
+            "file starts with a UTF-16BE BOM (FE FF); please convert it to UTF-8".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
+fn strip_utf8_bom_str(text: &str) -> &str {
+    text.strip_prefix('\u{FEFF}').unwrap_or(text)
 }
 
 /// A progress log that is open for appending.
@@ -372,13 +426,55 @@ impl ProgressLogWriter {
     /// Append one normalized row and flush it.
     ///
     /// If the last line was left without a newline, the new row starts on its own line.
-    /// Everything goes out in one write, so that parallel writers cannot split each other's rows.
     pub fn append(&mut self, event: &ProgressEvent) -> Result<(), DbError> {
         let row = serde_json::to_string(&event.clone().normalize())?;
         self.write_row(&row).map_err(|source| DbError::Io {
             path: self.path.clone(),
             source,
         })
+    }
+
+    /// Append a batch of normalized rows with one mid-line check, chunked writes, and one flush.
+    pub fn write_batch(&mut self, events: &[ProgressEvent]) -> Result<usize, DbError> {
+        if events.is_empty() {
+            return Ok(0);
+        }
+        const FLUSH_CHUNK_BYTES: usize = 64 * 1024;
+        let needs_leading_nl = self.ends_mid_line().map_err(|source| DbError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        let mut buf = String::with_capacity(events.len().min(512) * 160);
+        if needs_leading_nl {
+            buf.push('\n');
+        }
+        for ev in events {
+            let row = serde_json::to_string(&ev.clone().normalize())?;
+            buf.push_str(&row);
+            buf.push('\n');
+            if buf.len() >= FLUSH_CHUNK_BYTES {
+                self.file
+                    .write_all(buf.as_bytes())
+                    .map_err(|source| DbError::Io {
+                        path: self.path.clone(),
+                        source,
+                    })?;
+                buf.clear();
+            }
+        }
+        if !buf.is_empty() {
+            self.file
+                .write_all(buf.as_bytes())
+                .map_err(|source| DbError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+        }
+        self.file.flush().map_err(|source| DbError::Io {
+            path: self.path.clone(),
+            source,
+        })?;
+        Ok(events.len())
     }
 
     fn write_row(&mut self, row: &str) -> io::Result<()> {
@@ -404,14 +500,15 @@ pub fn append_progress_event(path: &Path, event: &ProgressEvent) -> Result<(), D
     ProgressLogWriter::open(path)?.append(event)
 }
 
-/// Parse JSONL events, ignoring blank lines and comment lines (`#`).
+/// Parse JSONL events, ignoring blank lines, comment lines (`#`), and leading UTF-8 BOMs.
 ///
 /// Returns the events and the number of unreadable lines that were skipped.
 pub fn parse_progress_jsonl(text: &str) -> (Vec<ProgressEvent>, usize) {
     let mut events = Vec::new();
     let mut skipped = 0usize;
+    let text = strip_utf8_bom_str(text);
     for raw in text.lines() {
-        let trimmed = raw.trim();
+        let trimmed = strip_utf8_bom_str(raw).trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -432,17 +529,45 @@ pub fn read_all_progress_events(path: &Path) -> Result<(Vec<ProgressEvent>, usiz
         path: path.to_path_buf(),
         source,
     })?;
-    Ok(parse_progress_jsonl(&String::from_utf8_lossy(&bytes)))
+    check_utf16_bom(&bytes)?;
+    let bytes = strip_utf8_bom_bytes(&bytes);
+    Ok(parse_progress_jsonl(&String::from_utf8_lossy(bytes)))
+}
+
+const TAILER_ANCHOR_BYTES: usize = 256;
+const TAILER_MAX_POLL_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_bounded_chunk(file: &mut File, max_bytes: usize) -> io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            let mut probe = [0u8; 1];
+            let n = file.read(&mut probe)?;
+            return Ok((buf, n == 0));
+        }
+        let to_read = remaining.min(chunk.len());
+        let n = file.read(&mut chunk[..to_read])?;
+        if n == 0 {
+            return Ok((buf, true));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
 }
 
 /// Incremental JSONL tailer that re-opens and closes the file on each poll for Windows safety.
 ///
-/// Leaves any trailing incomplete line (without `\n`) buffered in the file until the writer
-/// completes it, and resets automatically if the file is truncated or replaced with a smaller file.
+/// Leaves any trailing partial line (without `\n` and not yet valid JSON) buffered in the file
+/// until the writer completes it, accepts a complete valid trailing JSON line at EOF without `\n`,
+/// strips UTF-8 BOMs (and errors clearly on UTF-16 BOMs), and detects truncation as well as
+/// equal-size or larger file replacements via prefix and tail anchor bytes.
 #[derive(Debug, Clone)]
 pub struct ProgressTailer {
     path: PathBuf,
     offset: u64,
+    prefix: Vec<u8>,
+    tail_anchor: Vec<u8>,
 }
 
 impl ProgressTailer {
@@ -450,6 +575,8 @@ impl ProgressTailer {
         Self {
             path: path.into(),
             offset: 0,
+            prefix: Vec::new(),
+            tail_anchor: Vec::new(),
         }
     }
 
@@ -461,13 +588,91 @@ impl ProgressTailer {
         self.offset
     }
 
+    fn reset_state(&mut self) {
+        self.offset = 0;
+        self.prefix.clear();
+        self.tail_anchor.clear();
+    }
+
+    fn anchors_match(&self, file: &mut File) -> Result<bool, DbError> {
+        if !self.prefix.is_empty() {
+            let mut cur_prefix = vec![0u8; self.prefix.len()];
+            file.seek(SeekFrom::Start(0)).map_err(|source| DbError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+            match file.read_exact(&mut cur_prefix) {
+                Ok(()) => {
+                    if cur_prefix != self.prefix {
+                        return Ok(false);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                Err(source) => {
+                    return Err(DbError::Io {
+                        path: self.path.clone(),
+                        source,
+                    });
+                }
+            }
+        }
+        if !self.tail_anchor.is_empty() {
+            let anchor_start = self.offset.saturating_sub(self.tail_anchor.len() as u64);
+            let mut cur_tail = vec![0u8; self.tail_anchor.len()];
+            file.seek(SeekFrom::Start(anchor_start))
+                .map_err(|source| DbError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+            match file.read_exact(&mut cur_tail) {
+                Ok(()) => {
+                    if cur_tail != self.tail_anchor {
+                        return Ok(false);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(false),
+                Err(source) => {
+                    return Err(DbError::Io {
+                        path: self.path.clone(),
+                        source,
+                    });
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn record_consumed(&mut self, data: &[u8], start: u64, was_reset: bool) {
+        if was_reset {
+            self.prefix.clear();
+            self.tail_anchor.clear();
+        }
+        let need_prefix = TAILER_ANCHOR_BYTES.saturating_sub(self.prefix.len());
+        if need_prefix > 0 {
+            let take = need_prefix.min(data.len());
+            self.prefix.extend_from_slice(&data[..take]);
+        }
+        if data.len() >= TAILER_ANCHOR_BYTES {
+            self.tail_anchor.clear();
+            self.tail_anchor
+                .extend_from_slice(&data[data.len() - TAILER_ANCHOR_BYTES..]);
+        } else {
+            self.tail_anchor.extend_from_slice(data);
+            if self.tail_anchor.len() > TAILER_ANCHOR_BYTES {
+                let excess = self.tail_anchor.len() - TAILER_ANCHOR_BYTES;
+                self.tail_anchor.drain(..excess);
+            }
+        }
+        self.offset = start.saturating_add(data.len() as u64);
+    }
+
     /// Poll for newly appended complete JSONL lines. Returns `(events, was_reset)`.
     pub fn poll(&mut self) -> Result<(Vec<ProgressEvent>, bool), DbError> {
-        let meta = match fs::metadata(&self.path) {
-            Ok(m) => m,
+        let mut file = match File::open(&self.path) {
+            Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let was_reset = self.offset > 0;
-                self.offset = 0;
+                self.reset_state();
                 return Ok((Vec::new(), was_reset));
             }
             Err(source) => {
@@ -480,46 +685,90 @@ impl ProgressTailer {
 
         // `self.offset` changes only after a successful read: a reset that is reported as an error
         // (the file is locked by its writer) must be seen again on the next poll.
-        let len = meta.len();
-        let was_reset = len < self.offset;
+        let len = file
+            .metadata()
+            .map_err(|source| DbError::Io {
+                path: self.path.clone(),
+                source,
+            })?
+            .len();
+
+        let mut was_reset = len < self.offset;
+        if !was_reset && self.offset > 0 && !self.anchors_match(&mut file)? {
+            was_reset = true;
+        }
         let start = if was_reset { 0 } else { self.offset };
         if len == start {
-            self.offset = start;
+            if was_reset {
+                self.reset_state();
+            }
             return Ok((Vec::new(), was_reset));
         }
 
-        let mut file = File::open(&self.path).map_err(|source| DbError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
         file.seek(SeekFrom::Start(start))
             .map_err(|source| DbError::Io {
                 path: self.path.clone(),
                 source,
             })?;
-        let mut buf = Vec::new();
-        file.read_to_end(&mut buf).map_err(|source| DbError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
+        let (buf, hit_eof) =
+            read_bounded_chunk(&mut file, TAILER_MAX_POLL_BYTES).map_err(|source| DbError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
         drop(file);
 
-        let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') else {
-            // Trailing line is not yet terminated by '\n'; wait for next poll.
-            self.offset = start;
+        if start == 0 {
+            check_utf16_bom(&buf)?;
+        }
+
+        let last_nl = buf.iter().rposition(|&b| b == b'\n');
+        let mut events = Vec::new();
+        let mut consumed = 0usize;
+
+        if let Some(nl_idx) = last_nl {
+            let complete = &buf[..=nl_idx];
+            let text = String::from_utf8_lossy(complete);
+            // Malformed lines are skipped during live tailing instead of killing the viewer.
+            let (parsed, _skipped) = parse_progress_jsonl(&text);
+            events.extend(parsed);
+            consumed = nl_idx + 1;
+        } else if !hit_eof {
+            return Err(DbError::Message(format!(
+                "progress JSONL line exceeds maximum single-poll size ({TAILER_MAX_POLL_BYTES} bytes)"
+            )));
+        }
+
+        if hit_eof && consumed < buf.len() {
+            let trailing = &buf[consumed..];
+            let trailing_text = String::from_utf8_lossy(trailing);
+            let trimmed = strip_utf8_bom_str(&trailing_text).trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                if let Ok(ev) = serde_json::from_str::<ProgressEvent>(trimmed) {
+                    events.push(ev.normalize());
+                    consumed = buf.len();
+                }
+            }
+        }
+
+        if consumed == 0 {
+            if was_reset {
+                self.reset_state();
+            }
             return Ok((Vec::new(), was_reset));
-        };
-        let complete = &buf[..=last_nl];
-        let text = String::from_utf8_lossy(complete);
-        // Malformed lines are skipped during live tailing instead of killing the viewer.
-        let (events, _skipped) = parse_progress_jsonl(&text);
-        self.offset = start.saturating_add(complete.len() as u64);
+        }
+
+        self.record_consumed(&buf[..consumed], start, was_reset);
         Ok((events, was_reset))
     }
 }
 
 /// Normalize a VA or RVA from `c2scope` JSON output using `image_base`.
 fn va_to_rva(va_or_rva: u64, image_base: u64) -> Result<u32, DbError> {
+    if image_base == 0 && va_or_rva > u64::from(u32::MAX) {
+        return Err(DbError::Message(format!(
+            "address 0x{va_or_rva:x} is a 64-bit VA but image_base is unknown (0); pass --image-base or provide --db/--pe"
+        )));
+    }
     let rva_u64 = if image_base > 0 && va_or_rva >= image_base {
         va_or_rva - image_base
     } else {
@@ -553,49 +802,158 @@ fn json_addr(val: &Value, default_hex: bool) -> Result<u64, DbError> {
     }
 }
 
-fn infer_cause(why: Option<&str>, status: FinishStatus) -> Option<String> {
-    if let Some(w) = why {
-        let low = w.to_ascii_lowercase();
-        if low.contains("warning") || low.contains("compile") || low.contains("syntax") || low.contains("error c") {
-            return Some("build_error".to_string());
-        }
-        if low.contains("sched") || low.contains("order") {
-            return Some("scheduling".to_string());
-        }
-        if low.contains("reg") || low.contains("xmm") || low.contains("spill") {
-            return Some("reg_alloc".to_string());
-        }
-        if low.contains("stack") || low.contains("frame") || low.contains("slot") {
-            return Some("stack_frame".to_string());
-        }
-        if low.contains("inline") {
-            return Some("inlining".to_string());
-        }
-        if low.contains("switch") || low.contains("jump table") {
-            return Some("switch_table".to_string());
-        }
-        if low.contains("bytes differ") || low.contains("differing") {
-            return Some("codegen_diff".to_string());
-        }
-        if low.contains("unsupported") || low.contains("refused") {
-            return Some("unsupported_op".to_string());
-        }
-        if low.contains("timeout") || low.contains("timed out") {
-            return Some("timeout".to_string());
-        }
-        if let Some((prefix, _)) = w.split_once(':') {
-            let p = prefix.trim();
-            if !p.is_empty() && p.len() <= 32 {
-                return Some(p.to_ascii_lowercase().replace(' ', "_"));
-            }
-        }
+fn has_word(haystack: &str, word: &str) -> bool {
+    let h = haystack.as_bytes();
+    let w = word.as_bytes();
+    if w.is_empty() || h.len() < w.len() {
+        return false;
     }
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find(word) {
+        let start = pos + rel;
+        let end = start + w.len();
+        let left_ok = start == 0 || !h[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == h.len() || !h[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+fn has_prefixed_digits(haystack: &str, prefix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let p = prefix.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find(prefix) {
+        let start = pos + rel;
+        let end = start + p.len();
+        let left_ok = start == 0 || !h[start - 1].is_ascii_alphanumeric();
+        let right_digit = end < h.len() && h[end].is_ascii_digit();
+        if left_ok && right_digit {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+fn has_compiler_error_pattern(low: &str) -> bool {
+    has_prefixed_digits(low, "error c")
+        || has_prefixed_digits(low, "lnk")
+        || low.contains("fatal error")
+        || low.contains("unresolved external")
+        || low.contains("syntax error")
+        || low.contains("compile error")
+        || low.contains("build error")
+        || low.contains("does not build")
+        || has_word(low, "nocompile")
+}
+
+/// Classify diagnostic text into a closed, clean-room-safe canonical cause word.
+///
+/// Never reflects arbitrary raw input text (file paths, drive letters, symbol names, or VAs).
+pub fn infer_cause_for_status(status: FinishStatus, text: &str) -> Option<&'static str> {
+    if matches!(
+        status,
+        FinishStatus::ByteExact
+            | FinishStatus::ByteExactAsm
+            | FinishStatus::Decompiled
+            | FinishStatus::InProgress
+            | FinishStatus::Unstarted
+    ) {
+        return None;
+    }
+
+    let low = text.to_ascii_lowercase();
+    if has_word(&low, "timeout") || low.contains("timed out") || has_word(&low, "timed_out") {
+        return Some("timeout");
+    }
+    if has_word(&low, "crash")
+        || has_word(&low, "crashed")
+        || has_word(&low, "segfault")
+        || low.contains("access violation")
+    {
+        return Some("crashed");
+    }
+    if status == FinishStatus::BuildError || has_compiler_error_pattern(&low) {
+        return Some("build_error");
+    }
+    if has_word(&low, "sched")
+        || has_word(&low, "schedule")
+        || has_word(&low, "scheduled")
+        || has_word(&low, "scheduling")
+        || has_word(&low, "order")
+        || has_word(&low, "ordering")
+        || has_word(&low, "reorder")
+        || has_word(&low, "reordered")
+        || has_word(&low, "reordering")
+    {
+        return Some("scheduling");
+    }
+    if has_word(&low, "reg")
+        || has_word(&low, "regs")
+        || has_word(&low, "register")
+        || has_word(&low, "registers")
+        || has_word(&low, "regalloc")
+        || has_word(&low, "reg_alloc")
+        || has_word(&low, "xmm")
+        || has_word(&low, "spill")
+        || has_word(&low, "spills")
+        || has_word(&low, "spilled")
+        || has_word(&low, "spilling")
+    {
+        return Some("reg_alloc");
+    }
+    if has_word(&low, "stack")
+        || low.contains("stack frame")
+        || low.contains("stack_frame")
+        || low.contains("stack slot")
+        || low.contains("frame pointer")
+        || has_word(&low, "prolog")
+        || has_word(&low, "prologue")
+        || has_word(&low, "epilog")
+        || has_word(&low, "epilogue")
+    {
+        return Some("stack_frame");
+    }
+    if has_word(&low, "inline") || has_word(&low, "inlined") || has_word(&low, "inlining") {
+        return Some("inlining");
+    }
+    if has_word(&low, "switch")
+        || low.contains("jump table")
+        || low.contains("jump_table")
+        || has_word(&low, "jmptable")
+    {
+        return Some("switch_table");
+    }
+    if has_word(&low, "unsupported") || has_word(&low, "refused") {
+        return Some("unsupported_op");
+    }
+    if low.contains("bytes differ")
+        || has_word(&low, "differing")
+        || has_word(&low, "codegen")
+    {
+        return Some("codegen_diff");
+    }
+
     match status {
-        FinishStatus::BuildError => Some("build_error".to_string()),
-        FinishStatus::Failed => Some("failed".to_string()),
-        FinishStatus::NearMiss => Some("codegen_diff".to_string()),
+        FinishStatus::Failed => Some("failed"),
+        FinishStatus::NearMiss => Some("codegen_diff"),
         _ => None,
     }
+}
+
+fn infer_cause(why: Option<&str>, status: FinishStatus) -> Option<String> {
+    infer_cause_for_status(status, why.unwrap_or("")).map(ToOwned::to_owned)
+}
+
+fn has_c2_status_field(obj: &serde_json::Map<String, Value>) -> bool {
+    obj.contains_key("status")
+        || obj.contains_key("cpp")
+        || obj.contains_key("stage")
+        || obj.contains_key("verdict")
 }
 
 fn build_c2_row_event(
@@ -604,36 +962,45 @@ fn build_c2_row_event(
     image_base: u64,
     default_compiler: Option<&str>,
     default_tool: Option<&str>,
-) -> Result<ProgressEvent, DbError> {
+) -> Result<Option<ProgressEvent>, DbError> {
     let rva = va_to_rva(addr, image_base)?;
     let verdict_raw = json_str(obj.get("verdict"));
-    let status = if let Some(cpp) = json_str(obj.get("cpp")) {
+    let verdict_agrees = verdict_raw
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("agrees"));
+    let status_opt = if let Some(cpp) = json_str(obj.get("cpp")) {
         match cpp.to_ascii_uppercase().as_str() {
-            "MATCH" => FinishStatus::ByteExact,
-            "MATCH-ASM" => FinishStatus::ByteExactAsm,
-            "DIFF" => {
-                if verdict_raw
-                    .as_deref()
-                    .is_some_and(|v| v.eq_ignore_ascii_case("agrees"))
-                {
-                    FinishStatus::EquivNonmatching
-                } else {
-                    FinishStatus::NearMiss
-                }
-            }
-            "NOCOMPILE" => FinishStatus::BuildError,
-            _ => FinishStatus::parse(&cpp).unwrap_or(FinishStatus::Failed),
+            "MATCH" => Some(FinishStatus::ByteExact),
+            "MATCH-ASM" => Some(FinishStatus::ByteExactAsm),
+            "DIFF" => Some(if verdict_agrees {
+                FinishStatus::EquivNonmatching
+            } else {
+                FinishStatus::NearMiss
+            }),
+            "NOCOMPILE" => Some(FinishStatus::BuildError),
+            _ => FinishStatus::parse(&cpp).ok(),
         }
     } else if let Some(st) = json_str(obj.get("status")) {
-        FinishStatus::parse(&st)?
+        match FinishStatus::parse(&st).ok() {
+            Some(FinishStatus::NearMiss) if verdict_agrees => {
+                Some(FinishStatus::EquivNonmatching)
+            }
+            other => other,
+        }
     } else if let Some(stage) = json_str(obj.get("stage")) {
-        FinishStatus::parse(&stage)?
+        FinishStatus::parse(&stage).ok()
     } else if let Some(verdict) = verdict_raw {
-        FinishStatus::parse(&verdict)?
+        if verdict.eq_ignore_ascii_case("agrees") {
+            Some(FinishStatus::Decompiled)
+        } else {
+            FinishStatus::parse(&verdict).ok()
+        }
     } else {
-        return Err(DbError::Message(format!(
-            "c2scope entry at 0x{addr:x} missing `status`, `cpp`, `stage`, or `verdict`"
-        )));
+        None
+    };
+
+    let Some(status) = status_opt else {
+        return Ok(None);
     };
 
     let mut ev = ProgressEvent::new(rva, status);
@@ -647,15 +1014,17 @@ fn build_c2_row_event(
     let why = json_str(obj.get("why")).or_else(|| {
         obj.get("errors")
             .and_then(|v| v.as_array())
-            .and_then(|arr| arr.first())
-            .and_then(|v| v.as_str())
+            .and_then(|arr| {
+                arr.iter()
+                    .find_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+            })
             .map(ToOwned::to_owned)
     });
     if let Some(w) = &why {
         ev.note = Some(w.chars().take(240).collect());
     }
     ev.diff_cause = json_str(obj.get("diff_cause")).or_else(|| infer_cause(why.as_deref(), status));
-    if let Some(sz) = ev.size_bytes {
+    if let Some(sz) = ev.size_bytes.filter(|&s| s > 0) {
         if status.is_byte_exact() {
             ev.matched_bytes = Some(sz);
             ev.diff_bytes = Some(0);
@@ -667,8 +1036,9 @@ fn build_c2_row_event(
         .or_else(|| Some("c2scope".to_string()));
     ev.compiler = default_compiler
         .map(ToOwned::to_owned)
+        .or_else(|| json_str(obj.get("compiler")))
         .or_else(|| json_str(obj.get("c2")));
-    Ok(ev.normalize())
+    Ok(Some(ev.normalize()))
 }
 
 /// Import `c2scope` verification JSON into normalized [`ProgressEvent`] rows.
@@ -683,8 +1053,31 @@ pub fn import_c2scope_json(
     default_compiler: Option<&str>,
     default_tool: Option<&str>,
 ) -> Result<Vec<ProgressEvent>, DbError> {
-    let root: Value = serde_json::from_str(json_text)?;
+    let (events, _skipped) =
+        import_c2scope_json_detailed(json_text, image_base, default_compiler, default_tool)?;
+    Ok(events)
+}
+
+/// Import `c2scope` verification JSON into normalized [`ProgressEvent`] rows, returning
+/// `(events, skipped_rows)` so callers can surface skipped unknown-status rows.
+///
+/// Strips any leading UTF-8 BOM, respects a top-level `"image_base"` when `image_base == 0`,
+/// skips rows with unrecognized status tokens instead of coercing them to `Failed`, and returns an
+/// error if candidate rows were present but none could be parsed into a usable event.
+pub fn import_c2scope_json_detailed(
+    json_text: &str,
+    image_base: u64,
+    default_compiler: Option<&str>,
+    default_tool: Option<&str>,
+) -> Result<(Vec<ProgressEvent>, usize), DbError> {
+    let clean = strip_utf8_bom_str(json_text);
+    if clean.trim().is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    let root: Value = serde_json::from_str(clean)?;
     let mut events = Vec::new();
+    let mut candidate_rows = 0usize;
+    let mut skipped_rows = 0usize;
 
     match &root {
         Value::Array(items) => {
@@ -696,36 +1089,48 @@ pub fn import_c2scope_json(
                     DbError::Message("c2scope array row missing `va` or `rva`".to_string())
                 })?;
                 let addr = json_addr(va_val, true)?;
-                events.push(build_c2_row_event(
+                candidate_rows += 1;
+                match build_c2_row_event(
                     addr,
                     obj,
                     image_base,
                     default_compiler,
                     default_tool.or(Some("c2scope-liftprogress")),
-                )?);
+                )? {
+                    Some(ev) => events.push(ev),
+                    None => skipped_rows += 1,
+                }
             }
         }
         Value::Object(map) => {
-            // Case 1: `x64check.py` single result object.
-            if let Some(va_val) = map.get("va").or_else(|| map.get("rva")) {
-                if map.contains_key("status")
-                    || map.contains_key("cpp")
-                    || map.contains_key("stage")
-                {
-                    let addr = json_addr(va_val, true)?;
-                    events.push(build_c2_row_event(
-                        addr,
-                        map,
-                        image_base,
-                        default_compiler,
-                        default_tool.or(Some("c2scope-x64check")),
-                    )?);
-                    return Ok(events);
-                }
-            }
+            let effective_base = if image_base > 0 {
+                image_base
+            } else {
+                map.get("image_base")
+                    .and_then(|v| json_addr(v, true).ok())
+                    .unwrap_or(0)
+            };
 
-            // Case 2 / 3: wrapped in `"rows"` (array for liftprogress, object for lbench64).
-            if let Some(rows_val) = map.get("rows") {
+            // Case 1: `x64check.py` single result object.
+            if let Some(va_val) = map
+                .get("va")
+                .or_else(|| map.get("rva"))
+                .filter(|_| has_c2_status_field(map))
+            {
+                let addr = json_addr(va_val, true)?;
+                candidate_rows += 1;
+                match build_c2_row_event(
+                    addr,
+                    map,
+                    effective_base,
+                    default_compiler,
+                    default_tool.or(Some("c2scope-x64check")),
+                )? {
+                    Some(ev) => events.push(ev),
+                    None => skipped_rows += 1,
+                }
+            } else if let Some(rows_val) = map.get("rows") {
+                // Case 2 / 3: wrapped in `"rows"` (array for liftprogress, object for lbench64).
                 match rows_val {
                     Value::Array(items) => {
                         for item in items {
@@ -736,15 +1141,18 @@ pub fn import_c2scope_json(
                                 DbError::Message("`rows` entry missing `va` or `rva`".to_string())
                             })?;
                             let addr = json_addr(va_val, true)?;
-                            events.push(build_c2_row_event(
+                            candidate_rows += 1;
+                            match build_c2_row_event(
                                 addr,
                                 obj,
-                                image_base,
+                                effective_base,
                                 default_compiler,
                                 default_tool.or(Some("c2scope-liftprogress")),
-                            )?);
+                            )? {
+                                Some(ev) => events.push(ev),
+                                None => skipped_rows += 1,
+                            }
                         }
-                        return Ok(events);
                     }
                     Value::Object(rows_map) => {
                         for (k, v) in rows_map {
@@ -754,16 +1162,18 @@ pub fn import_c2scope_json(
                                 ))
                             })?;
                             let addr = parse_u64_addr(k, true)?;
-                            events.push(build_c2_row_event(
+                            candidate_rows += 1;
+                            match build_c2_row_event(
                                 addr,
                                 obj,
-                                image_base,
+                                effective_base,
                                 default_compiler,
                                 default_tool.or(Some("c2scope-lbench64")),
-                            )?);
+                            )? {
+                                Some(ev) => events.push(ev),
+                                None => skipped_rows += 1,
+                            }
                         }
-                        events.sort_by_key(|e| e.rva);
-                        return Ok(events);
                     }
                     _ => {
                         return Err(DbError::Message(
@@ -771,29 +1181,31 @@ pub fn import_c2scope_json(
                         ));
                     }
                 }
-            }
-
-            // Raw `lbench64.py` VA-keyed object (`{"140001000": {...}, ...}`).
-            for (k, v) in map {
-                let Some(obj) = v.as_object() else {
-                    continue;
-                };
-                if !obj.contains_key("status")
-                    && !obj.contains_key("cpp")
-                    && !obj.contains_key("stage")
-                {
-                    continue;
+            } else {
+                // Raw `lbench64.py` VA-keyed object (`{"140001000": {...}, ...}`).
+                for (k, v) in map {
+                    let Some(obj) = v.as_object() else {
+                        continue;
+                    };
+                    if !has_c2_status_field(obj) {
+                        continue;
+                    }
+                    let Ok(addr) = parse_u64_addr(k, true) else {
+                        continue;
+                    };
+                    candidate_rows += 1;
+                    match build_c2_row_event(
+                        addr,
+                        obj,
+                        effective_base,
+                        default_compiler,
+                        default_tool.or(Some("c2scope-lbench64")),
+                    )? {
+                        Some(ev) => events.push(ev),
+                        None => skipped_rows += 1,
+                    }
                 }
-                let addr = parse_u64_addr(k, true)?;
-                events.push(build_c2_row_event(
-                    addr,
-                    obj,
-                    image_base,
-                    default_compiler,
-                    default_tool.or(Some("c2scope-lbench64")),
-                )?);
             }
-            events.sort_by_key(|e| e.rva);
         }
         _ => {
             return Err(DbError::Message(
@@ -802,8 +1214,14 @@ pub fn import_c2scope_json(
         }
     }
 
+    if candidate_rows > 0 && events.is_empty() {
+        return Err(DbError::Message(format!(
+            "c2scope JSON had {candidate_rows} candidate row(s) but 0 usable events ({skipped_rows} skipped)"
+        )));
+    }
+
     events.sort_by_key(|e| e.rva);
-    Ok(events)
+    Ok((events, skipped_rows))
 }
 
 /// The program's own cause words: the only ones allowed in shareable output.
@@ -847,15 +1265,36 @@ pub struct FunctionProgress {
 }
 
 impl FunctionProgress {
-    fn record(&mut self, ev: ProgressEvent) {
-        if ev.size_bytes.is_some() {
-            self.size_bytes = ev.size_bytes;
+    fn record(&mut self, mut ev: ProgressEvent) {
+        if let Some(sz) = ev.size_bytes.filter(|&sz| sz > 0) {
+            self.size_bytes = Some(sz);
+        } else if ev.size_bytes == Some(0) {
+            ev.size_bytes = None;
         }
-        if ev.name.is_some() {
-            self.name.clone_from(&ev.name);
+        if let Some(name) = ev.name.take() {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                let owned = trimmed.to_string();
+                self.name = Some(owned.clone());
+                ev.name = Some(owned);
+            }
         }
-        if ev.class_name.is_some() {
-            self.class_name.clone_from(&ev.class_name);
+        if let Some(cls) = ev.class_name.take() {
+            let trimmed = cls.trim();
+            if !trimmed.is_empty() {
+                let owned = trimmed.to_string();
+                self.class_name = Some(owned.clone());
+                ev.class_name = Some(owned);
+            }
+        }
+        if ev.size_bytes.is_none() && ev.matched_bytes.is_none() {
+            if let Some(sz) = self.size_bytes {
+                if ev.status.is_byte_exact() {
+                    ev.matched_bytes = Some(sz);
+                } else if let Some(d) = ev.diff_bytes {
+                    ev.matched_bytes = Some(sz.saturating_sub(d));
+                }
+            }
         }
         self.has_source |= ev.status.has_source();
         if ev.status.is_match_checked() {
@@ -902,6 +1341,7 @@ pub struct ProgressLedger {
 
 impl ProgressLedger {
     pub fn record(&mut self, ev: ProgressEvent) {
+        let ev = ev.normalize();
         self.by_rva.entry(ev.rva).or_default().record(ev);
     }
 
@@ -1400,7 +1840,384 @@ mod tests {
     #[test]
     fn only_known_cause_words_are_shareable() {
         assert_eq!(shareable_cause("reg_alloc"), "reg_alloc");
+        assert_eq!(shareable_cause("icf_source_failed"), "icf_source_failed");
         assert_eq!(shareable_cause("MyClass::Update in Some.exe"), "other");
         assert_eq!(shareable_cause("some_name"), "other");
+    }
+
+    #[test]
+    fn bom_handling_utf8_and_utf16_across_jsonl_tailer_and_c2() {
+        // 1. parse_progress_jsonl with UTF-8 BOM.
+        let jsonl = "\u{FEFF}{\"rva\":\"0x1000\",\"status\":\"byte_exact\"}\n";
+        let (evs, skipped) = parse_progress_jsonl(jsonl);
+        assert_eq!((evs.len(), skipped), (1, 0));
+        assert_eq!(evs[0].rva, 0x1000);
+        assert_eq!(evs[0].status, FinishStatus::ByteExact);
+
+        // 2. read_all_progress_events & ProgressTailer::poll with UTF-8 BOM (both with & without \n).
+        let bom_path = temp_path("utf8_bom.jsonl");
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(br#"{"rva":"0x1100","status":"near_miss"}"#);
+        fs::write(&bom_path, &raw).unwrap();
+
+        let (all_evs, all_skipped) = read_all_progress_events(&bom_path).unwrap();
+        assert_eq!((all_evs.len(), all_skipped), (1, 0));
+        assert_eq!(all_evs[0].rva, 0x1100);
+
+        let mut tailer = ProgressTailer::new(&bom_path);
+        let (polled, reset) = tailer.poll().unwrap();
+        assert!(!reset);
+        assert_eq!(polled.len(), 1);
+        assert_eq!(polled[0].rva, 0x1100);
+
+        // Same with trailing newline.
+        raw.push(b'\n');
+        fs::write(&bom_path, &raw).unwrap();
+        let mut tailer2 = ProgressTailer::new(&bom_path);
+        let (polled2, _) = tailer2.poll().unwrap();
+        assert_eq!(polled2.len(), 1);
+        assert_eq!(polled2[0].rva, 0x1100);
+        let _ = fs::remove_file(&bom_path);
+
+        // 3. import_c2scope_json & import_c2scope_json_detailed with UTF-8 BOM.
+        let c2_bom = "\u{FEFF}{\"va\":\"0x140001200\",\"status\":\"match\"}";
+        let (c2_evs, c2_skipped) =
+            import_c2scope_json_detailed(c2_bom, 0x1_4000_0000, None, None).unwrap();
+        assert_eq!((c2_evs.len(), c2_skipped), (1, 0));
+        assert_eq!(c2_evs[0].rva, 0x1200);
+        assert_eq!(
+            import_c2scope_json(c2_bom, 0x1_4000_0000, None, None)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // 4. UTF-16LE and UTF-16BE BOMs fail cleanly with an actionable error.
+        let utf16le_path = temp_path("utf16le.jsonl");
+        fs::write(&utf16le_path, [0xFF, 0xFE, b'{', 0x00, b'}', 0x00]).unwrap();
+        let err_read = read_all_progress_events(&utf16le_path).unwrap_err().to_string();
+        assert!(err_read.contains("UTF-16LE"), "{err_read}");
+        let err_tail = ProgressTailer::new(&utf16le_path).poll().unwrap_err().to_string();
+        assert!(err_tail.contains("UTF-16LE"), "{err_tail}");
+        let _ = fs::remove_file(&utf16le_path);
+
+        let err_be = decode_utf8_no_bom(&[0xFE, 0xFF, 0x00, b'{']).unwrap_err().to_string();
+        assert!(err_be.contains("UTF-16BE"), "{err_be}");
+        assert_eq!(decode_utf8_no_bom(&[0xEF, 0xBB, 0xBF, b'o', b'k']).unwrap(), "ok");
+    }
+
+    #[test]
+    fn tailer_detects_equal_size_and_larger_replacements() {
+        let path = temp_path("replace.jsonl");
+        let mut tailer = ProgressTailer::new(&path);
+
+        let line_a = "{\"rva\":\"0x1000\",\"status\":\"near_miss\",\"timestamp_utc\":\"2026-01-01T00:00:00Z\"}\n";
+        let line_b = "{\"rva\":\"0x2000\",\"status\":\"near_miss\",\"timestamp_utc\":\"2026-01-01T00:00:00Z\"}\n";
+        assert_eq!(line_a.len(), line_b.len());
+
+        fs::write(&path, line_a).unwrap();
+        let (evs, reset) = tailer.poll().unwrap();
+        assert!(!reset);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].rva, 0x1000);
+
+        // Equal-size replacement must trigger reset and emit new content.
+        fs::write(&path, line_b).unwrap();
+        let (evs, reset) = tailer.poll().unwrap();
+        assert!(reset, "equal-size replacement must reset tailer");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].rva, 0x2000);
+
+        // Larger replacement with different prefix must trigger reset and read from offset 0.
+        let larger = format!(
+            "{}{}",
+            "{\"rva\":\"0x3000\",\"status\":\"byte_exact\",\"timestamp_utc\":\"2026-01-01T00:00:00Z\"}\n",
+            "{\"rva\":\"0x3100\",\"status\":\"decompiled\",\"timestamp_utc\":\"2026-01-01T00:00:00Z\"}\n",
+        );
+        assert!(larger.len() > line_b.len());
+        fs::write(&path, &larger).unwrap();
+        let (evs, reset) = tailer.poll().unwrap();
+        assert!(reset, "larger replacement must reset tailer");
+        let rvas: Vec<u32> = evs.iter().map(|e| e.rva).collect();
+        assert_eq!(rvas, [0x3000, 0x3100]);
+
+        // Larger replacement where the first >256 bytes match, but bytes near the old offset differ
+        // (exercises tail_anchor detection).
+        let mut shared_prefix = String::new();
+        for i in 0..5u32 {
+            shared_prefix.push_str(&format!(
+                "{{\"rva\":\"0x{:04x}\",\"status\":\"byte_exact\",\"timestamp_utc\":\"2026-01-01T00:00:00Z\"}}\n",
+                0x4000 + i
+            ));
+        }
+        assert!(shared_prefix.len() > TAILER_ANCHOR_BYTES);
+        let tail_v1 = "{\"rva\":\"0x5000\",\"status\":\"near_miss\",\"timestamp_utc\":\"2026-01-01T00:00:00Z\"}\n";
+        let tail_v2 = "{\"rva\":\"0x6000\",\"status\":\"byte_exact\",\"timestamp_utc\":\"2026-01-01T00:00:00Z\"}\n{\"rva\":\"0x6100\",\"status\":\"byte_exact\",\"timestamp_utc\":\"2026-01-01T00:00:00Z\"}\n";
+        fs::write(&path, format!("{shared_prefix}{tail_v1}")).unwrap();
+        let (evs, reset) = tailer.poll().unwrap();
+        assert!(reset);
+        assert_eq!(evs.len(), 6);
+
+        fs::write(&path, format!("{shared_prefix}{tail_v2}")).unwrap();
+        let (evs, reset) = tailer.poll().unwrap();
+        assert!(reset, "same-prefix changed-tail replacement must reset tailer");
+        assert_eq!(evs.len(), 7);
+        assert_eq!(evs[5].rva, 0x6000);
+        assert_eq!(evs[6].rva, 0x6100);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tailer_accepts_complete_trailing_line_without_newline_and_buffers_partial() {
+        let path = temp_path("trailing_no_nl.jsonl");
+        let mut tailer = ProgressTailer::new(&path);
+
+        // Complete JSON event with no trailing '\n' is emitted immediately.
+        let r1 = serde_json::to_string(&ev(0x1000, FinishStatus::Decompiled)).unwrap();
+        fs::write(&path, &r1).unwrap();
+        let (evs, reset) = tailer.poll().unwrap();
+        assert!(!reset);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].rva, 0x1000);
+
+        // Second poll with no changes emits nothing and does not duplicate.
+        let (evs, reset) = tailer.poll().unwrap();
+        assert!(!reset);
+        assert!(evs.is_empty());
+
+        // Appending '\n' + second complete event without '\n' emits only the new event.
+        let r2 = serde_json::to_string(&ev(0x1100, FinishStatus::ByteExact)).unwrap();
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(format!("\n{r2}").as_bytes()).unwrap();
+        }
+        let (evs, reset) = tailer.poll().unwrap();
+        assert!(!reset);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].rva, 0x1100);
+
+        // Appending '\n' + partial third line leaves the partial line buffered until finished.
+        let r3 = serde_json::to_string(&ev(0x1200, FinishStatus::NearMiss)).unwrap();
+        let mid = r3.len() / 2;
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"\n").unwrap();
+            f.write_all(&r3.as_bytes()[..mid]).unwrap();
+        }
+        let (evs, reset) = tailer.poll().unwrap();
+        assert!(!reset);
+        assert!(evs.is_empty());
+
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(&r3.as_bytes()[mid..]).unwrap();
+        }
+        let (evs, reset) = tailer.poll().unwrap();
+        assert!(!reset);
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].rva, 0x1200);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn import_c2scope_json_detailed_handles_verdicts_unknowns_empty_and_image_base() {
+        let base = 0x1_4000_0000u64;
+
+        // 1. Verdict-only "agrees" across all 3 shapes -> Decompiled (no bytes compared).
+        for payload in [
+            r#"{"va":"0x140001000","verdict":"agrees"}"#,
+            r#"{"rows":[{"va":"0x140001000","verdict":"agrees"}]}"#,
+            r#"{"140001000":{"verdict":"agrees"}}"#,
+        ] {
+            let (evs, skipped) = import_c2scope_json_detailed(payload, base, None, None).unwrap();
+            assert_eq!((evs.len(), skipped), (1, 0), "{payload}");
+            assert_eq!(evs[0].rva, 0x1000);
+            assert_eq!(evs[0].status, FinishStatus::Decompiled);
+            assert_eq!(evs[0].byte_match, None);
+        }
+
+        // 2. status="diff" + verdict="agrees" -> EquivNonmatching.
+        let diff_agrees = r#"{"va":"0x140001050","status":"diff","verdict":"agrees"}"#;
+        let (evs, skipped) = import_c2scope_json_detailed(diff_agrees, base, None, None).unwrap();
+        assert_eq!((evs.len(), skipped), (1, 0));
+        assert_eq!(evs[0].status, FinishStatus::EquivNonmatching);
+
+        // 3. Unknown cpp/status row is skipped and counted (not coerced to Failed).
+        let mixed = r#"{"rows":[
+            {"va":"0x140001100","cpp":"MATCH"},
+            {"va":"0x140001200","cpp":"UNKNOWN_FUTURE_TOKEN"}
+        ]}"#;
+        let (evs, skipped) = import_c2scope_json_detailed(mixed, base, None, None).unwrap();
+        assert_eq!((evs.len(), skipped), (1, 1));
+        assert_eq!(evs[0].rva, 0x1100);
+        assert_eq!(evs[0].status, FinishStatus::ByteExact);
+
+        // 4. All-unknown candidate rows fail with an error.
+        let all_bad = r#"{"rows":[{"va":"0x140001200","cpp":"UNKNOWN_FUTURE_TOKEN"}]}"#;
+        assert!(import_c2scope_json_detailed(all_bad, base, None, None).is_err());
+
+        // 5. Empty inputs succeed with 0 events and 0 skipped.
+        for empty in ["", "[]", "{}", r#"{"rows":[]}"#, r#"{"rows":{}}"#] {
+            let (evs, skipped) = import_c2scope_json_detailed(empty, base, None, None).unwrap();
+            assert_eq!((evs.len(), skipped), (0, 0), "{empty}");
+        }
+
+        // 6. Top-level "image_base" used when caller passes 0; 64-bit VA without image_base errors.
+        let with_base = r#"{"image_base":"0x140000000","rows":[{"va":"0x140001300","cpp":"MATCH"}]}"#;
+        let (evs, skipped) = import_c2scope_json_detailed(with_base, 0, None, None).unwrap();
+        assert_eq!((evs.len(), skipped), (1, 0));
+        assert_eq!(evs[0].rva, 0x1300);
+
+        let no_base = r#"{"rows":[{"va":"0x140001300","cpp":"MATCH"}]}"#;
+        let err = import_c2scope_json_detailed(no_base, 0, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("image_base"), "{err}");
+    }
+
+    #[test]
+    fn infer_cause_for_status_word_boundaries_priority_and_clean_room() {
+        use FinishStatus::*;
+
+        assert_eq!(
+            infer_cause_for_status(NearMiss, "compiler picked another register"),
+            Some("reg_alloc")
+        );
+        assert_ne!(
+            infer_cause_for_status(NearMiss, "border case"),
+            Some("scheduling")
+        );
+        assert_eq!(infer_cause_for_status(EquivNonmatching, "border case"), None);
+        assert_eq!(
+            infer_cause_for_status(NearMiss, "instruction reorder"),
+            Some("scheduling")
+        );
+        assert_eq!(
+            infer_cause_for_status(NearMiss, "reordered loads"),
+            Some("scheduling")
+        );
+        assert_eq!(
+            infer_cause_for_status(NearMiss, "reordering pass"),
+            Some("scheduling")
+        );
+        assert_ne!(
+            infer_cause_for_status(NearMiss, "regression in loop"),
+            Some("reg_alloc")
+        );
+        assert_ne!(
+            infer_cause_for_status(NearMiss, "vtable slot mismatch"),
+            Some("stack_frame")
+        );
+        assert_ne!(
+            infer_cause_for_status(NearMiss, r"C:\src\foo.cpp(12): misc"),
+            Some("c")
+        );
+        assert_eq!(
+            infer_cause_for_status(EquivNonmatching, r"C:\src\foo.cpp(12): misc"),
+            None
+        );
+
+        // No raw prefix reflection or leakage of symbol/binary names.
+        for status in [NearMiss, EquivNonmatching, BuildError, Failed] {
+            if let Some(cause) =
+                infer_cause_for_status(status, "MyClass::Update in SomeGame.exe: mismatch")
+            {
+                assert!(
+                    KNOWN_DIFF_CAUSES.contains(&cause),
+                    "cause `{cause}` must be in KNOWN_DIFF_CAUSES"
+                );
+                assert!(!cause.contains("myclass") && !cause.contains("somegame"));
+            }
+        }
+
+        // ByteExact / ByteExactAsm never get a failure/diff cause.
+        assert_eq!(
+            infer_cause_for_status(ByteExact, "compiled cleanly, 0 warnings"),
+            None
+        );
+        assert_eq!(
+            infer_cause_for_status(ByteExactAsm, "error C2065: ignore"),
+            None
+        );
+
+        // Timeout takes priority over build_error / generic keywords.
+        assert_eq!(
+            infer_cause_for_status(BuildError, "timed out while compiling"),
+            Some("timeout")
+        );
+        assert_eq!(
+            infer_cause_for_status(Failed, "timeout during syntax error"),
+            Some("timeout")
+        );
+
+        // Real MSVC compiler/linker errors still classify as build_error.
+        assert_eq!(
+            infer_cause_for_status(NearMiss, "error C2065: undeclared identifier"),
+            Some("build_error")
+        );
+        assert_eq!(
+            infer_cause_for_status(NearMiss, "LNK2019: unresolved external symbol"),
+            Some("build_error")
+        );
+    }
+
+    #[test]
+    fn write_batch_and_metadata_carry_forward_ignore_zero_and_blank() {
+        let path = temp_path("batch.jsonl");
+        let first = serde_json::to_string(&ev(0x1000, FinishStatus::Decompiled)).unwrap();
+        fs::write(&path, &first).unwrap();
+
+        let sha64 = "a".repeat(64);
+        let batch: Vec<ProgressEvent> = (1..=50u32)
+            .map(|i| {
+                let mut e = ev(0x1000 + i * 0x10, FinishStatus::ByteExact);
+                e.pe_sha256 = Some(sha64.clone());
+                e.compiler_flags = Some("/O2 /Ob2".to_string());
+                e.source_fingerprint = Some("src-v1".to_string());
+                e
+            })
+            .collect();
+        let mut writer = ProgressLogWriter::open(&path).unwrap();
+        let written = writer.write_batch(&batch).unwrap();
+        assert_eq!(written, 50);
+
+        let (all, skipped) = read_all_progress_events(&path).unwrap();
+        assert_eq!((all.len(), skipped), (51, 0));
+        assert_eq!(all[1].pe_sha256.as_deref(), Some(sha64.as_str()));
+        assert_eq!(all[1].compiler_flags.as_deref(), Some("/O2 /Ob2"));
+        assert_eq!(all[1].source_fingerprint.as_deref(), Some("src-v1"));
+        let _ = fs::remove_file(&path);
+
+        // ProgressLedger::record normalizes contradictory byte_match and preserves metadata
+        // against Some(0) size and blank name/class, recomputing matched_bytes.
+        let mut ledger = ProgressLedger::default();
+        let mut first_ev = ev(0x2000, FinishStatus::NearMiss);
+        first_ev.byte_match = Some(true); // contradictory — must be normalized to Some(false)
+        first_ev.size_bytes = Some(128);
+        first_ev.name = Some("Actor::Tick".to_string());
+        first_ev.class_name = Some("Actor".to_string());
+        ledger.record(first_ev);
+        assert_eq!(ledger.get(0x2000).unwrap().current().unwrap().byte_match, Some(false));
+
+        let mut sparse_near = ev(0x2000, FinishStatus::NearMiss);
+        sparse_near.size_bytes = Some(0);
+        sparse_near.diff_bytes = Some(12);
+        sparse_near.name = Some("   ".to_string());
+        sparse_near.class_name = Some(String::new());
+        ledger.record(sparse_near);
+        let fp = ledger.get(0x2000).unwrap();
+        assert_eq!(fp.size_bytes, Some(128));
+        assert_eq!(fp.name.as_deref(), Some("Actor::Tick"));
+        assert_eq!(fp.class_name.as_deref(), Some("Actor"));
+        assert_eq!(fp.current().unwrap().matched_bytes, Some(116));
+
+        let mut sparse_exact = ev(0x2000, FinishStatus::ByteExact);
+        sparse_exact.size_bytes = Some(0);
+        ledger.record(sparse_exact);
+        let fp = ledger.get(0x2000).unwrap();
+        assert_eq!(fp.size_bytes, Some(128));
+        assert_eq!(fp.current().unwrap().matched_bytes, Some(128));
     }
 }
