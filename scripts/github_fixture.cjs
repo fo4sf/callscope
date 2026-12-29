@@ -7,6 +7,16 @@ const { once } = require("node:events");
 async function githubFixture(t) {
   const pending = new Map(), tokens = new Map(), issued = [];
   const client = "synthetic-client";
+  let hold;
+  // Signal once the provider is actually in flight. No delay-based races.
+  function holdNext(path) {
+    assert.ok(!hold);
+    let enter, release;
+    const entered = new Promise(done => { enter = done; });
+    const wait = new Promise(done => { release = done; });
+    hold = { path, enter, wait };
+    return { entered, release };
+  }
   const server = createServer(async (req,res) => {
     function reply(data,status=200) {
       res.writeHead(status, {"Content-Type":"application/json"});
@@ -15,6 +25,12 @@ async function githubFixture(t) {
     try {
       let data="";
       for await(const chunk of req) data+=chunk;
+      if (req.url === hold?.path) {
+        const current = hold;
+        hold = undefined;
+        current.enter();
+        await current.wait;
+      }
       if (req.url==="/user") {
         assert.equal(req.method,"GET");
         const auth=req.headers.authorization;
@@ -50,7 +66,7 @@ async function githubFixture(t) {
   await once(server,"listening");
   t.after(()=>new Promise(resolve=>server.close(resolve)));
   const origin="http://127.0.0.1:"+server.address().port;
-  return {args:["--github-client-id",client,"--github-test-origin",origin],issued,
+  return {args:["--github-client-id",client,"--github-test-origin",origin],issued,holdNext,
     approve(code,id,login) {
       const row=pending.get(code);
       assert.ok(row);

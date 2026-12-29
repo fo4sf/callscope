@@ -1,5 +1,5 @@
 //! Authenticated mutations only. Visitor and member responses are never cacheable.
-use crate::{accounts, db, jobs, oauth, store};
+use crate::{accounts, db, jobs, oauth, quota, slots::{Busy, Permit, Slots}, store};
 use axum::{
     body::{Bytes, to_bytes},
     extract::{Path, Request, State},
@@ -22,11 +22,11 @@ use tokio::time::{timeout, Duration};
 struct Server {
     db: Mutex<Connection>,
     oauth: oauth::Devices,
-    signins: Arc<Semaphore>,
+    signins: Arc<Slots>,
     capacity: Arc<Semaphore>,
     auth_db: Mutex<Connection>,
     lookups: Arc<Semaphore>,
-    uploads: Arc<Semaphore>,
+    uploads: Arc<Slots>,
     generation: AtomicU64,
     public: AsyncMutex<Option<(u64,i64,Value)>>,
     project: String,
@@ -40,10 +40,10 @@ pub fn app(db: Connection, auth_db: Connection, oauth: oauth::Devices, project: 
     let state = Arc::new(Server {
         db: Mutex::new(db),
         oauth,
-        signins: Arc::new(Semaphore::new(8)),
+        signins: Slots::new(4, 1),
         auth_db: Mutex::new(auth_db),
         lookups: Arc::new(Semaphore::new(4)),
-        uploads: Arc::new(Semaphore::new(8)),
+        uploads: Slots::new(8, 2),
         generation: AtomicU64::new(0),
         public: AsyncMutex::new(None),
         capacity: Arc::new(Semaphore::new(24)),
@@ -78,6 +78,15 @@ const INVALID: Failure = Failure(StatusCode::BAD_REQUEST,"Expected only the docu
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         (self.0,Json(json!({"error":self.1}))).into_response()
+    }
+}
+
+impl From<Busy> for Failure {
+    fn from(e: Busy) -> Self {
+        match e {
+            Busy::Member => Self(StatusCode::TOO_MANY_REQUESTS, "Too many concurrent requests for this account. Retry shortly."),
+            Busy::Global => DATABASE,
+        }
     }
 }
 
@@ -143,16 +152,16 @@ fn verification_action(op:&str) -> bool {
 
 // A separate, bounded read connection checks credentials before consuming
 // upload or member slots. Recheck under dispatch after any slow request body.
-async fn preflight(state:Shared, hash:[u8;32], worker:bool) -> Result<(),Failure> {
+async fn preflight(state:Shared, hash:[u8;32], worker:bool) -> Result<Option<String>,Failure> {
     let permit = timeout(Duration::from_secs(2),state.lookups.clone().acquire_owned()).await
         .map_err(|_|DATABASE)?.map_err(|_|DATABASE)?;
     tokio::task::spawn_blocking(move || {
         let _permit=permit;
         let db=state.auth_db.lock().map_err(|_|DATABASE)?;
-        if worker && jobs::authorized(&db,&hash).map_err(|_|DATABASE)? {return Ok(());}
-        if db::member(&db,&hash).map_err(|_|DATABASE)?.is_none() {return Err(LOGIN);}
+        if worker && jobs::authorized(&db,&hash).map_err(|_|DATABASE)? {return Ok(None);}
+        let member=db::member(&db,&hash).map_err(|_|DATABASE)?.ok_or(LOGIN)?;
         if worker {return Err(DENIED);}
-        Ok(())
+        quota::owner(&db,&member.id).map(Some).map_err(|_|DATABASE)
     }).await.map_err(|_|DATABASE)?
 }
 
@@ -238,7 +247,7 @@ async fn board(State(state):State<Shared>, headers:HeaderMap) -> Output {
 async fn change(State(state):State<Shared>, Path(op):Path<String>, request:Request) -> Output {
     let headers=request.headers();
     let hash = auth(headers)?.ok_or(LOGIN)?;
-    preflight(state.clone(),hash,verification_action(&op)).await?;
+    let owner=preflight(state.clone(),hash,verification_action(&op)).await?;
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next()).unwrap_or_default().trim();
     if !content_type.eq_ignore_ascii_case("application/json") {
@@ -255,13 +264,14 @@ async fn change(State(state):State<Shared>, Path(op):Path<String>, request:Reque
         return Err(if limit==1024 {INVALID} else {Failure(StatusCode::PAYLOAD_TOO_LARGE,"Body too large.")});
     }
     // An absolute deadline bounds slow trickles as well as completely idle bodies.
-    let _upload=state.uploads.clone().try_acquire_owned().map_err(|_|DATABASE)?;
+    let upload=state.uploads.acquire(owner.clone())?;
     let body=timeout(Duration::from_secs(10),to_bytes(request.into_body(),limit)).await
         .map_err(|_|Failure(StatusCode::REQUEST_TIMEOUT,"Upload timed out."))?
         .map_err(|_|Failure(StatusCode::PAYLOAD_TOO_LARGE,"Invalid or oversized upload."))?;
-    drop(_upload);
+    drop(upload);
     if matches!(op.as_str(),"github-start"|"github-poll") {
-        return signin(state,hash,&op,&body).await;
+        let permit=state.signins.acquire(owner)?;
+        return signin(state,hash,&op,&body,permit).await;
     }
     dispatch(state,Some(hash),Some((op,body))).await
 }
@@ -304,19 +314,19 @@ fn parse<T:DeserializeOwned>(body:&[u8]) -> Result<T,Failure> {
 
 // A different key, a revoked membership or a mismatched flow cannot complete
 // a link. No GitHub token or device code is ever handed to the SQL layer.
-async fn signin(state:Shared, hash:[u8;32], op:&str, body:&[u8]) -> Output {
-    let _permit=state.signins.clone().try_acquire_owned().map_err(|_|DATABASE)?;
+async fn signin(state:Shared, hash:[u8;32], op:&str, body:&[u8], permit:Arc<Permit>) -> Output {
     let binding=format!("{:x}",Sha256::digest(hash));
     let oauth_error=|message|Failure(StatusCode::BAD_REQUEST,message);
     if op=="github-start" {
         parse::<Empty>(body)?;
-        return state.oauth.start(&binding).await.map(Json).map_err(oauth_error);
+        return state.oauth.start(&binding,&permit).await.map(Json).map_err(oauth_error);
     }
     let poll:DevicePoll=parse(body)?;
-    let Some((id,login))=state.oauth.poll(&binding,&poll.flow).await.map_err(oauth_error)? else {
+    let Some((id,login))=state.oauth.poll(&binding,&poll.flow,&permit).await.map_err(oauth_error)? else {
         return Ok(Json(json!({"pending":true})));
     };
     tokio::task::spawn_blocking(move || {
+        let _permit=permit;
         let mut db=state.db.lock().map_err(|_|DATABASE)?;
         let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_|DATABASE)?;
         let me=db::member(&tx,&hash).map_err(|_|DATABASE)?.ok_or(LOGIN)?;

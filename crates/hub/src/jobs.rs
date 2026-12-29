@@ -403,7 +403,7 @@ mod tests {
     }
 
     #[test]
-    fn no_backfill_reference_only_manual_and_nonmatches_cannot_be_accepted() {
+    fn no_backfill_and_nonmatches_cannot_be_accepted() {
         let mut db = board();
         db::configure_verifier(&mut db,None).unwrap();
         let old = submit_one(&mut db,Some(CPP));
@@ -418,7 +418,27 @@ mod tests {
             assert!(store::act(&mut db,"peer",true,Accept("fn1",token),7,30).is_err());
             store::act(&mut db,"peer",true,Return("fn1",token,"revise"),8,30).unwrap();
         }
+    }
+
+    #[test]
+    fn source_required_at_submit_preserves_claim_and_manual_mode() {
+        let mut db = board();
+        let claim = store::act(&mut db,"alice",false,Next,2,30).unwrap().unwrap();
+        let token = claim["token"].as_i64().unwrap();
+        let before = db.total_changes();
+        assert!(matches!(
+            store::act(&mut db,"alice",false,Submit("fn1",token,"ref",None,"none"),3,30),
+            Err(Error::Invalid(reason)) if reason.contains("source")
+        ));
+        assert_eq!(db.total_changes(),before);
+        assert!(acquire(&mut db,4).is_null());
+        store::act(&mut db,"alice",false,Submit("fn1",token,"ref",Some(CPP),"none"),5,30).unwrap();
+        assert_eq!(acquire(&mut db,6)["token"],token);
+
+        let mut db = board();
+        db::configure_verifier(&mut db,None).unwrap();
         let manual = submit_one(&mut db,None);
+        db::configure_verifier(&mut db,Some(PIN)).unwrap();
         assert!(acquire(&mut db,9).is_null());
         store::act(&mut db,"peer",true,Accept("fn1",manual),10,30).unwrap();
     }

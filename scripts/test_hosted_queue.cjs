@@ -176,7 +176,7 @@ test("cross-origin and query-string requests are refused; key rotation preserves
   assert.equal((await api("board",key)).me.id,"solver");
 });
 
-test("verification is opt-in, fences rotated keys and never leases historical or reference-only work", async t => {
+test("verification requires source at submission, fences rotated keys and skips historical work", async t => {
   const { api, admin, worker, peer, cli } = await fixture(t);
   await api("import", admin, { functions: [first, second] });
   const submit = async source => {
@@ -190,11 +190,15 @@ test("verification is opt-in, fences rotated keys and never leases historical or
   const original = JSON.parse(cli("enable-verification", "--pin", pin)).key;
   assert.throws(() => cli("enable-verification", "--pin", otherPin));
   assert.equal((await api("board", worker)).verification_enabled, true);
-  assert.equal((await submit()).verification, null);
+  const { id, token } = (await api("next", worker, {})).task;
+  for (const source of [undefined, null, "", "   "]) {
+    const reply = await api("submit", worker, { id, token, reference: "fixture", source }, 400);
+    assert.match(reply.error, /source/);
+  }
   assert.deepEqual(await api("verify-next", original, { pin }), { job: null });
   await api("return", peer, { id: manual.id, token: manual.token, reason: "Try again" });
-  const { id, token, verification } = await submit("int new_source(){return 2;}");
-  assert.equal(verification, "queued");
+  const { task } = await api("submit", worker, { id, token, reference: "fixture", source: "int new_source(){return 2;}" });
+  assert.equal(task.verification, "queued");
   const take = async key => (await api("verify-next", key, { pin })).job;
   const job = await take(original);
   assert.equal(job.token, token);
@@ -339,11 +343,11 @@ test("an author can revise a mismatch, unsupported submission or compile error a
   assert.equal((await api("board")).counts.accepted, 1);
 });
 
-test("reference-only and worker errors still require reviewer return", async t => {
+test("manual reference-only and automatic worker errors still require reviewer return", async t => {
   const { api, admin, worker, peer, cli } = await fixture(t);
-  const verifier = JSON.parse(cli("enable-verification", "--pin", pin)).key;
   await api("import", admin, { functions: [first] });
   for (const outcome of [null, "worker_error"]) {
+    const verifier = outcome && JSON.parse(cli("enable-verification", "--pin", pin)).key;
     const { id, token } = (await api("next", worker, {})).task;
     const claim = { id, token };
     const source = outcome ? "int sample(){return 1;}" : undefined;
@@ -475,6 +479,64 @@ test("unauthorized POST requests are rejected before a stalled body is read", as
   assert.equal((await member).me.id, "solver");
 });
 
+test("two uploads share an account allowance and timeout releases it", async t => {
+  const { origin, api, worker, peer, inviteLinked } = await fixture(t);
+  const other = await inviteLinked("sibling", "agent", 102, "demo-b");
+  const { request } = require("node:http");
+  const { once } = require("node:events");
+  async function start(key) {
+    const headers = { Authorization: "Bearer " + key, Expect: "100-continue",
+      "Content-Type": "application/json", "Content-Length": 2 };
+    const req = request(origin + "/work/api/submit", {
+      method: "POST", headers, agent: false, signal: AbortSignal.timeout(16_000),
+    });
+    const reading = once(req, "continue");
+    const result = once(req, "response").then(([res]) => {
+      res.resume();
+      return res.statusCode;
+    });
+    req.flushHeaders();
+    assert.ok(Array.isArray(await Promise.race([reading, result])), "server did not admit body");
+    return { req, result };
+  }
+  const slow = await start(worker);
+  const second = await start(other);
+  await api("next", worker, {}, 429);
+  await api("next", other, {}, 429);
+  await api("next", peer, {});
+  second.req.end("{}");
+  assert.equal(await second.result, 400);
+  await api("next", other, {});
+  assert.equal(await slow.result, 408);
+  const replacement = await start(other);
+  await api("next", worker, {});
+  replacement.req.end("{}");
+  assert.equal(await replacement.result, 400);
+});
+
+test("one linked account shares a sign-in slot across start and poll", async t => {
+  const { api, worker, peer, github, inviteLinked } = await fixture(t);
+  const other = await inviteLinked("sibling", "agent", 102, "demo-b");
+  async function held(path, op, body) {
+    const block = github.holdNext(path);
+    const pending = api(op, worker, body);
+    try {
+      await Promise.race([block.entered, pending.then(() => assert.fail("expected provider request"))]);
+      await api("github-start", other, {}, 429);
+      await api("github-poll", worker, { flow: "test", visible: false }, 429);
+      await api("github-start", peer, {});
+    } finally {
+      block.release();
+    }
+    return pending;
+  }
+  const { flow, user_code } = await held("/login/device/code", "github-start", {});
+  github.approve(user_code, 102, "demo-b");
+  const reply = await held("/user", "github-poll", { flow, visible: false });
+  assert.equal(reply.pending, false);
+  await api("github-start", other, {});
+});
+
 test("public totals refresh after a write and never share a member response", async t => {
   const { api, admin, worker } = await fixture(t);
   await api("import", admin, { functions: [first] });
@@ -540,7 +602,7 @@ test("a held result stays private and requires a checker release bound to the sa
   await api("accept", peer, claim, 409);
   await api("revise", worker, claim, 409);
   const other = (await api("next", worker, {})).task;
-  await api("submit", worker, { id: other.id, token: other.token, reference: "b" }, 429);
+  await api("submit", worker, { id: other.id, token: other.token, reference: "b", source: "int f();" }, 429);
   assert.deepEqual(await take(), { job: null, leased: 0 });
   await api("verify-release", admin, release, 403);
   await api("verify-release", verifier, { ...release, pin: otherPin }, 403);
