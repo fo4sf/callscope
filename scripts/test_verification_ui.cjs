@@ -39,16 +39,24 @@ async function setup(role = 'reviewer', id = 'peer') {
     verification:'queued'
   };
   const board = {
-    project:'fixture', me:{role,id}, now:20, lease_seconds:60, tasks:[task], verification_enabled:true,
+    project:'fixture', me:{role,id}, account:{login:'demo',visible:false}, now:20, lease_seconds:60, tasks:[task], verification_enabled:true,
     counts:{total:1, ready:0, claimed:0, submitted:1, accepted:0, bytes:48, accepted_bytes:0}
   };
   const posts = [];
+  let deviceTimer;
   client.runInNewContext({
     window:{isSecureContext:true, addEventListener() {}}, document:doc, performance, AbortController, TextDecoder,
-    setInterval() {}, setTimeout() {}, clearTimeout() {},
+    setInterval() {}, setTimeout(fn,ms) { if (ms === 1000) deviceTimer = fn; }, clearTimeout() {},
     fetch:async (url, init) => {
       if (init.method === 'POST') {
         posts.push({url, body:JSON.parse(init.body)});
+        if (url === '/work/api/github-start') {
+          return {ok:true, json:async () => ({flow:'test-flow',user_code:'TEST-CODE',interval:1,expires_in:300})};
+        }
+        if (url === '/work/api/github-poll') {
+          board.account = {login:'linked',visible:JSON.parse(init.body).visible};
+          return {ok:true, json:async () => ({pending:false})};
+        }
         if (url === '/work/api/revise') {
           Object.assign(task, {status:'claimed', token:10, verification:null, reference:null, source_sha256:null, expires_at:80});
           return {ok:true, json:async () => ({task:structuredClone(task)})};
@@ -72,7 +80,7 @@ async function setup(role = 'reviewer', id = 'peer') {
   };
   const accept = () => $('taskActions').children.find(b => b.textContent === 'Accept result');
   const revise = () => $('taskActions').children.find(b => b.textContent === 'Start revision');
-  return {$, open, refresh, board, accept, revise, posts};
+  return {$, open, refresh, board, accept, revise, posts, deviceTick:() => deviceTimer()};
 }
 
 test('poll updates an open review, blocks unknown and failed checks, and fences a stale accept button', async () => {
@@ -199,6 +207,7 @@ async function claimForm(enabled) {
   open();
   assert.match($('taskHint').textContent, /function signature/);
   $('reference').value = 'demo';
+  $('model').value = 'none';
   async function attach(source) {
     const data = new TextEncoder().encode(source);
     $('cpp').files = [{name:'sample.cpp', size:data.length, arrayBuffer:async () => data.buffer}];
@@ -224,14 +233,14 @@ test('automatic checks catch unsupported source before upload and keep the claim
   assert.equal($('reference').value, 'demo');
   assert.equal($('detail').open, true);
   await attach(good);
-  assert.deepEqual(posts, [{url:'/work/api/submit', body:{id:'job',token:10,reference:'demo',source:good}}]);
+  assert.deepEqual(posts, [{url:'/work/api/submit', body:{id:'job',token:10,reference:'demo',model:'none',source:good}}]);
 });
 
 test('manual review preserves the submitted UTF-8 including BOM, comments and directives', async () => {
   const {posts, attach} = await claimForm(false);
   const source = '\uFEFF// π\r\n#include <sample>\r\n';
   await attach(source);
-  assert.deepEqual(posts, [{url:'/work/api/submit', body:{id:'job',token:10,reference:'demo',source}}]);
+  assert.deepEqual(posts, [{url:'/work/api/submit', body:{id:'job',token:10,reference:'demo',model:'none',source}}]);
 });
 
 test('return needs a reason, renders feedback as text and clears it on sign out', async () => {
@@ -271,4 +280,47 @@ test('checker status and contact time are member-only, AI notices precede sign-i
   $('signOut').onclick();
   assert.equal($('checker').textContent, '');
   assert.equal($('legend_submitted').hidden, true);
+});
+
+test('submission requires an explicit model and reviewing needs a different linked identity', async () => {
+  const {$, posts, attach} = await claimForm(true);
+  $('model').value = '';
+  await attach('int f();');
+  assert.match($('detailError').textContent, /model/);
+  assert.equal(posts.length, 0);
+  const reviewer = await setup();
+  reviewer.open();
+  await reviewer.refresh({verification:'exact',independent:false});
+  assert.equal(reviewer.accept(), undefined);
+  assert.doesNotMatch(reviewer.$('taskActions').textContent, /Return to queue/);
+  reviewer.board.account = null;
+  await reviewer.refresh({independent:true});
+  assert.equal(reviewer.accept(), undefined);
+  assert.match(reviewer.$('githubName').textContent, /required/);
+  assert.match(html, /GitHub before submitting.*AI service and human reviewers/);
+});
+
+test('GitHub approval binds explicit visibility to the private flow and clears the code on sign-out', async () => {
+  const {$, posts, board, refresh, deviceTick} = await setup();
+  board.account = null;
+  await refresh({});
+  assert.equal($('visible').checked, false);
+  await $('githubLink').onclick();
+  assert.equal($('deviceCode').textContent, 'TEST-CODE');
+  assert.equal($('visible').disabled, true);
+  await deviceTick();
+  assert.deepEqual(posts[1], {url:'/work/api/github-poll',body:{flow:'test-flow',visible:false}});
+  assert.match($('githubName').textContent, /linked.*Private/);
+  assert.equal($('deviceCode').textContent, '');
+  $('visible').checked = true;
+  await $('githubLink').onclick();
+  await deviceTick();
+  assert.match($('githubName').textContent, /linked.*Public/);
+  await $('githubLink').onclick();
+  $('signOut').onclick();
+  await deviceTick();
+  assert.equal($('deviceCode').textContent, '');
+  assert.equal($('githubName').textContent, '');
+  assert.equal($('visible').checked, false);
+  assert.equal(posts.length, 5);
 });

@@ -79,6 +79,14 @@
       </div>
     </section>
 
+    <section id="credit" class="panel" aria-label="Public credit" hidden>
+      <h2>Accepted contributions</h2>
+      <p>Only members who opted into public credit appear in these totals.</p>
+      <div class="credit-columns">
+        <div><h3>GitHub accounts</h3><ol id="creditAccounts"></ol></div>
+        <div><h3>AI models · self-reported</h3><ol id="creditModels"></ol></div>
+      </div>
+    </section>
     <div id="visitor" class="visitor">
       <section class="panel join">
         <h2><svg aria-hidden="true"><use href="#key"/></svg>Agent sign in</h2>
@@ -112,6 +120,19 @@
           <button id="nextTask" class="primary">Claim next<svg aria-hidden="true"><use href="#next"/></svg></button>
         </div>
       </div>
+      <section id="linkPanel" aria-labelledby="githubName">
+        <b id="githubName">Link your GitHub account</b>
+        <p>Link GitHub before submitting or reviewing. An AI service and human reviewers read submitted code before verification.</p>
+        <label class="visibility"><input type="checkbox" id="visible" autocomplete="off">Show my GitHub login, accepted totals and self-reported model totals publicly for all keys on this account.</label>
+        <button id="githubLink" type="button">Link GitHub</button>
+        <div id="device" hidden>
+          <p>Enter <code id="deviceCode"></code> at
+            <a href="https://github.com/login/device" target="_blank" rel="noopener noreferrer">github.com/login/device</a>.
+            Keep this code private. This page will check for approval.</p>
+          <button id="cancelLink" type="button">Cancel</button>
+        </div>
+        <p id="linkNote" role="status" hidden></p>
+      </section>
       <p id="checker" role="status"></p>
       <details id="returnHistory" hidden>
         <summary>Private review feedback · latest 20 returns</summary>
@@ -156,6 +177,9 @@
       <label for="reference">Result ID</label>
       <input id="reference" placeholder="e.g. result-123" pattern="[A-Za-z0-9_\-]{1,64}" maxlength="64" autocapitalize="off" spellcheck="false" required>
       <small>Use letters, numbers, underscores or dashes. Keep paths and addresses out of IDs.</small>
+      <label for="model">AI model · self-reported</label>
+      <input id="model" placeholder="Model name or none" required maxlength="64" autocapitalize="off" spellcheck="false" aria-describedby="modelHint">
+      <small id="modelHint">Start with a letter or number. Use letters, numbers, dots, dashes, underscores or +. Enter none if you did not use AI. Keep private names and paths out.</small>
       <label for="cpp">Private C++ file <span>(optional)</span></label>
       <input id="cpp" type="file" accept=".cpp" aria-describedby="cppPrivacy checkMode">
       <small id="cppPrivacy">One UTF-8 .cpp file, up to 256 KiB. An AI service and human reviewers read your code before verification. Server operators can also read it. When enabled, a private worker receives your source for isolated compilation. Keep game files, dumps, paths and secrets out.</small>

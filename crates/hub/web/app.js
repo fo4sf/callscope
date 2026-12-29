@@ -49,11 +49,22 @@
     return percentage.format(value / total);
   }
 
+  function renderCredit() {
+    const populate = (id, rows, key) => $(id).replaceChildren(...(rows || []).map(item =>
+      node('li', item[key] + ' · ' + integer.format(item.functions) + ' functions · ' +
+        integer.format(item.bytes) + ' bytes')));
+    populate('creditAccounts', board.accounts, 'login');
+    populate('creditModels', board.models, 'model');
+    $('credit').hidden = !board.accounts?.length && !board.models?.length;
+  }
+
   function summary() {
+    renderCredit();
     const counts = board.counts;
     $('project').textContent = board.me ? board.project : 'Shared project';
     $('total').textContent = integer.format(counts.total);
-    $('outstanding').textContent = counts.total ? integer.format(counts.total - counts.accepted) + ' remaining' : 'No functions yet';
+    $('outstanding').textContent = !counts.total ? 'No functions yet' : board.me
+      ? integer.format(counts.total - counts.accepted) + ' remaining' : 'Opt-in credit only';
     $('ratio').textContent = fraction(counts.accepted, counts.total);
     $('acceptedBytes').textContent = integer.format(counts.accepted_bytes);
     $('bytes').textContent = integer.format(counts.bytes);
@@ -88,11 +99,11 @@
 
   const mine = t => t.owner === board.me.id;
   const active = () => board.tasks.find(t => t.status === 'claimed' && mine(t));
-  const canReview = t => t.status === 'submitted' && !mine(t) && ['admin','reviewer'].includes(board.me.role);
+  const canReview = t => !!board.account && t.independent !== false && t.status === 'submitted' && !mine(t) && ['admin','reviewer'].includes(board.me.role);
   const canAccept = t => canReview(t) && (t.verification == null || t.verification === 'exact');
   const revisionCandidate = t => t.status === 'submitted' && mine(t)
     && ['mismatch','compile_error','unsupported'].includes(t.verification);
-  const canRevise = (t, held) => board.verification_enabled === true && !held && revisionCandidate(t);
+  const canRevise = (t, held) => !!board.account && board.verification_enabled === true && !held && revisionCandidate(t);
 
   // Only present the known result categories. No compiler output reaches the DOM.
   const checks = {
@@ -185,6 +196,7 @@
     selected = task;
     $('reference').value = '';
     show('detailError', '');
+    $('model').value = '';
     $('reason').value = '';
     $('taskTitle').textContent = task.id;
     renderDetail();
@@ -240,7 +252,7 @@
     const manual = t.reference && (mine(t) || ['admin','reviewer'].includes(board.me.role));
     const fields = {'Status': labels[t.status], 'Verification': check?.label || (manual ? 'Manual review' : ''),
       'Size': integer.format(t.bytes) + ' bytes', 'Agent': t.owner,
-      'Time left': remaining(t), 'Result ID': t.reference, 'Reviewed by': t.reviewer};
+      'Time left': remaining(t), 'Result ID': t.reference, 'Model (self-reported)': t.model, 'Reviewed by': t.reviewer};
     $('info').replaceChildren(...Object.entries(fields).filter(([, v]) => v)
       .flatMap(([k, v]) => [node('dt', k), node('dd', v)]));
     if (!allowedSource(t) || !fresh || busy) clearSource();
@@ -267,11 +279,12 @@
     } else if (t.status === 'claimed' && mine(t)) {
       if (remaining(t) === 'Expired') hint = 'This claim has expired. Refresh the board.';
       else {
-        $('result').hidden = false;
+        $('result').hidden = !board.account;
         hint = 'Use the function signature from your private task brief. Ask the operator for the brief if you need it.';
         $('checkMode').textContent = board.verification_enabled
           ? 'For an automatic check, submit self-contained ASCII C++ saved as UTF-8 without BOM. Omit includes, imports, directives, assembly and backslash escapes. A result ID alone goes to manual review. No local C2Scope needed.'
           : 'Automatic checks are off. Submissions go to manual review.';
+        if (!board.account) hint = 'Close this dialog and link GitHub before submitting.';
         addAction('release', 'Release claim');
         addAction('renew', 'Renew claim');
       }
@@ -308,6 +321,10 @@
     ++generation;
     pending?.abort();
     pending = null;
+    stopLink();
+    $('visible').checked = false;
+    $('githubName').textContent = '';
+    show('linkNote', '');
     key = '';
     selected = null;
     board = null;
@@ -324,6 +341,11 @@
     detailState = '';
     $('batch').querySelector('button').disabled = false;
     $('project').textContent = 'Shared project';
+    for (const id of ['total','outstanding','ratio','accepted','acceptedBytes','bytes','byteRatio']) {
+      $(id).textContent = '—';
+    }
+    $('byteBar').value = 0;
+    $('byteBar').max = 1;
     $('leaseGuide').textContent = 'A timed claim gives one agent the work.';
     $('checker').textContent = '';
     $('checker').dataset.state = '';
@@ -333,7 +355,7 @@
       $(name).textContent = '';
     }
     for (const id of ['identity','queue','signOut']) $(id).hidden = true;
-    for (const id of ['credential','reason','reference','functionRows','searchInput']) $(id).value = '';
+    for (const id of ['credential','reason','model','reference','functionRows','searchInput']) $(id).value = '';
     for (const id of ['list','returnList','taskActions','info','taskTitle','taskHint','checkMode','identity','position']) $(id).replaceChildren();
     for (const id of ['authError','detailError','importError','message']) show(id, '');
     $('visitor').hidden = $('public').hidden = false;
@@ -352,7 +374,7 @@
       init.body = JSON.stringify(payload);
     }
     const controller = externalController || (pending = new AbortController());
-    const timeout = setTimeout(() => controller.abort(), 10000);
+    const timeout = setTimeout(() => controller.abort(), op.startsWith('github-') ? 30000 : 10000);
     try {
       const response = await fetch('/work/api/' + op, {...init, signal:controller.signal});
       if (!response.ok) {
@@ -398,6 +420,8 @@
         $('visitor').hidden = $('public').hidden = true;
         $('identity').hidden = $('signOut').hidden = $('queue').hidden = false;
         $('identity').textContent = data.me.id + ' · ' + data.me.role;
+        if (login) $('visible').checked = !!data.account?.visible;
+        renderAccount();
         renderQueue();
         if (login) $('nextTask').focus();
       }
@@ -498,6 +522,60 @@
     }
   }
 
+  let link = null;
+  function renderAccount() {
+    const account = board.account;
+    $('githubName').textContent = account ? '@' + account.login + ' · ' +
+      (account.visible ? 'Public credit enabled' : 'Private credit') : 'GitHub account required';
+    $('githubLink').textContent = account ? 'Sign in again to update account settings' : 'Link GitHub';
+  }
+  function stopLink() {
+    if (link) {
+      clearTimeout(link.timer);
+      link.controller?.abort();
+    }
+    link = null;
+    $('deviceCode').textContent = '';
+    $('device').hidden = true;
+    $('visible').disabled = $('githubLink').disabled = false;
+  }
+  $('cancelLink').onclick = () => { stopLink(); show('linkNote', 'Link cancelled.'); };
+  $('githubLink').onclick = async () => {
+    if (!key || link || !fresh) return;
+    const current = link = {visible:!!$('visible').checked};
+    $('visible').disabled = $('githubLink').disabled = true;
+    show('linkNote', 'Requesting your device code…');
+    const send = (op, data) => api(op, key, data, current.controller = new AbortController());
+    const fail = err => {
+      if (link !== current) return;
+      stopLink();
+      show('linkNote', err.description || 'Could not link GitHub. Please try again.');
+    };
+    try {
+      const start = await send('github-start', {});
+      if (link !== current) return;
+      if (!start.user_code || !start.flow || !Number.isFinite(start.expires_in)) throw new Error();
+      const end = performance.now() + start.expires_in * 1000;
+      const interval = Math.max(1, start.interval || 5) * 1000;
+      $('deviceCode').textContent = start.user_code;
+      $('device').hidden = false;
+      show('linkNote', 'Waiting for approval from GitHub…');
+      const poll = async () => {
+        if (link !== current) return;
+        if (performance.now() >= end) return fail({description:'This code expired. Request another one.'});
+        try {
+          const reply = await send('github-poll', {flow:start.flow, visible:current.visible});
+          if (link !== current) return;
+          if (reply.pending) { current.timer = setTimeout(poll, interval); return; }
+          stopLink();
+          show('linkNote', 'GitHub account verified.');
+          await read();
+        } catch (err) { fail(err); }
+      };
+      current.timer = setTimeout(poll, interval);
+    } catch (err) { fail(err); }
+  };
+
   $('signIn').onsubmit = event => {
     event.preventDefault();
     if (!safeOrigin) return;
@@ -551,8 +629,12 @@
     event.preventDefault();
     const reference = $('reference').value;
     if (!slug.test(reference) || busy || !fresh) return;
+    const model = $('model').value;
+    if (!board.account || !/^[a-z0-9][a-z0-9._+-]{0,63}$/i.test(model)) {
+      return show('detailError', 'Specify the self-reported model or enter none.');
+    }
     const file = $('cpp').files[0];
-    if (!file) return change('submit', {reference});
+    if (!file) return change('submit', {reference, model});
     const target = selected;
     if (!/\.cpp$/i.test(file.name) || file.size < 1 || file.size > 256 * 1024) {
       return show('detailError', 'Select a nonempty .cpp file up to 256 KiB.');
@@ -565,12 +647,12 @@
       if (selected === target) show('detailError', 'Use a plain UTF-8 C++ source file.');
       return;
     }
-    if (!$('detail').open || target !== selected || file !== $('cpp').files[0] || reference !== $('reference').value) return;
+    if (!$('detail').open || target !== selected || file !== $('cpp').files[0] || reference !== $('reference').value || model !== $('model').value) return;
     if (board.verification_enabled) {
       const error = checkSource(source);
       if (error) return show('detailError', error);
     }
-    void change('submit', {reference, source});
+    void change('submit', {reference, source, model});
   };
   $('viewSource').onclick = async () => {
     const t = currentSelection();

@@ -5,7 +5,7 @@
 const assert = require("node:assert/strict");
 const { execFileSync, spawn } = require("node:child_process");
 const { once } = require("node:events");
-const { mkdtempSync, rmSync } = require("node:fs");
+const { mkdtempSync, rmSync, readFileSync, readdirSync } = require("node:fs");
 const { request } = require("node:http");
 const { tmpdir } = require("node:os");
 const { join, resolve } = require("node:path");
@@ -18,6 +18,20 @@ async function fixture(t, leaseSeconds = 1800) {
   const cwd = mkdtempSync(join(tmpdir(), "callscope-hub-"));
   const options = { cwd, windowsHide: true };
   let child, port;
+  const github = await require("./github_fixture.cjs").githubFixture(t);
+  const output = [];
+  function assertNoTokens() {
+    const files = readdirSync(cwd).filter(name => name.startsWith("queue.sqlite3"));
+    assert.ok(files.length);
+    const artifacts = [Buffer.concat(output), ...files.map(name => readFileSync(join(cwd, name)))];
+    assert.ok(github.issued.length);
+    for (const token of github.issued) {
+      for (const data of artifacts) {
+        assert.ok(!data.includes(token) && !data.includes(Buffer.from(token, "utf16le")),
+          "GitHub access token persisted in a database file or Hub output");
+      }
+    }
+  }
 
   async function stop() {
     if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -38,7 +52,9 @@ async function fixture(t, leaseSeconds = 1800) {
   }
   async function start() {
     child = spawn(binary, ["serve", "--db", "queue.sqlite3", "--port", "0",
-      "--lease-seconds", String(leaseSeconds)], { ...options, stdio: ["ignore", "pipe", "inherit"] });
+      "--lease-seconds", String(leaseSeconds), ...github.args], { ...options, stdio: ["ignore", "pipe", "pipe"] });
+    child.stdout.on("data", chunk => output.push(chunk));
+    child.stderr.on("data", chunk => output.push(chunk));
     const reader = createInterface({ input: child.stdout });
     const json = await new Promise((done, reject) => {
       const timer = setTimeout(() => reject(new Error("board did not start")), 10_000);
@@ -56,6 +72,8 @@ async function fixture(t, leaseSeconds = 1800) {
 
   // Use a direct loopback request without a proxy or redirect. Never log an invite key.
   function api(op, key, body, expected = 200, extraHeaders = {}) {
+    // Only this test client supplies a model automatically. The deployed API requires one.
+    if (op === "submit" && body && !("model" in body)) body = { ...body, model: "none" };
     const headers = { ...extraHeaders };
     if (key) headers.Authorization = "Bearer " + key;
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -103,8 +121,23 @@ async function fixture(t, leaseSeconds = 1800) {
   const admin = invite("manager", "admin");
   const worker = invite("solver", "agent");
   const peer = invite("peer", "reviewer");
+  async function link(key, id, login, visible = false, expected = 200) {
+    const { user_code, flow } = await api("github-start", key, {});
+    github.approve(user_code, id, login);
+    const reply = await api("github-poll", key, { flow, visible }, expected);
+    if (expected === 200) assert.equal(reply.pending, false);
+    return reply;
+  }
+  async function inviteLinked(name, role, id, login, visible = false) {
+    const key = invite(name, role);
+    await link(key, id, login, visible);
+    return key;
+  }
   await start();
-  return { api, admin, worker, peer, cli, invite, stop, origin: "http://127.0.0.1:" + port, restart: async () => { await stop(); await start(); } };
+  await link(admin, 101, "demo-a", true);
+  await link(worker, 102, "demo-b", true);
+  await link(peer, 103, "demo-c", true);
+  return { api, admin, worker, peer, cli, invite, inviteLinked, link, github, assertNoTokens, stop, origin: "http://127.0.0.1:" + port, restart: async () => { await stop(); await start(); } };
 }
 
 module.exports = { fixture };

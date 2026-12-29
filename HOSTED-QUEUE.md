@@ -2,7 +2,7 @@
 
 Use one server for a team working from different computers. A visitor sees aggregate progress. Each invited participant gets an individual key. The server owns the claims, expiry times and review record. By default a reviewer evaluates each submission manually. With [automatic verification](VERIFICATION.md) enabled, a private Windows worker pulls new C++ submissions, compiles them in isolation and reports the result. Contributors can use a browser without installing C2Scope. This optional service builds separately from the published CallScope desktop CLI.
 
-**Before signing in or submitting through the API**, make sure you may share your source with the board's reviewers and AI screening service. An AI service and authorized reviewers may read your source before verification. The automatic checker runs only when the operator starts it. The board retains waiting submissions until they are checked or returned.
+**Before signing in or submitting through the API**, make sure you may share your source with the board's reviewers and AI screening service. An AI service and authorized reviewers can read your source before verification. Reviewers can also inspect the resulting submission afterward. The automatic checker runs only when the operator starts it. The board retains waiting submissions until they are checked or returned.
 
 ## Run a new board
 
@@ -22,8 +22,16 @@ callscope-hub init --db project.sqlite3 --project demo
 callscope-hub invite --db project.sqlite3 --id manager --role admin
 callscope-hub invite --db project.sqlite3 --id solver --role agent
 callscope-hub invite --db project.sqlite3 --id peer --role reviewer
-callscope-hub serve --db project.sqlite3 --port 7851 --lease-seconds 1800
+callscope-hub serve --db project.sqlite3 --port 7851 --lease-seconds 1800 --github-client-id "$GITHUB_CLIENT_ID"
 ```
+
+### GitHub identity and credit
+
+Configure a dedicated GitHub app with device flow enabled and no extra permissions. Supply the public client ID at startup. There is no client secret. The Hub uses the installed system curl executable for fixed GitHub endpoints and the system trust store. Device authorization requires `/usr/bin/curl` on Linux or the system copy of `curl.exe` on Windows. No key, access token or device code goes on a command line. The Hub requests no scopes, reads the authenticated profile once and discards the token. Without a client ID, new links are unavailable. Tests use an isolated loopback provider with disposable identities. Never configure a test provider on a shared board.
+
+Sign in using the private invitation, then choose **Link GitHub**. Check the displayed code at GitHub's device authorization page. Only approve a code you personally requested. The invitation remains the private credential for subsequent requests. A numeric GitHub ID binds the membership permanently. A login rename changes only the display name. A second key linked to the same ID shares limits and cannot review the first key's work. Old board files upgrade to schema 3 on open. Back up the database including journals first. Existing invitees must link before submitting or reviewing, including before an old submission can receive independent review.
+
+Public credit is opt-in. Signing in again updates the account-wide choice across keys and existing work. Accepted function and byte totals include only consenting authors. Private member statistics can therefore exceed public progress. The two public credit lists group the same accepted work by account and by self-reported model. Never add the two lists together. Historical rows with no model have no model attribution. New submissions require a self-reported model label or `none`. Use up to 64 ASCII letters, digits, periods, underscores, plus signs or hyphens starting with a letter or digit. Labels are stored in lowercase and may become public.
 
 Save each invitation's `key` privately when issued. The CLI prints it once. Transfer each key privately to that one participant. Avoid shell transcripts, shared logs, URLs and chat threads. The operator can replace a lost key using `rotate --db project.sqlite3 --id solver`, or disable it with `revoke --db project.sqlite3 --id solver`. Rotation preserves the identity and reactivates it if revoked. Revocation stops subsequent API authentication. A previously held lease remains until expiry. Reuse a person's ID only for that same person.
 
@@ -31,7 +39,7 @@ For a local trial use [the dashboard](http://127.0.0.1:7851/work/). Open separat
 
 1. The admin signs in and opens **Add functions**. The only import columns are an opaque function ID and byte count, one comma-separated pair per line. No header. For example, paste the two lines below.
 2. The agent signs in, selects **Claim next** or claims a particular function. Work happens locally. Renew the lease before it expires or release it.
-3. Submit a result ID and one private UTF-8 `.cpp` file. The attachment is optional only on a manual board. The file is sent only on explicit submission. The board allows reading an attachment after checking its digest. The Hub stores source privately and passes it to the configured worker when verification is enabled. Nothing is sent to GitHub.
+3. Submit a result ID and one private UTF-8 `.cpp` file. The attachment is optional only on a manual board. The file is sent only on explicit submission. The board allows reading an attachment after checking its digest. The Hub stores source privately and passes it to the configured worker when verification is enabled. The Hub sends GitHub the sign-in request only. Submitted source stays out of GitHub.
 4. A different invited reviewer or admin checks the result independently and accepts it or returns it to the queue. An automatically checked submission requires an exact result before acceptance. An author can choose **Start revision** after a mismatch, compiler error or unsupported result, provided they have no other live claim. Previous submissions remain private and immutable. Manual acceptance is a review decision only.
 
 ```text
@@ -43,7 +51,7 @@ job-002,512
 
 | Audience | Data |
 |---|---|
-| Public | Totals for functions and bytes, including accepted totals |
+| Public | Inventory totals and consented accepted totals grouped by account and self-reported model |
 | Invited members | Function IDs, sizes, queue status, claim holder, token, expiry and reviewer |
 | Original submitting identity, reviewers and admins | Private result references, optional C++ and SHA-256 for their authorized submissions |
 | Dedicated verifier credential | Newly queued private source and its task metadata, leased one attempt per request while enabled |
@@ -62,9 +70,11 @@ Use the canonical HTTPS origin and the `/work/api/` prefix. Only requests from t
 | GET | `board` | none | Without a key, public totals only. Members also get identity, private tasks and `checker` with state, last contact and waiting count. |
 | POST | `import` | `{"functions":[{"id":"job-001","bytes":128}]}` | Admin only. A conflicting size rolls back the batch. Identical metadata is safe to retry. |
 | POST | `next` | `{}` | Resume your current claim, otherwise claim the first ready ID in lexical order. A null task means no work available now. |
+| POST | `github-start` | `{}` | Invitation required. Show the user code and verification URL privately. Keep `flow` in memory only. |
+| POST | `github-poll` | `{"flow":"…","visible":false}` | Use the same key, wait at least `interval` seconds between polls, stop after `expires_in`, and stop on success or denial. Only set `visible` with consent. |
 | POST | `claim` | `{"id":"job-001"}` | Claim that one ID. Keep the returned task token. |
 | POST | `renew` or `release` | `{"id":"job-001","token":17}` | Renew a live assignment or release it. |
-| POST | `submit` | `{"id":"job-001","token":17,"reference":"review-a","source":"int example() { return 1; }"}` | Only a manual board allows omitting `source`. No implicit upload or URL fetch. |
+| POST | `submit` | `{"id":"job-001","token":17,"reference":"review-a","model":"none","source":"int example() { return 1; }"}` | Only a manual board allows omitting `source`. No implicit upload or URL fetch. |
 | POST | `source` | `{"id":"job-001","token":17}` | Author or review team only. Returns ID, token, SHA-256 and original source text. |
 | POST | `revise` | `{"id":"job-001","token":17}` | Author only after `mismatch`, `unsupported` or `compile_error` with verification enabled and no other active claim. Save the new claim token. |
 | POST | `return` | `{"id":"job-001","token":17,"reason":"Please check the return type."}` | A reviewer must give a plain-text reason of 1–1,000 characters. Only the author and reviewers see it in history. |
@@ -77,7 +87,7 @@ Always use the token from the server in place of the example number. It identifi
 
 ### PowerShell agent example
 
-Run on the invited machine. Supply `CALLSCOPE_HUB_URL` as the trusted absolute HTTPS URL ending in `/work/` and inject `CALLSCOPE_HUB_KEY` privately. These commands claim or resume one task.
+Run on the invited machine after linking the account. Replace the example model label with the model actually used. Supply `CALLSCOPE_HUB_URL` as the trusted absolute HTTPS URL ending in `/work/` and inject `CALLSCOPE_HUB_KEY` privately. These commands claim or resume one task.
 
 ```powershell
 $base = [uri]$env:CALLSCOPE_HUB_URL
@@ -96,7 +106,7 @@ $claim | Select-Object id,bytes,expires_at
 Keep the claim alive during long work using `Invoke-CallScopeHubAction renew $attempt`. Submit the reference after local review. Include the source only after approving the file for transfer.
 
 ```powershell
-$result = $attempt + @{ reference = 'review-a' }
+$result = $attempt + @{ reference = 'review-a'; model = 'none' }
 # Required for automatic verification after explicit file review
 $result.source = [IO.File]::ReadAllText((Resolve-Path -LiteralPath './candidate.cpp').Path)
 Invoke-CallScopeHubAction submit $result

@@ -32,7 +32,7 @@ pub enum Action<'a> {
     Renew(&'a str, i64),
     Release(&'a str, i64),
     Revise(&'a str, i64),
-    Submit(&'a str, i64, &'a str, Option<&'a str>),
+    Submit(&'a str, i64, &'a str, Option<&'a str>, &'a str),
     Accept(&'a str, i64),
     Return(&'a str, i64, &'a str),
 }
@@ -99,6 +99,7 @@ pub fn init(db: &Connection) -> Result<(), Error> {
     )?;
     jobs::init(db)?;
     crate::quota::init(db)?;
+    crate::accounts::init(db)?;
     Ok(())
 }
 
@@ -152,6 +153,7 @@ struct Task {
     reviewer: Option<String>,
     source_sha256: Option<String>,
     verification: Option<String>,
+    model: Option<String>,
 }
 
 impl Task {
@@ -167,6 +169,7 @@ impl Task {
             reviewer: row.get(7)?,
             source_sha256: row.get(8)?,
             verification: row.get(9)?,
+            model: row.get(10)?,
         })
     }
 
@@ -179,13 +182,14 @@ impl Task {
         self.reviewer = None;
         self.source_sha256 = None;
         self.verification = None;
+        self.model = None;
     }
 }
 
 fn task(db: &Connection, id: &str) -> Result<Task, Error> {
     db.query_row(
-        "SELECT id,bytes,status,owner,token,expires_at,reference,reviewer,source_sha256,c.state
-         FROM hub_tasks LEFT JOIN hub_checks c USING(token) WHERE id=?1",
+        "SELECT id,bytes,status,owner,token,expires_at,reference,reviewer,source_sha256,c.state,m.model
+         FROM hub_tasks LEFT JOIN hub_checks c USING(token) LEFT JOIN hub_models m USING(token) WHERE id=?1",
         [id],
         Task::from_row,
     )
@@ -198,13 +202,9 @@ fn task(db: &Connection, id: &str) -> Result<Task, Error> {
 pub fn board(db: &mut Connection, private: bool, now: i64) -> Result<Value, Error> {
     let tx = db.transaction()?;
     if !private {
-        let counts = tx.query_row(
-            "SELECT count(*),coalesce(sum(bytes),0),count(*) FILTER(WHERE status='accepted'),
-                coalesce(sum(bytes) FILTER(WHERE status='accepted'),0) FROM hub_tasks", [],
-            |r| Ok(json!({"total":r.get::<_,i64>(0)?, "bytes":r.get::<_,i64>(1)?,
-                "accepted":r.get::<_,i64>(2)?, "accepted_bytes":r.get::<_,i64>(3)?})))?;
+        let result=crate::accounts::public(&tx)?;
         tx.commit()?;
-        return Ok(json!({"counts":counts}));
+        return Ok(result);
     }
     let counts = tx.query_row(
         "SELECT count(*) FILTER(WHERE status='ready' OR expires_at<=?1),
@@ -233,8 +233,8 @@ pub fn board(db: &mut Connection, private: bool, now: i64) -> Result<Value, Erro
             "SELECT id,bytes,status,owner,token,expires_at,reference,reviewer,source_sha256,
              CASE WHEN c.deadline<=?1 THEN
                 CASE WHEN c.attempts>=?2 THEN 'held' ELSE 'queued' END
-             ELSE c.state END
-             FROM hub_tasks LEFT JOIN hub_checks c USING(token) ORDER BY id",
+             ELSE c.state END, m.model
+             FROM hub_tasks LEFT JOIN hub_checks c USING(token) LEFT JOIN hub_models m USING(token) ORDER BY id",
         )?;
         for row in stmt.query_map(params![now, jobs::MAX_ATTEMPTS], Task::from_row)? {
             let mut t = row?;
@@ -425,6 +425,10 @@ pub fn act(
     let actor = actor.to_ascii_lowercase();
     let until = now + lease_seconds;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if matches!(action,Submit(..)|Revise(..)|Accept(..)|Return(..))
+        && crate::accounts::identity(&tx,&actor)?.is_none() {
+        return Err(Error::Conflict("Link your GitHub account before submitting or reviewing."));
+    }
     let result = match action {
         Next => assign(&tx, &actor, None, now, until)?,
         Claim(id) if valid_key(id) => assign(&tx, &actor, Some(id), now, until)?,
@@ -451,7 +455,7 @@ pub fn act(
         }
         Renew(id, token)
         | Release(id, token)
-        | Submit(id, token, _, _)
+        | Submit(id, token, _, _, _)
         | Accept(id, token)
         | Return(id, token, _) => {
             if !valid_key(id) || token <= 0 {
@@ -463,7 +467,8 @@ pub fn act(
             }
             let mine = t.owner.as_deref() == Some(actor.as_str());
             if matches!(action, Accept(..) | Return(..)) {
-                if !can_review || mine {
+                let author=crate::accounts::identity(&tx,t.owner.as_deref().unwrap_or_default())?;
+                if !can_review || mine || author.is_none() || author==crate::accounts::identity(&tx,&actor)? {
                     return Err(Error::Conflict("independent reviewer required"));
                 }
                 if t.status != "submitted" {
@@ -481,10 +486,17 @@ pub fn act(
                     t.clear();
                     "release"
                 }
-                Submit(_, _, reference, body) => {
+                Submit(_, _, reference, body, model) => {
                     if !valid_key(reference) {
                         return Err(Error::Invalid("expected an opaque result reference"));
                     }
+                    if !model.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                        || model.len()>64 || !model.bytes().all(|b|b.is_ascii_alphanumeric() || matches!(b,b'_'|b'.'|b'+'|b'-')) {
+                        return Err(Error::Invalid("Specify a model label of 1–64 characters or none."));
+                    }
+                    let model=model.to_ascii_lowercase();
+                    tx.execute("INSERT INTO hub_models(token,model) VALUES(?1,?2)",params![token,model])?;
+                    t.model=Some(model);
                     crate::quota::check(&tx, &actor, now, body.map_or(0, str::len))?;
                     if let Some(body) = body {
                         t.source_sha256 = Some(attach(&tx, id, token, &actor, body)?);
@@ -535,6 +547,7 @@ mod tests {
     fn seeded() -> Connection {
         let mut db = Connection::open_in_memory().unwrap();
         init(&db).unwrap();
+        crate::accounts::seed(&db);
         import(&mut db, &[("b".into(), 17), ("a".into(), 19)], 100).unwrap();
         db
     }
@@ -573,7 +586,7 @@ mod tests {
         assert_eq!(perform(&mut db, "sam", Next, 102), first);
         let token = first["token"].as_i64().unwrap();
         assert!(act(&mut db, "sam", false, Claim("b"), 103, 10).is_err());
-        for action in [Claim("a"), Renew("a", token), Release("a", token), Submit("a", token, "R1", None)] {
+        for action in [Claim("a"), Renew("a", token), Release("a", token), Submit("a", token, "R1", None, "none")] {
             assert!(act(&mut db, "bob", true, action, 104, 10).is_err());
         }
         assert_eq!(events(&db), 3);
@@ -602,7 +615,7 @@ mod tests {
         assert!(act(&mut db, "sam", true, Renew("a", expired), 110, 10).is_err());
         let renewed = perform(&mut db, "sam", Claim("a"), 110);
         assert_ne!(renewed["token"], expired);
-        assert!(act(&mut db, "sam", false, Submit("a", expired, "old", None), 111, 10).is_err());
+        assert!(act(&mut db, "sam", false, Submit("a", expired, "old", None, "none"), 111, 10).is_err());
         assert_eq!(events(&db), 5); // Two imports, first claim, expiry and new claim.
     }
 
@@ -611,9 +624,9 @@ mod tests {
         let mut db = seeded();
         let token = perform(&mut db, "worker", Next, 100)["token"].as_i64().unwrap();
         for reference in ["", "C:/temp/out.cpp", "https://example.com", "file\nname"] {
-            assert!(act(&mut db, "worker", false, Submit("a", token, reference, None), 101, 10).is_err());
+            assert!(act(&mut db, "worker", false, Submit("a", token, reference, None, "none"), 101, 10).is_err());
         }
-        perform(&mut db, "worker", Submit("a", token, "opaqueRef", None), 102);
+        perform(&mut db, "worker", Submit("a", token, "opaqueRef", None, "none"), 102);
         assert!(act(&mut db, "WORKER", true, Accept("a", token), 110, 10).is_err());
         assert!(act(&mut db, "peer", false, Accept("a", token), 110, 10).is_err());
         assert!(act(&mut db, "worker", true, Release("a", token), 110, 10).is_err());
@@ -622,7 +635,7 @@ mod tests {
         assert_eq!(returned["status"], "ready");
         assert!(returned["reference"].is_null());
         let replacement = perform(&mut db, "alex", Next, 113)["token"].as_i64().unwrap();
-        perform(&mut db, "alex", Submit("a", replacement, "nextRef", None), 114);
+        perform(&mut db, "alex", Submit("a", replacement, "nextRef", None, "none"), 114);
         assert!(act(&mut db, "peer", true, Accept("a", token), 115, 10).is_err());
         let verified = perform(&mut db, "peer", Accept("a", replacement), 116);
         assert_eq!(verified["reviewer"], "peer");
@@ -630,6 +643,8 @@ mod tests {
         assert!(act(&mut db, "peer", true, Return("a", replacement, "revise"), 117, 10).is_err());
         let public = board(&mut db, false, 118).unwrap();
         assert_eq!(public, json!({
+            "accounts":[{"login":"alex","functions":1,"bytes":19}],
+            "models":[{"model":"none","functions":1,"bytes":19,"self_reported":true}],
             "counts": {"accepted":1,
                        "total":2, "bytes":36, "accepted_bytes":19}
         }));
@@ -648,7 +663,7 @@ mod tests {
         let token = perform(&mut db, "alice", Next, 100)["token"].as_i64().unwrap();
         let cpp = "// synthetic π\r\nint increment(int x) {\n\treturn x + 1;\n}\n";
         let digest = format!("{:x}", Sha256::digest(cpp.as_bytes()));
-        let sub = perform(&mut db, "alice", Submit("a", token, "v1", Some(cpp)), 101);
+        let sub = perform(&mut db, "alice", Submit("a", token, "v1", Some(cpp), "none"), 101);
         assert_eq!(sub["source_sha256"], digest);
         assert!(sub.get("source").is_none());
         for private in [false, true] {
@@ -665,7 +680,7 @@ mod tests {
         assert!(returned["source_sha256"].is_null());
         let leased = perform(&mut db, "bob", Next, 104)["token"].as_i64().unwrap();
         assert!(matches!(source(&db, "bob", false, "a", token), Err(Error::Missing)));
-        perform(&mut db, "bob", Submit("a", leased, "v2", None), 105);
+        perform(&mut db, "bob", Submit("a", leased, "v2", None, "none"), 105);
         perform(&mut db, "peer", Accept("a", leased), 106);
         assert!(matches!(source(&db, "peer", true, "a", leased), Err(Error::Missing)));
         assert_eq!(source(&db, "alice", false, "a", token).unwrap(), saved);
@@ -680,14 +695,14 @@ mod tests {
         let at_limit = "π".repeat(MAX_SOURCE / 2);
         let oversized = format!("{at_limit}!");
         for body in ["", " \t\r\n", "x\0y", "a\u{1b}b", "z\u{85}", oversized.as_str()] {
-            let bad = Submit("a", token, "result", Some(body));
+            let bad = Submit("a", token, "result", Some(body), "none");
             assert!(matches!(act(&mut db, "sam", false, bad, 101, 10), Err(Error::Invalid(_))));
         }
         db.execute_batch(
             "CREATE TRIGGER fail_submission BEFORE INSERT ON hub_events
              WHEN NEW.kind='submit' BEGIN SELECT RAISE(ABORT, 'fail'); END;",
         ).unwrap();
-        let send = Submit("a", token, "result", Some(&at_limit));
+        let send = Submit("a", token, "result", Some(&at_limit), "none");
         assert!(matches!(act(&mut db, "sam", false, send, 102, 10), Err(Error::Sql(_))));
         assert_eq!(events(&db), 3);
         assert_eq!(task(&db, "a").unwrap().status, "claimed");

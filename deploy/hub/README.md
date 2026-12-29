@@ -24,7 +24,7 @@ sudo -u callscope-hub /usr/local/bin/callscope-hub init --db /var/lib/callscope-
 sudo -u callscope-hub /usr/local/bin/callscope-hub invite --db /var/lib/callscope-hub/project.sqlite3 --id operator --role admin
 ```
 
-4. Check the origin setting in [the unit](callscope-hub.service). Install the unit in `/etc/systemd/system`, verify it with `systemd-analyze verify`, reload systemd, and start the service after the owner has approved deployment. Check the backend before enabling the path.
+4. Configure the GitHub app for device sign-in with no extra scopes. Set `Environment=GITHUB_CLIENT_ID=...` under `[Service]` in a private service override using the app’s public client ID. Ensure `/usr/bin/curl` and trusted CA certificates are available to this user. Allow outbound HTTPS for GitHub authorization and authenticated profile lookup. Keep request bodies and authorization headers out of logs. Check the origin setting in [the unit](callscope-hub.service). Install the unit in `/etc/systemd/system`, verify it with `systemd-analyze verify`, reload systemd, and start the service after the owner has approved deployment. Check the backend before enabling the path.
 
 ```sh
 curl -fsS -H 'Host: board.example' http://127.0.0.1:7851/work/api/board
@@ -35,6 +35,6 @@ curl -fsS -H 'Host: board.example' http://127.0.0.1:7851/work/api/board
 
 ## Test and recover
 
-- Confirm the public API shows no tasks or identity. Check the cache bypass, the host and origin forwarded by the real proxy and the absence of request bodies or keys from logs. Exercise invite, import, worker claim, private synthetic upload, reviewer download, self-review denial, return, resubmission and acceptance. Verify that a different ordinary member cannot read the result. Confirm that reopening a browser requires a key and that a server restart preserves the queue.
+- Confirm the public API contains only inventory and opted-in credit. Link the invited test accounts separately and verify that two keys for one account cannot approve each other. Check the cache bypass, the host and origin forwarded by the real proxy and the absence of request bodies or keys from logs. Exercise invite, import, worker claim, private synthetic upload, reviewer download, self-review denial, return, resubmission and acceptance. Verify that a different ordinary member cannot read the result. Confirm that reopening a browser requires a key and that a server restart preserves the queue.
 - Decide on retention, storage monitoring, filesystem encryption and backup access before allowing real work. SQLite stores private C++ and returned attempts in plaintext. Back up through the SQLite online backup mechanism or with the service stopped and all files preserved. This design expects one active instance and local disk. Do not share an SQLite database over network storage.
 - If a deployment check fails, restore the previous web and proxy configuration, validate it and reload. Stop only `callscope-hub`. Keep its database and journals intact for offline inspection. Do not alter unrelated services, the original local viewer or desktop queues.

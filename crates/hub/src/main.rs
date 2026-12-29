@@ -1,5 +1,7 @@
 //! Dedicated, opt-in hosted coordinator. No game files, command runner or local queue access.
+mod accounts;
 mod api;
+mod oauth;
 mod db;
 mod jobs;
 mod quota;
@@ -20,7 +22,7 @@ const USAGE: &str = "CallScope Hub - one private SQLite database per hosted proj
   callscope-hub limits --db PATH [--id NAME] [--hourly N] [--waiting N] [--stored-bytes N]
   callscope-hub enable-verification --db PATH --pin SHA256
   callscope-hub disable-verification --db PATH
-  callscope-hub serve  --db PATH [--port 7851] [--origin https://your-host] [--lease-seconds 1800]
+  callscope-hub serve  --db PATH [--port 7851] [--origin https://your-host] [--lease-seconds 1800] [--github-client-id ID]
 
 Invite and rotate print a new private API key once. Rotate also reactivates a revoked identity.
 Enable-verification issues or rotates a worker-only key bound to this board's
@@ -64,7 +66,7 @@ async fn run() -> Result<()> {
         "limits" => &["--id","--hourly","--waiting","--stored-bytes"],
         "enable-verification" => &["--pin"],
         "disable-verification" => &[],
-        "serve" => &["--port", "--origin", "--lease-seconds"],
+        "serve" => &["--port", "--origin", "--lease-seconds","--github-client-id","--github-test-origin"],
         "" | "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(());
@@ -134,6 +136,10 @@ async fn run() -> Result<()> {
     if !(1..=86_400).contains(&lease_seconds) {
         return Err("lease duration must be 1 to 86400 seconds".into());
     }
+    if flag("--github-test-origin").is_some() && flag("--origin").is_some() {
+        return Err("the GitHub test origin is only available on a local test board".into());
+    }
+    let devices=oauth::Devices::new(flag("--github-client-id"),flag("--github-test-origin"))?;
     let listener = TcpListener::bind(("127.0.0.1",port)).await?;
     let (origin, host) = if let Some(origin) = flag("--origin") {
         (origin.to_string(),https_host(origin)?)
@@ -141,7 +147,7 @@ async fn run() -> Result<()> {
         let host = listener.local_addr()?.to_string();
         (format!("http://{host}"),host)
     };
-    let app = api::app(db,db::open(&path)?.0,project,host,origin.clone(),lease_seconds);
+    let app = api::app(db,db::open(&path)?.0,devices,project,host,origin.clone(),lease_seconds);
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     println!("{}",json!({"url":format!("{origin}/work/")}));

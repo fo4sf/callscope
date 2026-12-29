@@ -38,7 +38,7 @@ test("anonymous progress, invite checks, metadata-only imports and batch rollbac
   assert.equal(board.tasks[0].status, "ready");
   assert.equal(board.lease_seconds, 1800);
   const visitor = await api("board");
-  assert.deepEqual(visitor, { counts: { accepted: 0, bytes: first.bytes, accepted_bytes: 0, total: 1 } });
+  assert.deepEqual(visitor, { accounts: [], models: [], counts: { accepted: 0, bytes: first.bytes, accepted_bytes: 0, total: 1 } });
   assert.ok(!JSON.stringify(visitor).includes(first.id));
 });
 
@@ -103,7 +103,7 @@ test("a submission needs a different reviewer and remains private through return
   assert.equal((await api("next", worker, {})).task, null);
 
   const visitor = await api("board");
-  assert.deepEqual(Object.keys(visitor), ["counts"]);
+  assert.deepEqual(Object.keys(visitor).sort(), ["accounts","counts","models"]);
   assert.equal(visitor.counts.accepted, 1);
   assert.equal(visitor.counts.accepted_bytes, first.bytes);
   assert.doesNotMatch(JSON.stringify(visitor), /peer|manager|private|reference|token|exact/);
@@ -228,7 +228,7 @@ test("worker-only leases bind exact source and gate independent review without p
   const claim = { id, token };
   await api("submit", worker, { ...claim, reference, source });
   const before = await api("board");
-  assert.deepEqual(before, { counts: { total: 1, bytes: first.bytes, accepted: 0, accepted_bytes: 0 } });
+  assert.deepEqual(before, { accounts: [], models: [], counts: { total: 1, bytes: first.bytes, accepted: 0, accepted_bytes: 0 } });
   assert.ok(!("verification_enabled" in before));
   assert.ok(!JSON.stringify(before).includes(pin));
   await api("board", verifier, undefined, 401);
@@ -484,7 +484,7 @@ test("public totals refresh after a write and never share a member response", as
   const visitors = Array.from({ length: 60 }, () => api("board"));
   const member = api("board", worker);
   for (const snapshot of await Promise.all(visitors)) {
-    assert.deepEqual(snapshot, { counts: { total: 2, bytes: first.bytes + second.bytes,
+    assert.deepEqual(snapshot, { accounts: [], models: [], counts: { total: 2, bytes: first.bytes + second.bytes,
       accepted: 0, accepted_bytes: 0 } });
   }
   assert.equal((await member).tasks[0].owner, "solver");
@@ -498,7 +498,7 @@ test("checker contacts are private, pin-bound and show online, paused, offline a
   await api("submit", worker, { id, token, reference: "r", source: "int f();" });
   const board = async () => (await api("board", worker)).checker;
   const snapshot = await api("board");
-  assert.deepEqual(snapshot, { counts: { total: 1, bytes: first.bytes, accepted: 0, accepted_bytes: 0 } });
+  assert.deepEqual(snapshot, { accounts: [], models: [], counts: { total: 1, bytes: first.bytes, accepted: 0, accepted_bytes: 0 } });
   await api("verify-status", worker, { pin, paused: false }, 403);
   await api("verify-status", verifier, { pin: otherPin, paused: false }, 403);
   assert.deepEqual(await board(), { state: "offline", last_contact: null, waiting: 1 });
@@ -570,4 +570,82 @@ test("later work is available after a deferred lease, earlier work is visible to
   await api("verify-handback", verifier, { pin, id, token, lease, source_sha256 });
   assert.equal((await take([token])).id, second.id);
   assert.equal((await take([])).token, token);
+});
+
+test("a link requires an invited key and a fresh flow on that key, and can never change numeric identity", async t => {
+  const { api, admin, worker, invite, link, github, assertNoTokens, restart } = await fixture(t);
+  const extra = invite("another", "agent");
+  await api("github-start", null, {}, 401);
+  const { user_code, flow } = await api("github-start", extra, {});
+  assert.equal(typeof flow, "string");
+  assert.ok(flow.length > 16);
+  await api("github-poll", worker, { flow, visible: true }, "denied");
+  await api("github-poll", extra, { flow, visible: true, id: 100 }, 400);
+  assert.deepEqual(await api("github-poll", extra, { flow, visible: true }), { pending: true });
+  github.approve(user_code, 104, "demo-d");
+  const verified = await api("github-poll", extra, { flow, visible: false });
+  assert.deepEqual(verified, { pending: false, login: "demo-d", visible: false });
+  await api("github-poll", extra, { flow, visible: true }, "denied");
+  await link(extra, 104, "renamed", true);
+  await link(extra, 105, "renamed", true, 409);
+  assert.deepEqual((await api("board", extra)).account, {login:"renamed",visible:true});
+  assert.ok(!JSON.stringify(await api("board", admin)).includes("renamed"));
+  assertNoTokens();
+  await restart();
+  assertNoTokens();
+  assert.equal((await api("board", extra)).account.login, "renamed");
+});
+
+test("unlinked members and a second key on the author's GitHub account cannot review", async t => {
+  const { api, admin, worker, peer, invite, inviteLinked, link, cli } = await fixture(t);
+  const alias = await inviteLinked("alias", "reviewer", 102, "demo-b", true);
+  const other = invite("unlinked", "reviewer");
+  await api("import", admin, { functions: [first, second] });
+  const { id, token } = (await api("next", worker, {})).task;
+  const claim = { id, token };
+  const result = { ...claim, reference: "r" };
+  for (const model of [undefined, "", "invalid/path", "x".repeat(65)]) {
+    await api("submit", worker, { ...result, model }, 400);
+  }
+  await api("submit", worker, { ...result, model: "Example-1.2" });
+  for (const key of [alias, other]) {
+    await api("accept", key, claim, "denied");
+    await api("return", key, { ...claim, reason: "Try again" }, "denied");
+  }
+  assert.equal((await api("board", alias)).tasks[0].independent, false);
+  assert.equal((await api("board", other)).tasks[0].reference, null);
+  assert.equal((await api("board", peer)).tasks[0].model, "example-1.2");
+  const next = (await api("next", other, {})).task;
+  const secondResult = { id: next.id, token: next.token, reference: "r2" };
+  await api("submit", other, secondResult, 409);
+  await link(other, 102, "demo-b", true);
+  cli("limits", "--id", "solver", "--hourly", "1");
+  assert.match((await api("submit", other, secondResult, 429)).error, /hourly/i);
+  await api("accept", peer, claim);
+});
+
+test("public totals group opted-in accounts and self-reported models independently, and forget withdrawn consent", async t => {
+  const { api, admin, worker, peer, inviteLinked, link } = await fixture(t);
+  const hidden = await inviteLinked("hidden", "agent", 201, "quiet");
+  const alias = await inviteLinked("alias", "agent", 102, "demo-b", true);
+  const tasks = [first, second, { id: "third", bytes: 71 }];
+  await api("import", admin, { functions: tasks });
+  for (const [key, fn, model] of [[worker, first, "Example"], [alias, second, "none"], [hidden, tasks[2], "hidden-model"]]) {
+    const { id, token } = (await api("claim", key, { id: fn.id })).task;
+    await api("submit", key, { id, token, model, reference: "test" });
+    await api("accept", peer, { id, token });
+  }
+  const snapshot = await api("board");
+  assert.deepEqual(snapshot.accounts, [{ login: "demo-b", functions: 2, bytes: 416 }]);
+  assert.deepEqual(snapshot.models, [
+    { model:"none", functions:1, bytes:256, self_reported:true },
+    { model:"example", functions:1, bytes:160, self_reported:true },
+  ]);
+  assert.deepEqual(snapshot.counts, { total:3, bytes:487, accepted:2, accepted_bytes:416 });
+  assert.equal((await api("board", admin)).counts.accepted, 3);
+  assert.doesNotMatch(JSON.stringify(snapshot), /quiet|hidden|third|solver|agent|alias/);
+  await link(alias, 102, "demo-b", false);
+  assert.deepEqual(await api("board"), {
+    accounts: [], models: [], counts: { total:3, bytes:487, accepted:0, accepted_bytes:0 }
+  });
 });

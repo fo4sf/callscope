@@ -1,5 +1,5 @@
 //! Authenticated mutations only. Visitor and member responses are never cacheable.
-use crate::{db, jobs, store};
+use crate::{accounts, db, jobs, oauth, store};
 use axum::{
     body::{Bytes, to_bytes},
     extract::{Path, Request, State},
@@ -21,6 +21,8 @@ use tokio::time::{timeout, Duration};
 
 struct Server {
     db: Mutex<Connection>,
+    oauth: oauth::Devices,
+    signins: Arc<Semaphore>,
     capacity: Arc<Semaphore>,
     auth_db: Mutex<Connection>,
     lookups: Arc<Semaphore>,
@@ -34,9 +36,11 @@ struct Server {
 }
 type Shared = Arc<Server>;
 
-pub fn app(db: Connection, auth_db: Connection, project: String, host: String, origin: String, lease: i64) -> Router {
+pub fn app(db: Connection, auth_db: Connection, oauth: oauth::Devices, project: String, host: String, origin: String, lease: i64) -> Router {
     let state = Arc::new(Server {
         db: Mutex::new(db),
+        oauth,
+        signins: Arc::new(Semaphore::new(8)),
         auth_db: Mutex::new(auth_db),
         lookups: Arc::new(Semaphore::new(4)),
         uploads: Arc::new(Semaphore::new(8)),
@@ -181,25 +185,34 @@ async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Byt
             return Ok(result);
         }
         let mut value = store::board(&mut db,me.is_some(),now)?;
-        if me.is_none() {return Ok(Json(value));}
-        // A collaborator can see who holds work. Submission details belong to
-        // its author and the review team, even in an authenticated snapshot.
-        if let Some(viewer) = me.as_ref().filter(|m| m.role=="agent") {
-            for row in value["tasks"].as_array_mut().ok_or(DATABASE)? {
-                if row["owner"].as_str()!=Some(&viewer.id) {
-                    row["reference"] = Value::Null;
-                    row["source_sha256"] = Value::Null;
-                    row["verification"] = Value::Null;
+        let Some(viewer)=me else {return Ok(Json(value));};
+        let profile=accounts::profile(&db,&viewer.id)?;
+        let review=viewer.role!="agent" && !profile.is_null();
+        // Collaborators see assignments. Submission details belong to
+        // their author and linked reviewers, including on the private board.
+        let independent = if review {
+            let mut select=db.prepare(
+                "SELECT member FROM hub_accounts WHERE github_id<>
+                 (SELECT github_id FROM hub_accounts WHERE member=?1)").map_err(|_|DATABASE)?;
+            let rows=select.query_map([&viewer.id],|r|r.get::<_,String>(0)).map_err(|_|DATABASE)?;
+            rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>().map_err(|_|DATABASE)?
+        } else {std::collections::HashSet::new()};
+        for row in value["tasks"].as_array_mut().ok_or(DATABASE)? {
+            let author=row["owner"].as_str();
+            let allowed=author.is_some_and(|id|independent.contains(id));
+            if !review && author!=Some(&viewer.id) {
+                for key in ["reference","source_sha256","verification","model"] {
+                    row[key]=Value::Null;
                 }
             }
+            if review {row["independent"]=json!(allowed);}
         }
-        if let Some(ref viewer)=me {
-            value["returns"]=store::returns(&db,&viewer.id,viewer.role!="agent",None)?;
-        }
+        value["account"]=profile;
+        value["returns"]=store::returns(&db,&viewer.id,review,None)?;
         value["project"] = json!(state.project);
         value["now"] = json!(now);
         value["lease_seconds"] = json!(state.lease);
-        value["me"] = json!(me);
+        value["me"] = json!(viewer);
         Ok(Json(value))
     }).await.map_err(|_|DATABASE)?
 }
@@ -247,12 +260,18 @@ async fn change(State(state):State<Shared>, Path(op):Path<String>, request:Reque
         .map_err(|_|Failure(StatusCode::REQUEST_TIMEOUT,"Upload timed out."))?
         .map_err(|_|Failure(StatusCode::PAYLOAD_TOO_LARGE,"Invalid or oversized upload."))?;
     drop(_upload);
+    if matches!(op.as_str(),"github-start"|"github-poll") {
+        return signin(state,hash,&op,&body).await;
+    }
     dispatch(state,Some(hash),Some((op,body))).await
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DevicePoll { flow:String, visible:bool }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VerifyNext { pin: String, skip: Option<Vec<i64>> }
@@ -276,11 +295,36 @@ struct Lease { id:String, token:i64 }
 struct Feedback { id:String, token:i64, reason:String }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Submission { id:String, token:i64, reference:String, source:Option<String> }
+struct Submission { id:String, token:i64, reference:String, source:Option<String>, model:String }
 
 fn parse<T:DeserializeOwned>(body:&[u8]) -> Result<T,Failure> {
     if body.iter().find(|b| !b.is_ascii_whitespace())!=Some(&b'{') {return Err(INVALID);}
     serde_json::from_slice(body).map_err(|_|INVALID)
+}
+
+// A different key, a revoked membership or a mismatched flow cannot complete
+// a link. No GitHub token or device code is ever handed to the SQL layer.
+async fn signin(state:Shared, hash:[u8;32], op:&str, body:&[u8]) -> Output {
+    let _permit=state.signins.clone().try_acquire_owned().map_err(|_|DATABASE)?;
+    let binding=format!("{:x}",Sha256::digest(hash));
+    let oauth_error=|message|Failure(StatusCode::BAD_REQUEST,message);
+    if op=="github-start" {
+        parse::<Empty>(body)?;
+        return state.oauth.start(&binding).await.map(Json).map_err(oauth_error);
+    }
+    let poll:DevicePoll=parse(body)?;
+    let Some((id,login))=state.oauth.poll(&binding,&poll.flow).await.map_err(oauth_error)? else {
+        return Ok(Json(json!({"pending":true})));
+    };
+    tokio::task::spawn_blocking(move || {
+        let mut db=state.db.lock().map_err(|_|DATABASE)?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_|DATABASE)?;
+        let me=db::member(&tx,&hash).map_err(|_|DATABASE)?.ok_or(LOGIN)?;
+        accounts::link(&tx,&me.id,id,&login,poll.visible)?;
+        tx.commit().map_err(|_|DATABASE)?;
+        state.generation.fetch_add(1,Ordering::Release);
+        Ok(Json(json!({"pending":false,"login":login,"visible":poll.visible})))
+    }).await.map_err(|_|DATABASE)?
 }
 
 // The worker key has no member identity. Hold the writer lock across
@@ -313,7 +357,8 @@ fn verify(db:&mut Connection, project:&str, hash:&[u8;32], op:&str, data:&[u8]) 
 
 fn apply(db:&mut Connection, me:db::Member, now:i64, lease:i64, op:&str, body:&[u8]) -> Output {
     use store::Action;
-    let review = matches!(me.role.as_str(),"reviewer"|"admin");
+    let review = matches!(me.role.as_str(),"reviewer"|"admin")
+        && accounts::identity(db,&me.id).map_err(|_|DATABASE)?.is_some();
     let id;
     let assignment;
     let feedback;
@@ -336,7 +381,7 @@ fn apply(db:&mut Connection, me:db::Member, now:i64, lease:i64, op:&str, body:&[
         }
         "submit" => {
             sub = parse::<Submission>(body)?;
-            Action::Submit(&sub.id,sub.token,&sub.reference,sub.source.as_deref())
+            Action::Submit(&sub.id,sub.token,&sub.reference,sub.source.as_deref(),&sub.model)
         }
         "source" => {
             let input:Lease = parse(body)?;

@@ -304,6 +304,7 @@ mod tests {
     fn board() -> Connection {
         let mut db = Connection::open_in_memory().unwrap();
         store::init(&db).unwrap();
+        crate::accounts::seed(&db);
         store::import(&mut db,&[("fn1".into(), 12)], 1).unwrap();
         db::configure_verifier(&mut db, Some(PIN)).unwrap();
         db
@@ -312,7 +313,7 @@ mod tests {
     fn submit_one(db: &mut Connection, body: Option<&str>) -> i64 {
         let claim = store::act(db,"alice",false,Next,2,30).unwrap().unwrap();
         let token = claim["token"].as_i64().unwrap();
-        store::act(db,"alice",false,Submit("fn1",token,"result",body),3,30).unwrap();
+        store::act(db,"alice",false,Submit("fn1",token,"result",body,"none"),3,30).unwrap();
         token
     }
 
@@ -497,11 +498,13 @@ mod tests {
             db::init(&path,"demo").unwrap();
             let (token,job,event_count)={
                 let (mut db,_)=db::open(&path).unwrap();
+                crate::accounts::seed(&db);
                 store::import(&mut db,&[("fn1".into(), 12)], 1).unwrap();
                 db::configure_verifier(&mut db,Some(PIN)).unwrap();
                 let token=submit_one(&mut db,Some(CPP));
                 let job=acquire(&mut db,4);
                 let count:i64=db.query_row("SELECT count(*) FROM hub_events",[],|r|r.get(0)).unwrap();
+                crate::accounts::remove_for_legacy_fixture(&db);
                 db.execute_batch("DROP TABLE hub_checker;").unwrap();
                 if version==2 {
                     db.execute_batch("DROP TABLE hub_returns; DROP TABLE hub_limits; DROP TABLE hub_accounts;").unwrap();
@@ -553,7 +556,7 @@ mod tests {
         let task = store::act(&mut db,"alice",false,Next,2,30).unwrap().unwrap();
         let token = task["token"].as_i64().unwrap();
         db.execute_batch("CREATE TRIGGER fail BEFORE INSERT ON hub_events BEGIN SELECT RAISE(ABORT,'fail'); END;").unwrap();
-        assert!(store::act(&mut db,"alice",false,Submit("fn1",token,"result",Some(CPP)),3,30).is_err());
+        assert!(store::act(&mut db,"alice",false,Submit("fn1",token,"result",Some(CPP),"none"),3,30).is_err());
         assert_eq!(db.query_row("SELECT (SELECT count(*) FROM hub_sources) + (SELECT count(*) FROM hub_checks)",[],|r| r.get::<_,i64>(0)).unwrap(),0);
         assert!(acquire(&mut db,4).is_null());
     }
@@ -567,8 +570,10 @@ mod tests {
         db::init(&path, "demo").unwrap();
         let old_token = {
             let (mut db, _) = db::open(&path).unwrap();
+            crate::accounts::seed(&db);
             store::import(&mut db, &[("fn1".into(), 12)], 1).unwrap();
             let token = submit_one(&mut db, Some(CPP));
+            crate::accounts::remove_for_legacy_fixture(&db);
             // Recreate v1 with an existing, never-opted-in private source.
             db.execute_batch("DROP TRIGGER hub_guard_accept;
                               DROP TABLE hub_checker;
@@ -589,6 +594,8 @@ mod tests {
             assert_eq!(saved["source"], CPP);
             db::configure_verifier(&mut db, Some(PIN)).unwrap();
             assert!(acquire(&mut db, 4).is_null());
+            assert!(store::act(&mut db, "peer", true, Return("fn1", old_token,"revise"), 5, 30).is_err());
+            crate::accounts::seed(&db);
             store::act(&mut db, "peer", true, Return("fn1", old_token,"revise"), 5, 30).unwrap();
             submit_one(&mut db, Some(CPP));
         }

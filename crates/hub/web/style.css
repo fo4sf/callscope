@@ -268,3 +268,13 @@ textarea { display: block; resize: vertical; min-height: 86px; font: .95rem/1.6 
 #signInNotice, #checker { font-size: .9rem; margin: .75rem 0; }
 #checker[data-state="online"] { color: var(--mint); }
 #checker[data-state="paused"] { color: #f2bc6e; }
+#credit, #linkPanel { margin-top: 1.2rem; padding: 1.15rem; }
+.credit-columns { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(16rem,100%),1fr)); gap: 1rem; }
+.credit-columns ol { padding-left: 1.5rem; max-height: 18rem; overflow: auto; overflow-wrap: anywhere; }
+#linkPanel { border: 1px solid var(--line); border-radius: .75rem; }
+#linkPanel p, #credit p { font-size: .9rem; margin: .4rem 0 .7rem; }
+#linkPanel a, #deviceCode { color: var(--mint); }
+#deviceCode { letter-spacing: .09em; font-size: 1.1rem; }
+#device, #linkNote { margin-top: .8rem; }
+#visible { width: 1rem; height: 1rem; flex: none; }
+#linkPanel .visibility { display: flex; align-items: center; gap: .55rem; margin: .65rem 0; }
