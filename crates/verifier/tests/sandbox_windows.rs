@@ -92,6 +92,23 @@ mod proof {
     }
 
     pub fn fixture() -> io::Result<()> {
+        if env::args().any(|s| s=="--ci-workspace") {
+            // Report only a test stage and an OS status, never a path.
+            let tmp = PathBuf::from(env::var_os("TMP").unwrap());
+            let status = |stage, error: io::Error| -> ! {
+                std::process::exit(stage * 10000 + error.raw_os_error().unwrap_or(9999));
+            };
+            let file = tmp.join("candidate.cpp");
+            let contents = fs::read(&file).unwrap_or_else(|e| status(1,e));
+            assert_eq!(contents, b"volume-access");
+            let output = tmp.join(LEAF);
+            fs::write(&output, b"probe").unwrap_or_else(|e| status(2,e));
+            let cwd = env::current_dir().unwrap_or_else(|e| status(3,e));
+            if cwd != tmp {std::process::exit(40000)}
+            let relative = fs::read("candidate.cpp").unwrap_or_else(|e| status(5,e));
+            assert_eq!(relative, contents);
+            return Ok(());
+        }
         let request = fs::read_to_string("candidate.cpp")?;
         let (op, arg) = request.split_once('\n').expect("controlled test case");
         if op == "volume-once" { return one_shot_write(arg); }
@@ -287,9 +304,6 @@ mod proof {
             Ok(())
         };
         empty()?;
-        ci_preflight(&drive)?;
-        empty()?;
-        println!("bounded_volume_ci rejected 2 MiB and compiled x64 COFF at 64 MiB");
 
         // Same test image and single write, once on normal temporary storage
         // and once through the actual AppContainer compiler launch path.
@@ -305,6 +319,16 @@ mod proof {
             fs::remove_file(path)?;
         }
         let tools = vec![("cl.exe", fs::read(program)?)];
+        let access = sandbox::compile(&tools,&["--ci-workspace".into()],"volume-access",&limits)?;
+        match access {
+            Compile::Object(bytes) => assert_eq!(bytes, b"probe"),
+            Compile::Error(n) | Compile::Unexpected(n) => {
+                panic!("workspace access stage={} OS={}", n/10000, n%10000)
+            }
+            _ => panic!("workspace access control did not finish"),
+        }
+        println!("bounded_volume_ci cwd, source read and object write verified");
+        empty()?;
         let result = sandbox::compile(&tools, &[], "volume-once\ninside", &limits)?;
         empty()?;
         match result {
@@ -315,6 +339,9 @@ mod proof {
             Compile::Object(_) => panic!("oversized write unexpectedly succeeded"),
         }
         println!("bounded_volume_ci 65 MiB single write outside=success inside=OS 112 cleanup=empty");
+        ci_preflight(&drive)?;
+        empty()?;
+        println!("bounded_volume_ci rejected 2 MiB and compiled x64 COFF at 64 MiB");
         println!("bounded_volume_ci OK");
         Ok(())
     }

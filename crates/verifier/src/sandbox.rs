@@ -416,7 +416,8 @@ fn probe_diagnostic(root:&Path) -> Option<String> {
         word.len()==5 && matches!(word[0],b'C'|b'D') && word[1..].iter().all(u8::is_ascii_digit)
     })?;
     let id=String::from_utf8(token.to_vec()).ok()?;
-    for component in ["c1xx.dll","c2.dll","clui.dll","cl.exe","candidate.cpp","candidate.obj","temporary file"] {
+    for component in ["Permission denied","No such file or directory","Access is denied",
+        "c1xx.dll","c2.dll","clui.dll","cl.exe","candidate.cpp","candidate.obj","temporary file"] {
         if raw.windows(component.len()).any(|field|field.eq_ignore_ascii_case(component.as_bytes())) {
             return Some(format!("{id} ({component})"))
         }
@@ -440,7 +441,14 @@ fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:
         .map(|v| v.compiler_path(tmp, budget.scratch_mib)).transpose())?;
     let compiler_dir = alias.as_ref().map_or(tmp, |(path, _guard)| path.as_path());
     let cwd=wide(compiler_dir);
-    let mut command=wide(format!("\"{}\" /nologo /c /Gy /X {} /Focandidate.obj candidate.cpp",root.join("cl.exe").display(),flags.join(" ")));
+    let files = if alias.is_some() {
+        // Resolve both I/O paths explicitly on the verified volume.
+        format!(r#"/Fo"{}" "{}""#, compiler_dir.join("candidate.obj").display(),
+            compiler_dir.join("candidate.cpp").display())
+    } else {
+        "/Focandidate.obj candidate.cpp".to_owned()
+    };
+    let mut command=wide(format!("\"{}\" /nologo /c /Gy /X {} {files}",root.join("cl.exe").display(),flags.join(" ")));
     let win=std::env::var("SystemRoot").map_err(|_|io::Error::other("SystemRoot unavailable"))?;
     let user=std::env::var("USERPROFILE").map_err(|_|io::Error::other("USERPROFILE unavailable"))?;
     let env=wide(format!("APPDATA={user}\\AppData\\Roaming\0LOCALAPPDATA={user}\\AppData\\Local\0PATH={};{}\\System32\0SystemRoot={win}\0TEMP={}\0TMP={}\0USERPROFILE={user}\0VSCMD_SKIP_SENDTELEMETRY=1\0",
