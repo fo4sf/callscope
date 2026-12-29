@@ -8,7 +8,7 @@ use std::{fmt::Write, fs::OpenOptions, path::Path, time::Duration};
 
 // ASCII 'CSHQ'. Never initialize a pre-existing SQLite database.
 const APP_ID: i64 = 0x43534851;
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 type Op<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Serialize)]
@@ -68,8 +68,8 @@ pub fn open(path: &Path) -> Op<(Connection,String)> {
     let mut db = connect(path)?;
     let app_id:i64 = db.pragma_query_value(None,"application_id",|r| r.get(0))?;
     let ver:i64 = db.pragma_query_value(None,"user_version",|r| r.get(0))?;
-    if app_id != APP_ID || !matches!(ver, 1 | 2 | VERSION) {
-        return Err("expected a dedicated CallScope Hub database, schema 1, 2 or 3".into());
+    if app_id != APP_ID || !matches!(ver, 1..=VERSION) {
+        return Err("expected a dedicated CallScope Hub database, schema 1 to 4".into());
     }
     let project:String = db.query_row("SELECT name FROM hub_project WHERE id=1",[],|r|r.get(0))?;
     if !slug(&project){return Err("invalid hub project".into());}
@@ -82,12 +82,13 @@ pub fn open(path: &Path) -> Op<(Connection,String)> {
                             JOIN hub_sources s ON s.task=t.id AND s.token=t.token")?;
                 if old == 1 { jobs::init(&tx)?; } else { jobs::upgrade(&tx)?; }
                 crate::quota::init(&tx)?;
-                tx.pragma_update(None, "user_version", VERSION)?;
             }
-            VERSION => jobs::upgrade(&tx)?,
+            3 | VERSION => jobs::upgrade(&tx)?,
             _ => return Err("unexpected schema change during upgrade".into()),
         }
+        crate::quota::add_claims(&tx)?;
         if crate::accounts::needs_upgrade(&tx)? {crate::accounts::init(&tx)?;}
+        tx.pragma_update(None, "user_version", VERSION)?;
         tx.commit()?;
     }
     Ok((db,project))

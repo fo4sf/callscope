@@ -292,6 +292,7 @@ test("an author can revise a mismatch, unsupported submission or compile error a
   const { api, admin, worker, peer, cli } = await fixture(t);
   let verifier = JSON.parse(cli("enable-verification", "--pin", pin)).key;
   await api("import", admin, { functions: [first, second] });
+  cli("limits", "--claims", "1");
   const { id } = first;
   let token = (await api("claim", worker, { id })).task.token;
   for (const outcome of ["mismatch", "compile_error", "unsupported", "exact"]) {
@@ -416,6 +417,33 @@ test("return reasons remain private to the original author and review team acros
   for (const key of [null, other]) {
     assert.ok(!JSON.stringify(await api("board", key)).includes(reason));
   }
+});
+
+test("an account holds several functions up to its claim limit, each with its own token", async t => {
+  const { api, admin, worker, peer, cli, restart } = await fixture(t);
+  const functions = ["m1", "m2", "m3", "m4"].map(id => ({ id, bytes: 8 }));
+  await api("import", admin, { functions });
+  assert.deepEqual((await api("board", worker)).claims, { held: 0, limit: 5 });
+  assert.equal(JSON.parse(cli("limits", "--claims", "2")).claims, 2);
+  const one = (await api("next", worker, {})).task;
+  assert.equal((await api("next", worker, {})).task.token, one.token);
+  const results = await Promise.all([1, 2, 3].map(() => api("next", worker, { another: true }, [200, 409])));
+  const two = results.find(r => r.task).task;
+  assert.equal(results.filter(r => r.task).length, 1);
+  assert.match(results.find(r => r.error).error, /limit/i);
+  assert.notEqual(two.token, one.token);
+  await api("claim", worker, { id: "m4" }, 409);
+  assert.equal((await api("claim", worker, { id: two.id })).task.token, two.token);
+  await api("next", worker, { another: "yes" }, 400);
+  await restart();
+  assert.deepEqual((await api("board", worker)).claims, { held: 2, limit: 2 });
+  assert.equal((await api("board")).claims, undefined);
+  assert.deepEqual((await api("board", peer)).claims, { held: 0, limit: 2 });
+  await api("renew", worker, { id: one.id, token: two.token }, 409);
+  await api("renew", worker, { id: two.id, token: two.token });
+  await api("submit", worker, { id: two.id, token: two.token, reference: "r", source: "int f();" });
+  assert.equal((await api("claim", worker, { id: "m4" })).task.id, "m4");
+  assert.deepEqual((await api("board", worker)).claims, { held: 2, limit: 2 });
 });
 
 test("limits survive key rotation and name the exhausted allowance without losing the claim", async t => {

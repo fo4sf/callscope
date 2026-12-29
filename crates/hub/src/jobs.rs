@@ -528,12 +528,21 @@ mod tests {
                 db.execute_batch("DROP TABLE hub_checker;").unwrap();
                 if version==2 {
                     db.execute_batch("DROP TABLE hub_returns; DROP TABLE hub_limits; DROP TABLE hub_accounts;").unwrap();
+                } else {
+                    db.execute_batch("ALTER TABLE hub_limits DROP COLUMN claims; DROP INDEX hub_claims;
+                        CREATE UNIQUE INDEX hub_active_owner ON hub_tasks(owner) WHERE status='claimed';
+                        UPDATE hub_limits SET hourly=7;").unwrap();
                 }
                 db.pragma_update(None,"user_version",version).unwrap();
                 (token,job,count)
             };
             let (mut db,_)=db::open(&path).unwrap();
             assert!(!needs_upgrade(&db).unwrap());
+            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),4);
+            assert_eq!(db.query_row("SELECT hourly,claims FROM hub_limits WHERE owner='*'",[],
+                |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).unwrap(),(if version==3 {7} else {120},5));
+            assert_eq!(db.query_row("SELECT group_concat(name) FROM sqlite_schema
+                WHERE name IN ('hub_active_owner','hub_claims')",[],|r|r.get::<_,String>(0)).unwrap(),"hub_claims");
             assert_eq!(db.query_row("SELECT count(*) FROM hub_events",[],|r|r.get::<_,i64>(0)).unwrap(),event_count);
             assert_eq!(store::source(&db,"alice",false,"fn1",token).unwrap()["source"],CPP);
             assert_eq!(status(&mut db,5),"running");
@@ -608,7 +617,7 @@ mod tests {
         {
             let (mut db, project) = db::open(&path).unwrap();
             assert_eq!(project, "demo");
-            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),3);
+            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),4);
             assert!(!enabled(&db).unwrap());
             let saved = store::source(&db, "alice", false, "fn1", old_token).unwrap();
             assert_eq!(saved["source"], CPP);
