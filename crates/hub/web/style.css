@@ -276,7 +276,7 @@ textarea { display: block; resize: vertical; min-height: 86px; font: .95rem/1.6 
 #linkPanel a, #deviceCode { color: var(--mint); }
 #deviceCode { letter-spacing: .09em; font-size: 1.1rem; }
 #device, #linkNote { margin-top: .8rem; }
-#visible { width: 1rem; height: 1rem; flex: none; }
+#visible, #joinVisible { width: 1rem; height: 1rem; flex: none; }
 #linkPanel .visibility { display: flex; align-items: center; gap: .55rem; margin: .65rem 0; }
 
 #joinBox, #mine { margin: .8rem 0 1.2rem; }

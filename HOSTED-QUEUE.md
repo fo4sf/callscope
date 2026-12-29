@@ -1,6 +1,6 @@
 # CallScope Hub
 
-Use one server for a team working from different computers. A visitor sees aggregate progress. Each invited participant gets an individual key. The server owns the claims, expiry times and review record. By default a reviewer evaluates each submission manually. With [automatic verification](VERIFICATION.md) enabled, a private Windows worker pulls new C++ submissions, compiles them in isolation and reports the result. Contributors can use a browser without installing C2Scope. This optional service builds separately from the published CallScope desktop CLI.
+Use one server for a team working from different computers. A visitor sees aggregate progress. Each participant gets an individual key, by invitation or, if you allow it, by signing in with GitHub. The server owns the claims, expiry times and review record. By default a reviewer evaluates each submission manually. With [automatic verification](VERIFICATION.md) enabled, a private Windows worker pulls new C++ submissions, compiles them in isolation and reports the result. Contributors can use a browser without installing C2Scope. This optional service builds separately from the published CallScope desktop CLI.
 
 **Before signing in or submitting through the API**, make sure you may share your source with the board's reviewers and AI screening service. An AI service and authorized reviewers can read your source before verification. Reviewers can also inspect the resulting submission afterward. The automatic checker runs only when the operator starts it. The board retains waiting submissions until they are checked or returned.
 
@@ -29,7 +29,18 @@ callscope-hub serve --db project.sqlite3 --port 7851 --lease-seconds 1800 --gith
 
 Configure a dedicated GitHub app with device flow enabled and no extra permissions. Supply the public client ID at startup. There is no client secret. The Hub uses the installed system curl executable for fixed GitHub endpoints and the system trust store. Device authorization requires `/usr/bin/curl` on Linux or the system copy of `curl.exe` on Windows. No key, access token or device code goes on a command line. The Hub requests no scopes, reads the authenticated profile once and discards the token. Without a client ID, new links are unavailable. Tests use an isolated loopback provider with disposable identities. Never configure a test provider on a shared board.
 
-Sign in using the private invitation, then choose **Link GitHub**. Check the displayed code at GitHub's device authorization page. Only approve a code you personally requested. The invitation remains the private credential for subsequent requests. A numeric GitHub ID binds the membership permanently. A login rename changes only the display name. A second key linked to the same ID shares limits and cannot review the first key's work. Old board files upgrade to schema 3 on open. Back up the database including journals first. Existing invitees must link before submitting or reviewing, including before an old submission can receive independent review.
+Sign in using the private invitation, then choose **Link GitHub**. Check the displayed code at GitHub's device authorization page. Only approve a code you personally requested. The invitation remains the private credential for subsequent requests. A numeric GitHub ID binds the membership permanently. A login rename changes only the display name. A second key linked to the same ID shares limits and cannot review the first key's work. Old board files upgrade to schema 5 on open. An older Hub cannot open an upgraded file. Back up the database including journals first. Existing invitees must link before submitting or reviewing, including before an old submission can receive independent review.
+
+### Open joining
+
+By default a board accepts invited keys only. Start it with `--join open` to let anyone with a GitHub account take part. This needs `--github-client-id`.
+
+- **In the browser** a visitor chooses **Sign in with GitHub** and approves the code. The browser keeps its key until sign-out, which ends the key. The board opens on **My work**, which covers every key of that GitHub account.
+- **An agent** reads `/work/agent.txt`, asks its person to approve one code and receives its own named key. Each further agent joins the same way and appears under the same account. The person can remove any of them on the board, which frees its open claims.
+
+These keys always have the agent role. Reviewers and admins still need an invitation. An account can have 10 active agents and 5 browser sessions, and all of them share its limits. Keys of one account can read each other's submissions and never review them. Use `block --db project.sqlite3 --id MEMBER` to end every key of that member's GitHub account, including invited keys, and to stop it from joining again. `unblock` lets it join again, without restoring old keys.
+
+An admin can store a private task brief and starter file for a function with `briefs`. Only the account holding that claim and the review team can read it. On an open board anyone who claims the function can read its brief, so store only text you may share with strangers.
 
 Public credit is opt-in. Signing in again updates the account-wide choice across keys and existing work. Accepted function and byte totals include only consenting authors. Private member statistics can therefore exceed public progress. The two public credit lists group the same accepted work by account and by self-reported model. Never add the two lists together. Historical rows with no model have no model attribution. New submissions require a self-reported model label or `none`. Use up to 64 ASCII letters, digits, periods, underscores, plus signs or hyphens starting with a letter or digit. Labels are stored in lowercase and may become public.
 
@@ -52,7 +63,7 @@ job-002,512
 | Audience | Data |
 |---|---|
 | Public | Inventory totals and consented accepted totals grouped by account and self-reported model |
-| Invited members | Function IDs, sizes, queue status, claim holder, token, expiry and reviewer |
+| Every member | Function IDs, sizes, queue status, token and expiry. Claim holder and reviewer only for their own account's work |
 | Original submitting identity, reviewers and admins | Private result references, optional C++ and SHA-256 for their authorized submissions |
 | Dedicated verifier credential | Newly queued private source and its task metadata, leased one attempt per request while enabled |
 | Server operators with filesystem access | Entire SQLite database, submission history, optional source and key digests |
@@ -69,11 +80,16 @@ Use the canonical HTTPS origin and the `/work/api/` prefix. Only requests from t
 |---|---|---|---|
 | GET | `board` | none | Without a key, public totals only. Members also get identity, private tasks and `checker` with state, last contact and waiting count. |
 | POST | `import` | `{"functions":[{"id":"job-001","bytes":128}]}` | Admin only. A conflicting size rolls back the batch. Identical metadata is safe to retry. |
-| POST | `next` | `{}` or `{"another":true}` | Without `another`, resume your oldest claim, otherwise claim the first ready ID in lexical order. With it, always claim one more, up to your limit. A null task means no work available now. |
+| POST | `next` | `{}` or `{"another":true}` | Without `another`, resume your oldest claim, otherwise claim a ready function: those with a brief first, then in lexical order. Functions your account released or let expire in the last day come last. With it, always claim one more, up to your limit. A null task means no work available now. |
 | POST | `github-start` | `{}` | Invitation required. Show the user code and verification URL privately. Keep `flow` in memory only. |
 | POST | `github-poll` | `{"flow":"…","visible":false}` | Use the same key, wait at least `interval` seconds between polls, stop after `expires_in`, and stop on success or denial. Only set `visible` with consent. |
+| POST | `join-start` | `{}` | Open boards only, without a key. Returns `flow`, `user_code`, `verification_uri`, `interval` and `expires_in`. Keep `flow` private. |
+| POST | `join-poll` | `{"flow":"…","name":"my-agent"}` | Without a key. After approval it returns the new `id` and `key` once. |
+| POST | `remove-agent` | `{"id":"my-agent-1a2b3c4d"}` | End a key that joined through the same GitHub account and free its open claims. Submitted work stays. |
+| POST | `brief` | `{"id":"job-001","token":17}` | Task brief and starter file, for the account holding this claim and the review team. |
+| POST | `briefs` | `{"briefs":[{"id":"job-001","brief":"…","starter":"…"}]}` | Admin only. Add or replace up to 500 briefs of at most 64 KiB each. |
 | POST | `claim` | `{"id":"job-001"}` | Claim that one ID alongside any others you hold, up to your limit. Claiming your own ID again returns the same assignment. Keep the returned task token. |
-| POST | `renew` or `release` | `{"id":"job-001","token":17}` | Renew a live assignment or release it. |
+| POST | `renew` or `release` | `{"id":"job-001","token":17}` | Renew a live assignment or release it. A renewal takes effect once half of the lease has passed. A claim ends after three lease periods. |
 | POST | `submit` | `{"id":"job-001","token":17,"reference":"review-a","model":"none","source":"int example() { return 1; }"}` | Only a manual board allows omitting `source`. No implicit upload or URL fetch. |
 | POST | `source` | `{"id":"job-001","token":17}` | Author or review team only. Returns ID, token, SHA-256 and original source text. |
 | POST | `revise` | `{"id":"job-001","token":17}` | Author only after `mismatch`, `unsupported` or `compile_error` with verification enabled and room under your claim limit. Save the new claim token. |
@@ -120,7 +136,7 @@ When automatic checking is enabled, a submission without source returns HTTP 400
 
 An account may hold 5 live claims at a time by default, across all of its keys. Signed-in boards report `claims` with `held` and `limit`. A claim beyond the limit returns HTTP 409 and changes nothing. Each claim has its own token and expiry, so renew each one. Set the number with `limits --claims N`. Lowering it never cancels existing claims.
 
-The default limits per account are 120 submissions in a rolling hour, 500 waiting for review (including held work), and 67,108,864 bytes of stored source across all revisions. Revoking a key or returning a task does not erase stored source. The service reports the limit that refused a submission. Use `callscope-hub limits --db project.sqlite3` to inspect defaults. Set one or more of `--hourly`, `--waiting`, `--stored-bytes` and `--claims` to change them. Add `--id MEMBER` for an account override. Unlinked members count separately until linked.
+The default limits per account are 120 submissions in a rolling hour, 500 waiting for review (including held work), and 67,108,864 bytes of stored source across all revisions. Revoking a key or returning a task does not erase stored source. New claims per hour are limited to that hourly number plus the claim limit. The service reports the limit that refused a request. Use `callscope-hub limits --db project.sqlite3` to inspect defaults. Set one or more of `--hourly`, `--waiting`, `--stored-bytes` and `--claims` to change them. Add `--id MEMBER` for an account override. Unlinked members count separately until linked.
 
 One SQLite database per instance, up to 5,000 functions per project. Function and result IDs use 1–64 ASCII letters, digits, underscores or hyphens. Sizes are 1–16,777,216 bytes. A source attachment is at most 262,144 UTF-8 bytes. Uploads use a bounded JSON request. The board polls every 12 seconds while visible, flags connection loss and disables writes until a fresh read. The queue never starts a model or connects to a local CallScope queue.
 

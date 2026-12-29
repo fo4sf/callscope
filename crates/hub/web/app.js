@@ -408,7 +408,7 @@
       init.body = JSON.stringify(payload);
     }
     const controller = externalController || (pending = new AbortController());
-    const timeout = setTimeout(() => controller.abort(), op.startsWith('github-') ? 30000 : 10000);
+    const timeout = setTimeout(() => controller.abort(), /^(github|join)-/.test(op) ? 30000 : 10000);
     try {
       const response = await fetch('/work/api/' + op, {...init, signal:controller.signal});
       if (!response.ok) {
@@ -468,9 +468,9 @@
       }
     } catch (err) {
       if (epoch !== generation) return;
-      if (credential && [401,403].includes(err.status)) {
+      if (credential && err.status === 401) {
         resetSession();
-        if (remembered() === credential) remember('');
+        forget(credential);
         show('authError', joinOpen() ? 'You were signed out. Sign in again.' : 'Key unavailable or revoked. Check your invitation and try again.');
         void read();
       } else {
@@ -541,7 +541,7 @@
     } catch (err) {
       if (generation !== epoch) return;
       if (err.status === 401) {
-        remember('');
+        forget(key);
         resetSession();
         show('authError', 'Your key is no longer valid. Sign in again.');
         void read();
@@ -572,6 +572,8 @@
   function remember(value) {
     try { value ? localStorage.setItem(slot, value) : localStorage.removeItem(slot); } catch {}
   }
+  // Another tab may have stored a newer key. Never remove that one.
+  function forget(value) { if (value && remembered() === value) remember(''); }
   const joinOpen = () => !$('joinBox').hidden;
   const agentLine = 'Read ' + (globalThis.location?.origin || '') + '/work/agent.txt and follow it to help with one function.';
   $('agentLine').textContent = $('addLine').textContent = agentLine;
@@ -617,7 +619,7 @@
         if (join !== current) return;
         if (performance.now() >= end) return fail({description:'This code expired. Request another one.'});
         try {
-          const reply = await send('join-poll', {flow:start.flow, browser:true, visible:current.visible});
+          const reply = await send('join-poll', {flow:start.flow, browser:true, ...(current.visible ? {visible:true} : {})});
           if (join !== current) return;
           if (reply.pending) { current.timer = setTimeout(poll, interval); return; }
           stopJoin();
@@ -627,7 +629,11 @@
           pending?.abort();
           pending = null;
           await read(reply.key);
-        } catch (err) { fail(err); }
+        } catch (err) {
+          // Busy or a lost connection: the code is still waiting for approval.
+          if (join === current && [undefined, 429, 503].includes(err.status)) current.timer = setTimeout(poll, interval);
+          else fail(err);
+        }
       };
       current.timer = setTimeout(poll, interval);
     } catch (err) { fail(err); }
@@ -741,8 +747,10 @@
   };
   $('signOut').onclick = () => {
     // End a GitHub browser session on the server too. Its claims become free.
-    if (key && remembered() === key) void api('remove-agent', key, {id:board.me.id}, new AbortController()).catch(() => {});
-    remember('');
+    const ending = board?.agents?.some(a => a.id === board.me.id && a.browser && a.joined)
+      ? api('remove-agent', key, {id:board.me.id}, new AbortController()) : null;
+    ending?.catch(() => show('authError', 'Signed out here, but the board could not end this browser session. Sign in again and remove it under My work.'));
+    forget(key);
     resetSession();
     $('credential').focus();
     void read();
@@ -832,7 +840,7 @@
     } catch (err) {
       if (sourceRequest !== controller) return;
       if (err.status === 401) {
-        remember('');
+        forget(key);
         resetSession();
         show('authError', 'Your key is no longer valid. Sign in again.');
         void read();

@@ -815,6 +815,39 @@ test("agents of one GitHub account share its work, limit and briefs but keep sep
   await api("accept", admin, brief);
 });
 
+test("one address cannot use up every waiting sign-in, and invited names stay private", async t => {
+  const { api, admin, worker, peer, invite, join, github, cli } = await fixture(t, 1800, open);
+  const from = ip => ({ "X-Client-Address": ip });
+  for (let n = 0; n < 5; ++n) await api("join-start", null, {}, 200, from("203.0.113.7"));
+  assert.match((await api("join-start", null, {}, 429, from("203.0.113.7"))).error, /busy/);
+  await api("join-start", null, {}, 429, from("::ffff:203.0.113.7"));
+  await api("join-start", null, {}, 200, from("203.0.113.8"));
+  for (let n = 0; n < 5; ++n) await api("join-start", null, {}, 200, from("2001:db8:1:2::" + n));
+  await api("join-start", null, {}, 429, from("2001:db8:1:2:ffff::1"));
+  await api("join-start", null, {}, 200, from("2001:db8:1:3::1"));
+  await api("import", admin, { functions: [first] });
+  const { task } = await api("next", worker, {});
+  await api("submit", worker, { id: task.id, token: task.token, reference: "r", source: cpp });
+  await api("accept", peer, { id: task.id, token: task.token });
+  const stranger = await join(501, "stranger");
+  const seen = await api("board", stranger.key);
+  assert.equal(seen.tasks[0].status, "accepted");
+  assert.deepEqual([seen.tasks[0].owner, seen.tasks[0].reviewer], [null, null]);
+  assert.ok(!/solver|"peer|manager/.test(JSON.stringify(seen)));
+  assert.equal((await api("board", worker)).tasks[0].reviewer, "peer");
+  // Signing in again keeps an earlier public choice unless the person changes it.
+  await join(501, "stranger", { browser: true, visible: true });
+  const again = await join(501, "stranger", { browser: true });
+  assert.equal((await api("board", again.key)).account.visible, true);
+  // A block also covers linking an invited key and replacing an old one.
+  cli("block", "--id", stranger.id);
+  const spare = invite("spare", "agent");
+  const { flow, user_code } = await api("github-start", spare, {});
+  github.approve(user_code, 501, "stranger");
+  await api("github-poll", spare, { flow, visible: false }, 409);
+  assert.throws(() => cli("rotate", "--id", stranger.id));
+});
+
 test("agents are capped, old browser sessions are reused and a blocked account cannot return", async t => {
   const { api, admin, join, cli } = await fixture(t, 1800, open);
   await api("import", admin, { functions: [first] });

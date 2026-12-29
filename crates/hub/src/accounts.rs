@@ -88,6 +88,9 @@ pub fn link(db:&Connection, member:&str, id:i64, login:&str, visible:bool) -> Re
         || !login.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-') {
         return Err(Error::Invalid("invalid GitHub identity"));
     }
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM hub_blocked WHERE github_id=?1)",[id],|r|r.get(0))? {
+        return Err(Error::Conflict("This GitHub account cannot join this board."));
+    }
     let prior=identity(db,member)?;
     if prior.is_some_and(|old|old!=id) {
         return Err(Error::Conflict("This invitation is already linked to another account."));

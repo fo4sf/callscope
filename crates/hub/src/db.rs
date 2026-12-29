@@ -134,6 +134,9 @@ pub fn revoke(db:&Connection,id:&str)->Op<()>{
 }
 
 pub fn rotate(db:&Connection,id:&str)->Op<String>{
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM hub_accounts JOIN hub_blocked USING(github_id) WHERE member=?1)",[id],|r|r.get(0))? {
+        return Err("this GitHub account is blocked. Unblock it first".into());
+    }
     let key=new_key()?;
     if !agent_id(id) || db.execute("UPDATE hub_members SET key_hash=?1 WHERE id=?2",params![&Sha256::digest(key.as_bytes())[..],id])?!=1 {
         return Err("identity not found".into());

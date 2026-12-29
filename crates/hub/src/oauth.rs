@@ -10,7 +10,10 @@ const AUTH:&str="https://github.com";
 const API:&str="https://api.github.com";
 const OFF:&str="GitHub sign-in is not configured.";
 const ERROR:&str="GitHub sign-in could not be completed. Please start again.";
-const BUSY:&str="Sign-in is busy. Retry shortly.";
+pub const BUSY:&str="Sign-in is busy. Retry shortly.";
+const MAX_FLOWS:usize=256;
+const MAX_JOINS:usize=192;
+const MAX_PER_ADDRESS:usize=5;
 const EXPIRED:&str="Device authorization expired or belongs to a different invitation.";
 type Result<T>=std::result::Result<T,&'static str>;
 
@@ -20,7 +23,7 @@ struct Challenge {device_code:String,user_code:String,verification_uri:String,ex
 struct Exchange {access_token:Option<String>,token_type:Option<String>,scope:Option<String>,error:Option<String>}
 #[derive(Deserialize)]
 struct Account {id:i64,login:String}
-struct Pending { flow:String, code:String, expires:Instant, next:Instant, interval:Duration }
+struct Pending { source:Option<String>, flow:String, code:String, expires:Instant, next:Instant, interval:Duration }
 pub struct Devices {
     client:Option<String>, fixture:Option<String>,
     flows:Mutex<HashMap<String,Pending>>,
@@ -81,6 +84,17 @@ async fn fetch<T:serde::de::DeserializeOwned>(url:String, data:String, user:bool
     serde_json::from_slice(&body).map_err(|_|ERROR)
 }
 
+// Visitors joining without a key cannot crowd out members linking an account,
+// and one address cannot crowd out other visitors.
+fn room(flows:&mut HashMap<String,Pending>,identity:&str,source:Option<&str>)->Result<()>{
+    let now=Instant::now();
+    flows.retain(|_,v|v.expires>now);
+    let full=identity.starts_with("join:") && (flows.keys().filter(|k|k.starts_with("join:")).count()>=MAX_JOINS
+        || source.is_some() && flows.values().filter(|v|v.source.as_deref()==source).count()>=MAX_PER_ADDRESS);
+    if full || flows.len()>=MAX_FLOWS && !flows.contains_key(identity){return Err(BUSY)}
+    Ok(())
+}
+
 impl Devices {
     pub fn new(client:Option<&str>,fixture:Option<&str>)->std::result::Result<Self,Box<dyn std::error::Error>>{
         if client.is_some_and(|s|!atom(s,128)){return Err("invalid GitHub client ID".into())}
@@ -97,8 +111,9 @@ impl Devices {
     fn url(&self,base:&str,path:&str)->String{
         format!("{}{path}",self.fixture.as_deref().unwrap_or(base))
     }
-    pub async fn start(&self,identity:&str,permit:&Arc<Permit>)->Result<Value>{
+    pub async fn start(&self,identity:&str,source:Option<&str>,permit:&Arc<Permit>)->Result<Value>{
         let client=self.client.as_ref().ok_or(OFF)?;
+        room(&mut *self.flows.lock().map_err(|_|ERROR)?,identity,source)?;
         let mut bytes=[0u8;24];
         getrandom::fill(&mut bytes).map_err(|_|ERROR)?;
         let flow:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
@@ -110,11 +125,8 @@ impl Devices {
         let now=Instant::now();
         let interval=Duration::from_secs(c.interval);
         let mut flows=self.flows.lock().map_err(|_|ERROR)?;
-        flows.retain(|_,v|v.expires>now);
-        // Visitors joining without a key cannot crowd out members linking an account.
-        if identity.starts_with("join:") && flows.keys().filter(|k|k.starts_with("join:")).count()>=192 {return Err(BUSY)}
-        if flows.len()>=256 && !flows.contains_key(identity){return Err(BUSY)}
-        flows.insert(identity.to_owned(),Pending{flow:flow.clone(),code:c.device_code,
+        room(&mut flows,identity,source)?;
+        flows.insert(identity.to_owned(),Pending{source:source.map(str::to_owned),flow:flow.clone(),code:c.device_code,
             expires:now+Duration::from_secs(c.expires_in),next:now+interval,interval});
         Ok(json!({"flow":flow,"user_code":c.user_code,"verification_uri":c.verification_uri,
             "expires_in":c.expires_in,"interval":c.interval}))

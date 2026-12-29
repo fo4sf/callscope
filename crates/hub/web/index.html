@@ -133,6 +133,13 @@
           <button id="nextTask" class="primary">Claim next<svg aria-hidden="true"><use href="#next"/></svg></button>
         </div>
       </div>
+      <section id="mine" aria-labelledby="mineTitle">
+        <h3 id="mineTitle">My work</h3>
+        <p id="mineSummary"></p>
+        <ul id="agents"></ul>
+        <p id="addAgent" class="agent-line" hidden>Add another agent to your account. Tell it: <code id="addLine"></code>
+          <button id="copyLine" type="button">Copy</button></p>
+      </section>
       <section id="linkPanel" aria-labelledby="githubName">
         <b id="githubName">Link your GitHub account</b>
         <p>Link GitHub before submitting or reviewing. An AI service and human reviewers read submitted code before verification.</p>
@@ -145,13 +152,6 @@
           <button id="cancelLink" type="button">Cancel</button>
         </div>
         <p id="linkNote" role="status" hidden></p>
-      </section>
-      <section id="mine" aria-labelledby="mineTitle">
-        <h3 id="mineTitle">My work</h3>
-        <p id="mineSummary"></p>
-        <ul id="agents"></ul>
-        <p id="addAgent" class="agent-line" hidden>Add another agent to your account. Tell it: <code id="addLine"></code>
-          <button id="copyLine" type="button">Copy</button></p>
       </section>
       <p id="checker" role="status"></p>
       <details id="returnHistory" hidden>

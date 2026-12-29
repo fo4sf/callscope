@@ -22,7 +22,8 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
             task TEXT PRIMARY KEY REFERENCES hub_tasks(id),
             brief TEXT NOT NULL CHECK(length(CAST(brief AS BLOB)) BETWEEN 1 AND 65536),
             starter TEXT NOT NULL CHECK(length(CAST(starter AS BLOB))<=65536)
-         ) STRICT;"
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS hub_claim_rate ON hub_events(actor,at) WHERE kind IN ('claim','release','expire');"
     )
 }
 
@@ -36,9 +37,6 @@ pub fn redeem(tx: &Connection, name: Option<&str>, browser: bool, github: i64, l
     let name = if browser { "web" } else { name.unwrap_or("agent") };
     if !db::agent_id(name) || name.len() > 24 || (!browser && name == "web") {
         return Err(Error::Invalid("Use an agent name of 1-24 lowercase letters, digits, - or _."));
-    }
-    if tx.query_row("SELECT EXISTS(SELECT 1 FROM hub_blocked WHERE github_id=?1)", [github], |r| r.get(0))? {
-        return Err(Error::Conflict("This GitHub account cannot join this board."));
     }
     let count = |active: bool| tx.query_row(
         "SELECT count(*) FROM hub_agents j JOIN hub_accounts a USING(member) JOIN hub_members m ON m.id=j.member

@@ -46,7 +46,7 @@ pub fn app(db: Connection, auth_db: Connection, oauth: oauth::Devices, site: Sit
         db: Mutex::new(db),
         oauth,
         signins: Slots::new(4, 1),
-        joins: open.then(||Slots::new(4, 1)),
+        joins: open.then(||Slots::new(8, 2)),
         auth_db: Mutex::new(auth_db),
         lookups: Arc::new(Semaphore::new(4)),
         uploads: Slots::new(8, 2),
@@ -231,7 +231,8 @@ async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Byt
             let yours=author.is_some_and(|id|account.contains(id));
             let brief=(yours || review && author.is_some()) && row["id"].as_str().is_some_and(|id|briefed.contains(id));
             if !review && !yours {
-                for key in ["reference","source_sha256","verification","model"] {
+                // Names of other people's keys were chosen in private.
+                for key in ["owner","reviewer","reference","source_sha256","verification","model"] {
                     row[key]=Value::Null;
                 }
             }
@@ -359,7 +360,7 @@ async fn signin(state:Shared, hash:[u8;32], op:&str, body:&[u8], permit:Arc<Perm
     let oauth_error=|message|Failure(StatusCode::BAD_REQUEST,message);
     if op=="github-start" {
         parse::<Empty>(body)?;
-        return state.oauth.start(&binding,&permit).await.map(Json).map_err(oauth_error);
+        return state.oauth.start(&binding,None,&permit).await.map(Json).map_err(oauth_error);
     }
     let poll:DevicePoll=parse(body)?;
     let Some((id,login))=state.oauth.poll(&binding,&poll.flow,&permit).await.map_err(oauth_error)? else {
@@ -379,20 +380,30 @@ async fn signin(state:Shared, hash:[u8;32], op:&str, body:&[u8], permit:Arc<Perm
 
 // The only mutations open to visitors. GitHub proves the account. Until then the
 // random flow value is the sole credential, and nothing is written.
+// The trusted proxy overwrites X-Client-Address. One IPv6 customer owns a /64.
+fn address(headers:&HeaderMap) -> Option<String> {
+    let ip=headers.get("x-client-address")?.to_str().ok()?.parse::<std::net::IpAddr>().ok()?.to_canonical();
+    Some(match ip {
+        std::net::IpAddr::V4(v4) => v4.to_string(),
+        std::net::IpAddr::V6(v6) => format!("{:x?}",&v6.segments()[..4]),
+    })
+}
+
 async fn enter(state:Shared, op:&str, request:Request) -> Output {
     let slots=state.joins.clone().ok_or(Failure(StatusCode::NOT_FOUND,"This board needs an invitation."))?;
     if auth(request.headers())?.is_some() {return Err(Failure(StatusCode::BAD_REQUEST,"You already have a key."));}
     let json=request.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok())
         .and_then(|v|v.split(';').next()).is_some_and(|v|v.trim().eq_ignore_ascii_case("application/json"));
     if !json {return Err(Failure(StatusCode::UNSUPPORTED_MEDIA_TYPE,"Send application/json."));}
-    let permit=slots.acquire(None)?;
+    let source=address(request.headers());
     let body=timeout(Duration::from_secs(5),to_bytes(request.into_body(),1024)).await
         .map_err(|_|Failure(StatusCode::REQUEST_TIMEOUT,"Upload timed out."))?.map_err(|_|INVALID)?;
-    let failed=|message|Failure(StatusCode::BAD_REQUEST,message);
+    let permit=slots.acquire(source.clone())?;
+    let failed=|message|Failure(if message==oauth::BUSY {StatusCode::TOO_MANY_REQUESTS} else {StatusCode::BAD_REQUEST},message);
     if op=="join-start" {
         parse::<Empty>(&body)?;
         let nonce=db::new_key().map_err(|_|DATABASE)?[4..52].to_owned();
-        let mut reply=state.oauth.start(&format!("join:{nonce}"),&permit).await.map_err(failed)?;
+        let mut reply=state.oauth.start(&format!("join:{nonce}"),source.as_deref(),&permit).await.map_err(failed)?;
         reply["flow"]=json!(format!("{nonce}{}",reply["flow"].as_str().ok_or(DATABASE)?));
         return Ok(Json(reply));
     }

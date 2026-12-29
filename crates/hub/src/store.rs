@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const MAX_TASKS: usize = 5000;
+/// A claim ends after this many lease periods, however often it is renewed.
+const MAX_LEASES: i64 = 3;
 const MAX_BYTES: i64 = 16 * 1024 * 1024;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
@@ -299,13 +301,19 @@ fn assign(
     if held >= limit {
         return Err(Error::Conflict("Claim limit reached. Submit or release a function first."));
     }
+    crate::quota::claim_rate(tx, actor, now)?;
     let key = match id {
         Some(id) => id.to_owned(),
         None => {
             let first: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM hub_tasks WHERE status='ready' ORDER BY id LIMIT 1",
-                    [],
+                    // Prefer work that has a brief. Offer what this account gave up in the last day last.
+                    "SELECT id FROM hub_tasks t WHERE status='ready' ORDER BY EXISTS(
+                        SELECT 1 FROM hub_events e WHERE e.task=t.id AND e.kind IN ('release','expire') AND e.at>?2
+                        AND e.actor IN (SELECT ?1 UNION SELECT member FROM hub_accounts
+                            WHERE github_id=(SELECT github_id FROM hub_accounts WHERE member=?1))),
+                     NOT EXISTS(SELECT 1 FROM hub_briefs b WHERE b.task=t.id), id LIMIT 1",
+                    params![actor, now - 86_400],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -493,6 +501,18 @@ pub fn act(
             }
             let kind = match action {
                 Renew(..) => {
+                    let expires = t.expires_at.unwrap_or(now);
+                    if (expires - now) * 2 > lease_seconds {
+                        // Plenty of time left. Nothing to record.
+                        return Ok(Some(json!(t)));
+                    }
+                    let claimed: i64 = tx.query_row(
+                        "SELECT at FROM hub_events WHERE task=?1 AND token=?2 AND kind='claim'",
+                        params![id, token], |r| r.get(0))?;
+                    let until = until.min(claimed + MAX_LEASES * lease_seconds);
+                    if until <= expires {
+                        return Err(Error::Conflict("This claim has used its longest time. Submit or release it."));
+                    }
                     t.expires_at = Some(until);
                     "renew"
                 }
@@ -631,6 +651,23 @@ mod tests {
         assert_eq!(perform(&mut db, "sam", Renew("a", token), 106)["expires_at"], 116);
         assert_eq!(perform(&mut db, "sam", Release("a", token), 107)["token"], 0);
         assert_ne!(perform(&mut db, "sam", Next, 108)["token"], token);
+    }
+
+    #[test]
+    fn renewing_is_bounded_and_released_work_goes_to_the_back() {
+        let mut db = seeded();
+        let first = perform(&mut db, "sam", Next, 100);
+        let (id, token) = (first["id"].as_str().unwrap().to_owned(), first["token"].as_i64().unwrap());
+        let before = events(&db);
+        for _ in 0..5 { assert_eq!(perform(&mut db, "sam", Renew(&id, token), 101)["expires_at"], 110); }
+        assert_eq!(events(&db), before);
+        for (now, until) in [(106, 116), (112, 122), (118, 128), (124, 130)] {
+            assert_eq!(perform(&mut db, "sam", Renew(&id, token), now)["expires_at"], until);
+        }
+        assert!(matches!(act(&mut db, "sam", false, Renew(&id, token), 126, 10), Err(Error::Conflict(r)) if r.contains("longest")));
+        perform(&mut db, "sam", Release(&id, token), 127);
+        assert_ne!(perform(&mut db, "sam", Next, 128)["id"], id.as_str());
+        assert_eq!(perform(&mut db, "alice", Next, 128)["id"], id.as_str());
     }
 
     #[test]
