@@ -1976,7 +1976,21 @@ pub(crate) fn fresh_batch(prefix: &str) -> String {
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
     let seed = (std::process::id(), std::time::SystemTime::now(), serial);
     let nonce = RandomState::new().hash_one(seed);
-    format!("{prefix}-{nonce:016x}-{serial}")
+    format_batch(prefix, nonce, serial)
+}
+
+fn format_batch(prefix: &str, nonce: u64, serial: u64) -> String {
+    // Hex or decimal noise can look like a Win64 VA to the export guard.
+    // Keep all 64 bits per field using an alphabet outside the hex range.
+    let mut id = String::from(prefix);
+    for value in [nonce, serial] {
+        id.push('-');
+        for byte in value.to_be_bytes() {
+            id.push(char::from(b'g' + (byte >> 4)));
+            id.push(char::from(b'g' + (byte & 15)));
+        }
+    }
+    id
 }
 
 fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
@@ -3487,6 +3501,28 @@ Run `callscope <subcommand> --help` for subcommand details.",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_batches_cannot_resemble_exported_addresses() {
+        let leaks = |id: &str| {
+            export::check_clean_room_leaks(&serde_json::json!({"batch_id": id}).to_string())
+        };
+        let nonce = 0x15d5_fd01_8af4_0414;
+        assert!(leaks("rosetta-seed-15d5fd018af40414-0")
+            .iter()
+            .any(|issue| issue.contains("win64_va")));
+        let mut ids = std::collections::HashSet::new();
+        for prefix in ["rosetta-seed", "manual", "note", "reloc", "import-symbols"] {
+            for value in [nonce, 0x140001250, 0x7ff001234567, 0, u64::MAX] {
+                for serial in [0, 1, 140001250, u64::MAX] {
+                    let id = format_batch(prefix, value, serial);
+                    assert!(id.starts_with(&format!("{prefix}-")));
+                    assert!(leaks(&id).is_empty(), "{id}");
+                    assert!(ids.insert(id));
+                }
+            }
+        }
+    }
 
     #[test]
     fn parses_global_flags_before_and_after_subcommand() {
