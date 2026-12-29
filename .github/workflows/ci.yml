@@ -110,7 +110,7 @@ jobs:
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
 
       - name: Build release binary
-        run: cargo build --release --locked --bin callscope
+        run: cargo build --release --locked --bin callscope --bin callscope-hub
 
       - name: Smoke test release binary and native decompiler
         run: |
@@ -121,7 +121,7 @@ jobs:
       - name: Verify the extracted Linux archive on a synthetic PE
         run: |
           python3 -I -B scripts/test_release_archive_cases.py
-          python3 -I -B scripts/package_release.py --cli target/release/callscope --worker target/worker-build/callscope-decomp --sleigh target/worker-build/sleigh --fixture fixtures/build/fixture_v1.dll
+          python3 -I -B scripts/package_release.py --cli target/release/callscope --worker target/worker-build/callscope-decomp --hub target/release/callscope-hub --sleigh target/worker-build/sleigh --fixture fixtures/build/fixture_v1.dll
 
   scratch-windows:
     name: Bounded compiler workspace (disposable Windows)
@@ -330,4 +330,4 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           rustc --edition 2021 -C panic=abort -C opt-level=2 -C target-feature=+crt-static fixtures/src/archive_smoke.rs -o target/archive_smoke.dll
           python -I -B scripts/test_release_archive_cases.py
-          python -I -B scripts/package_release.py --cli target/x86_64-pc-windows-msvc/release/callscope.exe --worker target/worker-build/Release/callscope-decomp.exe --sleigh target/worker-build/sleigh --fixture target/archive_smoke.dll
+          python -I -B scripts/package_release.py --cli target/x86_64-pc-windows-msvc/release/callscope.exe --worker target/worker-build/Release/callscope-decomp.exe --hub target/x86_64-pc-windows-msvc/release/callscope-hub.exe --verifier target/x86_64-pc-windows-msvc/release/callscope-verifier.exe --sleigh target/worker-build/sleigh --fixture target/archive_smoke.dll

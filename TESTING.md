@@ -2,7 +2,7 @@
 
 Use the mode that fits your environment. If testing on behalf of someone else, obtain their permission before submitting a report or opening a pull request.
 
-**Version under test** — [v0.2.0](RELEASE-NOTES.md)
+**Version under test** — [v0.3.0](RELEASE-NOTES.md)
 **Repository:** https://github.com/fo4sf/callscope
 **Latest Release Binaries:** https://github.com/fo4sf/callscope/releases/latest
 **Where to Submit Results:** [Issue #1 (Real-Binary Test Results)](https://github.com/fo4sf/callscope/issues/1) or [GitHub Discussions](https://github.com/fo4sf/callscope/discussions)
@@ -18,13 +18,14 @@ Before sharing or posting any test output publicly:
 
 ---
 
-## 1. Current Release Focus Areas (v0.2.0)
+## 1. Current Release Focus Areas (v0.3.0)
 
 Use a fresh working directory for each run. Distinguish checks against the archive from tests that use a source checkout. Record the exact version, platform and anything you skipped.
 
 | Area | Check | Expected observation |
 | --- | --- | --- |
-| Package | [Verify a trusted archive](#archive-verification) with the synthetic DLL, outside the source tree. | Both tools report 0.2.0. Assembly and C work with the bundled processor specifications. |
+| Package | [Verify a trusted archive](#archive-verification) with the synthetic DLL, outside the source tree. | Both tools report 0.3.0. Assembly and C work with the bundled processor specifications. |
+| Hub and verifier | Follow [HOSTED-QUEUE.md](HOSTED-QUEUE.md) with a throwaway database. On Windows add the synthetic example in [VERIFICATION.md](VERIFICATION.md). | A correct function is exact, a wrong constant is a mismatch, and only another GitHub account can accept it. |
 | Native worker | Dump two equal-byte functions at distinct entries with different names and neighbors. Repeat in reverse order. | Each keeps its own identity, ranges and diagnostics. Review any changes to inferred arguments manually. |
 | Boundaries | Inspect a synthetic call to a recognized MSVC throw helper and a control that returns. | Flow ends at the resolved throw. The returning control retains its successor. |
 | Symbol maps | Preview, import and undo a batch. Check the CLI's inserted, updated and skipped counts. | A preview leaves no new database behind. A skipped write cannot prove a successful rollback. |
@@ -102,22 +103,22 @@ cargo test --locked -p db --test map_sqlite wal_
 
 ### Archive verification
 
-The archive smoke test uses the extracted CLI to create a temporary queue, claim one task, submit an evidence reference, accept it as another agent and read the history back. Expect `work_review` to be true. The workflow is documented in [AGENT-WORK.md](AGENT-WORK.md).
+The archive smoke test uses the extracted CLI to create a temporary queue, claim one task, submit an evidence reference, accept it as another agent and read the history back. Expect `work_review` to be true. It also creates a throwaway Hub board and expects `hub_board` to be true. The workflow is documented in [AGENT-WORK.md](AGENT-WORK.md).
 
 For focused source checks, run `cargo test -p db --test rollback_history --test reused_batch`, `cargo test -p callscope --test map_batches` and `cargo test -p db --lib work_queue`. The synthetic cases cover default batch IDs through the CLI, atomic refusal of a stale row in an import, paired legacy changes, missing evidence, order conflicts, note scope and separate trusted replay. The queue tests cover concurrent claims, expiry, late writers and review. Keep test queues separate from active assignments.
 
-Follow [the download and checksum instructions](README.md#option-1--download-pre-built-binary-recommended-for-testing) for your host. Use a new directory outside any checkout. Ensure both `--version` commands identify 0.2.0. Use only trusted packages and keep the entire extracted folder intact. The historical latest release may predate these commands.
+Follow [the download and checksum instructions](README.md#option-1--download-pre-built-binary-recommended-for-testing) for your host. Use a new directory outside any checkout. Ensure both `--version` commands identify 0.3.0. Use only trusted packages and keep the entire extracted folder intact. The historical latest release may predate these commands.
 
 **Automated check from the candidate source tree.** Use Python 3.12 with the same candidate revision as the archive. On Windows, an x64 MSVC Rust toolchain can build the small fixture below. Alternatively, use `fixtures/build/fixture_v1.dll` from Mode A on either host. The checker runs the extracted executables on their native host and reads the fixture as data. Replace the archive name and paths below with the local files. Investigate a missing checksum, failed subprocess or unsupported platform before publishing.
 
 ```powershell
 New-Item -ItemType Directory -Force target | Out-Null
 rustc --edition 2021 -C panic=abort -C opt-level=2 -C target-feature=+crt-static fixtures/src/archive_smoke.rs -o target/archive_smoke.dll
-python -I -B scripts/test_release_archive.py --version 0.2.0 --fixture target/archive_smoke.dll --archive ./dist/callscope-v0.2.0-x86_64-pc-windows-msvc.zip --checksum ./dist/SHA256SUMS.txt
+python -I -B scripts/test_release_archive.py --version 0.3.0 --fixture target/archive_smoke.dll --archive ./dist/callscope-v0.3.0-x86_64-pc-windows-msvc.zip --checksum ./dist/SHA256SUMS.txt
 ```
 
 ```bash
-python3 -I -B scripts/test_release_archive.py --version 0.2.0 --fixture fixtures/build/fixture_v1.dll --archive ./dist/callscope-v0.2.0-x86_64-unknown-linux-gnu.tar.gz --checksum ./dist/SHA256SUMS.txt
+python3 -I -B scripts/test_release_archive.py --version 0.3.0 --fixture fixtures/build/fixture_v1.dll --archive ./dist/callscope-v0.3.0-x86_64-unknown-linux-gnu.tar.gz --checksum ./dist/SHA256SUMS.txt
 ```
 
 **Manual check from the extracted directory.** Copy the synthetic DLL there as `demo.dll`. The following session uses PowerShell. For Linux use `./callscope` in place of `.\callscope.exe` and run `unset CALLSCOPE_DECOMP_BIN CALLSCOPE_SLEIGH_DIR` in a fresh shell instead of the first two lines.
@@ -234,7 +235,7 @@ gh issue comment 1 --repo fo4sf/callscope --body-file report.md
 ### Report Template (Copy & Fill In)
 
 ```markdown
-### `callscope` Test Report — `v0.2.0`
+### `callscope` Test Report — `v0.3.0`
 
 - **Tester / Agent:** <name or agent model>
 - **CLI and worker versions / source commit:** <actual values>

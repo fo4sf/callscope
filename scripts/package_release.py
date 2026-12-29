@@ -15,7 +15,8 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCUMENTS = ("README.md", "AGENT-WORK.md", "TESTING.md", "RELEASE-NOTES.md", "THIRD-PARTY-NOTICES.md",
-             "LICENSE", "scripts/callmap_sqlite.py")
+             "LICENSE", "scripts/callmap_sqlite.py", "HOSTED-QUEUE.md", "VERIFICATION.md",
+             "deploy/hub/README.md", "deploy/hub/callscope-hub.service", "deploy/hub/nginx-location.conf")
 SPEC_FILES = ("x86.ldefs", "x86-64.sla", "x86-64.pspec", "x86-64-win.cspec",
               "THIRD_PARTY_GHIDRA_LICENSE.txt", "THIRD_PARTY_GHIDRA_NOTICE.txt")
 
@@ -24,6 +25,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=Path, required=True)
     parser.add_argument("--worker", type=Path, required=True)
+    parser.add_argument("--hub", type=Path, required=True)
+    parser.add_argument("--verifier", type=Path, help="Required on Windows, not packaged on Linux")
     parser.add_argument("--sleigh", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, required=True)
     parser.add_argument("--out", type=Path, default=ROOT / "dist")
@@ -44,6 +47,11 @@ def main():
     inputs.update({f"sleigh/{f}": args.sleigh / f for f in SPEC_FILES})
     inputs["callscope" + suffix] = args.cli
     inputs["callscope-decomp" + suffix] = args.worker
+    inputs["callscope-hub" + suffix] = args.hub
+    if windows != (args.verifier is not None):
+        parser.error("--verifier is required on Windows and unavailable on Linux")
+    if windows:
+        inputs["callscope-verifier.exe"] = args.verifier
     for path in (*inputs.values(), args.fixture):
         if not path.is_file() or path.is_symlink() or path.stat().st_size == 0:
             parser.error(f"missing, empty or linked input {path}")

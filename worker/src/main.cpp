@@ -25,7 +25,7 @@
 namespace {
 
 constexpr const char *kProtocolVersion = "callscope.decomp.v1";
-constexpr const char *kVersionBanner = "callscope-decomp 0.2.0 (ghidra 12.2 / 8ca9077040cc)";
+constexpr const char *kVersionBanner = "callscope-decomp 0.3.0 (ghidra 12.2 / 8ca9077040cc)";
 
 uint64_t current_pid() {
 #ifdef _WIN32

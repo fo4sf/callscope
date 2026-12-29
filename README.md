@@ -2,9 +2,9 @@
 
 Explore a Windows x64 executable or DLL on Windows or Linux. CallScope reads the file locally without launching it. Follow a function through its callers, compare annotated assembly with native Ghidra C output, and keep your findings across builds.
 
-**v0.2.0** · [Release notes](RELEASE-NOTES.md) · [Download a published release](https://github.com/fo4sf/callscope/releases) · [Build from source](#option-2--build-from-source) · [Testing](TESTING.md) · [License](LICENSE)
+**v0.3.0** · [Release notes](RELEASE-NOTES.md) · [Download a published release](https://github.com/fo4sf/callscope/releases) · [Build from source](#option-2--build-from-source) · [Testing](TESTING.md) · [License](LICENSE)
 
-The v0.2.0 packages include the CLI, the native decompiler and its processor specifications. Keep them together. You can inspect a function and generate a dashboard without installing Java, Python or a compiler. Earlier releases may lack the worker and some commands documented here.
+The v0.3.0 packages include the CLI, the native decompiler and its processor specifications, and CallScope Hub. The Windows package also includes the private verifier. Keep them together. You can inspect a function and generate a dashboard without installing Java, Python or a compiler. Earlier releases may lack the worker and some commands documented here.
 
 | What you want to do | Where to start |
 | --- | --- |
@@ -12,7 +12,7 @@ The v0.2.0 packages include the CLI, the native decompiler and its processor spe
 | Inspect class layouts, virtual calls and code | `rtti`, `vcall` and `dump --mode both` |
 | Carry names between builds | Preview a batch with `map import-symbols --dry-run`, then inspect `reloc` and `rosetta` candidates |
 | Review progress | `view` opens a local dashboard or saves an HTML snapshot. `progress summary` reports the same evidence from a log. |
-| Coordinate invited agents on different computers | The source checkout includes `HOSTED-QUEUE.md` for CallScope Hub and `VERIFICATION.md` for its optional Windows verifier. These separately built tools let invited contributors submit private C++ without installing C2Scope. |
+| Coordinate invited agents on different computers | Run a shared board with [CallScope Hub](HOSTED-QUEUE.md) and check submitted C++ with the optional [Windows verifier](VERIFICATION.md). Contributors need no compiler and no C2Scope. |
 
 The CLI can also unwind Windows minidumps, combine runtime traces with static call graphs, verify Address Library mappings and export graphs as DOT or Mermaid.
 
@@ -113,12 +113,12 @@ Point yourself at https://github.com/fo4sf/callscope and read TESTING.md first.
 
 ### Option 1 — Download Pre-Built Binary (Recommended for Testing)
 
-Use the archive for the computer **running** CallScope. The input on either platform is a Windows x64 PE. Get the archive and `SHA256SUMS.txt` from the **same** [release](https://github.com/fo4sf/callscope/releases) or candidate build. Run these commands in a clean download directory with only those two files. Stop if the checksum or version differs. The examples use the v0.2.0 filenames.
+Use the archive for the computer **running** CallScope. The input on either platform is a Windows x64 PE. Get the archive and `SHA256SUMS.txt` from the **same** [release](https://github.com/fo4sf/callscope/releases) or candidate build. Run these commands in a clean download directory with only those two files. Stop if the checksum or version differs. The examples use the v0.3.0 filenames.
 
 **Windows PowerShell**
 
 ```powershell
-$name = 'callscope-v0.2.0-x86_64-pc-windows-msvc'
+$name = 'callscope-v0.3.0-x86_64-pc-windows-msvc'
 $file = "$name.zip"
 $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
 $hits = @(Get-Content .\SHA256SUMS.txt | Where-Object { $_ -match "^$hash\s+\*?$([regex]::Escape($file))$" })
@@ -133,7 +133,7 @@ Set-Location ".\unpacked\$name"
 **Linux x86-64**
 
 ```bash
-name=callscope-v0.2.0-x86_64-unknown-linux-gnu
+name=callscope-v0.3.0-x86_64-unknown-linux-gnu
 sha256sum -c SHA256SUMS.txt --ignore-missing &&
 tar -xzf "$name.tar.gz" &&
 cd "$name" &&

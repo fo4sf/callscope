@@ -1,4 +1,4 @@
-# Third-party notices for CallScope 0.2.0
+# Third-party notices for CallScope 0.3.0
 
 CallScope's own license is in `LICENSE`. This document lists the native components and the third-party packages in `Cargo.lock`, including build tools. The release archive contains the Ghidra license and notice under `sleigh/`.
 

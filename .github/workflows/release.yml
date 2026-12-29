@@ -106,9 +106,9 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo build --release --locked --target x86_64-pc-windows-msvc --bin callscope
+          cargo build --release --locked --target x86_64-pc-windows-msvc --bin callscope --bin callscope-hub --bin callscope-verifier
 
-      - name: Smoke test, verify zero VCRUNTIME imports on BOTH executables
+      - name: Smoke test, verify zero VCRUNTIME imports on every executable
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -151,7 +151,7 @@ jobs:
               if bad:
                   sys.exit(f"ERROR: unexpected MSVC runtime dynamic import(s) in {path}: {bad}")
           '
-          python -c $check $exe $worker
+          python -c $check $exe $worker target/x86_64-pc-windows-msvc/release/callscope-hub.exe target/x86_64-pc-windows-msvc/release/callscope-verifier.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify the extracted Windows archive on a synthetic PE
@@ -162,7 +162,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           rustc --edition 2021 -C panic=abort -C opt-level=2 -C target-feature=+crt-static fixtures/src/archive_smoke.rs -o target/archive_smoke.dll
           python -I -B scripts/test_release_archive_cases.py
-          python -I -B scripts/package_release.py --cli target/x86_64-pc-windows-msvc/release/callscope.exe --worker target/worker-build/Release/callscope-decomp.exe --sleigh target/worker-build/sleigh --fixture target/archive_smoke.dll --tag "$env:TAG"
+          python -I -B scripts/package_release.py --cli target/x86_64-pc-windows-msvc/release/callscope.exe --worker target/worker-build/Release/callscope-decomp.exe --hub target/x86_64-pc-windows-msvc/release/callscope-hub.exe --verifier target/x86_64-pc-windows-msvc/release/callscope-verifier.exe --sleigh target/worker-build/sleigh --fixture target/archive_smoke.dll --tag "$env:TAG"
 
       - name: Upload Windows release archive artifact
         uses: actions/upload-artifact@v4
@@ -213,7 +213,7 @@ jobs:
         run: node --test scripts/test_live_view.cjs scripts/test_work_board.cjs
 
       - name: Build release binary
-        run: cargo build --release --locked --bin callscope
+        run: cargo build --release --locked --bin callscope --bin callscope-hub
 
       - name: Smoke test Linux binaries
         run: |
@@ -226,7 +226,7 @@ jobs:
           TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           python3 -I -B scripts/test_release_archive_cases.py
-          python3 -I -B scripts/package_release.py --cli target/release/callscope --worker target/worker-build/callscope-decomp --sleigh target/worker-build/sleigh --fixture fixtures/build/fixture_v1.dll --tag "$TAG"
+          python3 -I -B scripts/package_release.py --cli target/release/callscope --worker target/worker-build/callscope-decomp --hub target/release/callscope-hub --sleigh target/worker-build/sleigh --fixture fixtures/build/fixture_v1.dll --tag "$TAG"
 
       - name: Upload Linux release archive artifact
         uses: actions/upload-artifact@v4

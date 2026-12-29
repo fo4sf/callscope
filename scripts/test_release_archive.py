@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify and run a trusted CallScope release archive against a synthetic PE.
 
-Run on the archive's native platform. Only the bundled CLI and worker are run.
+Run on the archive's native platform. Only the bundled programs are run.
 The PE is input data. No installation, build tree, external worker or server.
 """
 from __future__ import annotations
@@ -22,12 +22,20 @@ import zipfile
 
 COMMON_FILES = {
     "LICENSE", "README.md", "AGENT-WORK.md", "TESTING.md", "RELEASE-NOTES.md",
-    "THIRD-PARTY-NOTICES.md", "scripts/callmap_sqlite.py",
+    "THIRD-PARTY-NOTICES.md", "scripts/callmap_sqlite.py", "HOSTED-QUEUE.md", "VERIFICATION.md",
+    "deploy/hub/README.md", "deploy/hub/callscope-hub.service", "deploy/hub/nginx-location.conf",
     "sleigh/x86.ldefs", "sleigh/x86-64.sla", "sleigh/x86-64.pspec",
     "sleigh/x86-64-win.cspec", "sleigh/THIRD_PARTY_GHIDRA_LICENSE.txt",
     "sleigh/THIRD_PARTY_GHIDRA_NOTICE.txt",
 }
 MAX_UNPACKED = 512 * 1024 * 1024
+
+
+def programs(windows: bool):
+    """The verifier needs Windows and MSVC. The Hub runs on both."""
+    if windows:
+        return {"callscope.exe", "callscope-decomp.exe", "callscope-hub.exe", "callscope-verifier.exe"}
+    return {"callscope", "callscope-decomp", "callscope-hub"}
 
 
 def require(condition, reason):
@@ -56,10 +64,9 @@ def unpack(archive: Path, scratch: Path, version: str, windows: bool):
     platform = "pc-windows-msvc" if windows else "unknown-linux-gnu"
     root = f"callscope-v{version}-x86_64-{platform}"
     require(archive.name == root + (".zip" if windows else ".tar.gz"), "wrong archive name")
-    suffix = ".exe" if windows else ""
-    programs = {"callscope" + suffix, "callscope-decomp" + suffix}
-    paths = {f"{root}/{f}": scratch / root / f for f in COMMON_FILES | programs}
-    dirs = {root, f"{root}/sleigh", f"{root}/scripts"}
+    executables = programs(windows)
+    paths = {f"{root}/{f}": scratch / root / f for f in COMMON_FILES | executables}
+    dirs = {root, f"{root}/sleigh", f"{root}/scripts", f"{root}/deploy", f"{root}/deploy/hub"}
     seen = set()
     total = 0
 
@@ -76,7 +83,7 @@ def unpack(archive: Path, scratch: Path, version: str, windows: bool):
         dest = paths[name]
         total += size
         require(0 < size and total <= MAX_UNPACKED, f"invalid member size: {name!r}")
-        is_program = dest.name in programs
+        is_program = dest.name in executables
         if not windows and is_program:
             require(executable, f"missing execute permission: {name!r}")
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -223,10 +230,20 @@ def smoke(package: Path, work: Path, fixture: Path, version: str):
         header = stream.read(72)
     require(header[68:72] == b"CSW1" and int.from_bytes(header[60:64], "big") == 3,
             "unexpected SQLite work queue format")
+    hub = package / ("callscope-hub" + suffix)
+    board = work / "test board.sqlite3"
+    require(json.loads(run("init", "--db", board, "--project", "archive-check", program=hub))
+            == {"project": "archive-check"}, "Hub could not create a board")
+    member = json.loads(run("invite", "--db", board, "--id", "lead", "--role", "admin", program=hub))
+    require(member["id"] == "lead" and re.fullmatch(r"csh_[0-9a-f]{64}", member["key"]),
+            "Hub invitation failed")
+    if os.name == "nt":
+        require(run("--help", program=package / "callscope-verifier.exe").startswith("callscope-verifier pin"),
+                "verifier did not start")
     return {"instructions": asm["emitted_insns"], "c_ranges": len(c["c_ranges"]),
             "progress_events": counts["total_events"], "match_checked": counts["match_checked"],
             "byte_exact": counts["byte_exact"], "queue_version": 3,
-            "map_reopen": True, "dashboard_snapshot": True, "rollback": True, "work_review": True}
+            "map_reopen": True, "dashboard_snapshot": True, "rollback": True, "work_review": True, "hub_board": True}
 
 
 def main():
