@@ -1,5 +1,5 @@
 //! Multi-worker decompilation pool with timeouts, crash recovery, recycling,
-//! exact-ICF deduplication, and child-inclusive `MemoryGuard` RSS accounting.
+//! same-entry deduplication, and child-inclusive `MemoryGuard` RSS accounting.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use crate::disasm::{check_target_unpacked, DumpError};
 use crate::types::build_rtti_context_for_func;
 use crate::worker::{
-    DecompError, DecompWorker, RegisterSymbolsPayload, SymbolDataEntry, SymbolFuncEntry,
+    CRange, DecompError, DecompWorker, RegisterSymbolsPayload, SymbolDataEntry, SymbolFuncEntry,
     SymbolImportEntry, WorkerBinary, WorkerCallError, SYNTHETIC_IMPORT_BASE_VA,
 };
 
@@ -25,7 +25,7 @@ const DEFAULT_MAX_WORKER_RSS_BYTES: u64 = 512 * MIB;
 const LOW_RAM_MAX_WORKER_RSS_BYTES: u64 = 256 * MIB;
 const EST_RAM_PER_WORKER_BYTES: u64 = 256 * MIB;
 
-/// Optional thread-safe callback fired as each function finishes decompilation (and for ICF clones).
+/// Optional thread-safe callback fired as each function finishes decompilation.
 pub type ProgressCallback = Arc<dyn Fn(&DecompiledFunction) + Send + Sync>;
 
 /// Scheduler and safety configuration for [`DecompPool::decompile_batch`].
@@ -132,6 +132,9 @@ pub struct DecompiledFunction {
     pub signature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub param_count: Option<usize>,
+    /// Observed block coverage for this entry. Empty when unavailable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub c_ranges: Vec<CRange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discovered_callees: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -181,6 +184,15 @@ fn display_label_for_rva(rva: u32, pe: &Pe64, rtti: &RttiIndex, symbols: &Symbol
     format!("sub_{rva:x}")
 }
 
+// Only a resolved PE import carries this contract. An overlay label, a
+// terminal CALL, padding or the end of .pdata alone proves nothing.
+fn throws_without_return(dll: &str, name: Option<&str>) -> bool {
+    name == Some("_CxxThrowException")
+        && ["msvcr100.dll", "msvcr110.dll", "msvcr120.dll", "vcruntime140.dll"]
+            .iter()
+            .any(|crt| dll.eq_ignore_ascii_case(crt))
+}
+
 fn build_symbols_payload(
     pe: &Pe64,
     graph: &CallGraph,
@@ -191,32 +203,49 @@ fn build_symbols_payload(
     let mut seen_funcs = HashSet::new();
 
     for gf in &graph.functions {
-        if let Some(name) = symbols.name_at(gf.primary_rva) {
+        let noreturn = matches!(
+            &gf.thunk_target,
+            Some(graph::ThunkTarget::Import(imp))
+                if throws_without_return(&imp.dll, imp.name.as_deref())
+        );
+        let label = symbols.name_at(gf.primary_rva);
+        if noreturn || label.is_some() {
             seen_funcs.insert(gf.primary_rva);
             payload.funcs.push(SymbolFuncEntry {
                 va: pe.rva_to_va(gf.primary_rva),
-                name: name.to_string(),
-                noreturn: false,
+                name: label.map_or_else(|| format!("sub_{:x}", gf.primary_rva), str::to_owned),
+                noreturn,
             });
         }
     }
-    // Also register overlay/export symbols whose target might be outside graph seed set.
-    for (rva, name) in symbols.all_symbols() {
-        if seen_funcs.insert(rva) && pe.section_of_rva(rva).is_some_and(|s| s.is_exec()) {
-            payload.funcs.push(SymbolFuncEntry {
-                va: pe.rva_to_va(rva),
-                name: name.to_string(),
-                noreturn: false,
-            });
-        }
-    }
-
+    // Ghidra resolves direct IAT references too late for flow recovery.
+    // Supply the exact call sites only for confirmed no-return imports.
+    let mut no_return_slots = HashMap::new();
     for (idx, imp) in pe.imports.iter().enumerate() {
+        let noreturn = throws_without_return(&imp.dll, imp.name.as_deref());
+        if noreturn {
+            no_return_slots.insert(imp.iat_rva, idx);
+        }
         payload.imports.push(SymbolImportEntry {
             iat_va: pe.rva_to_va(imp.iat_rva),
             ref_va: SYNTHETIC_IMPORT_BASE_VA + (idx as u64) * 0x10,
             name: imp.display_name(),
+            noreturn,
+            sites: Vec::new(),
         });
+    }
+    if !no_return_slots.is_empty() {
+        for edge in &graph.call_edges {
+            if edge.kind != graph::CallKind::ImportCall || edge.via_thunk {
+                continue;
+            }
+            if let Some(&idx) = no_return_slots.get(&edge.raw_target_rva) {
+                payload.imports[idx].sites.push(crate::worker::ImportSite {
+                    caller_va: pe.rva_to_va(edge.caller_rva),
+                    site_va: pe.rva_to_va(edge.site_rva),
+                });
+            }
+        }
     }
 
     let mut seen_data = HashSet::new();
@@ -235,19 +264,32 @@ fn build_symbols_payload(
             });
         }
     }
-    for (rva, name) in symbols.all_symbols() {
-        if seen_funcs.contains(&rva) || !seen_data.insert(rva) {
+    // Overlay and export names are unique and sorted by RVA. Classify each
+    // once so non-code names never enter the function deduplication set.
+    let names = symbols.all_symbols();
+    for (i, &(rva, name)) in names.iter().enumerate() {
+        if seen_funcs.contains(&rva) {
             continue;
         }
-        if let Some(sec) = pe.section_of_rva(rva) {
-            if !sec.is_exec() {
-                payload.data.push(SymbolDataEntry {
-                    va: pe.rva_to_va(rva),
-                    name: name.to_string(),
-                    size: 8,
-                    readonly: !sec.is_write(),
-                });
-            }
+        let Some(sec) = pe.section_of_rva(rva) else {
+            continue;
+        };
+        if sec.is_exec() {
+            payload.funcs.push(SymbolFuncEntry {
+                va: pe.rva_to_va(rva),
+                name: name.to_string(),
+                noreturn: false,
+            });
+        } else if !seen_data.contains(&rva) && pe.import_at_iat(rva).is_none() {
+            // Overlays lack widths. Bound the worker's eight-byte default so
+            // an earlier symbol cannot hide a nearby name in queryContainer.
+            let end = names.get(i + 1).map_or(sec.rva_end(), |&(next, _)| next.min(sec.rva_end()));
+            payload.data.push(SymbolDataEntry {
+                va: pe.rva_to_va(rva),
+                name: name.to_string(),
+                size: (end - rva).min(8),
+                readonly: !sec.is_write(),
+            });
         }
     }
 
@@ -298,8 +340,8 @@ fn map_dump_err(err: DumpError) -> DecompError {
 impl DecompPool {
     /// Decompile `target_rvas` across a managed pool of native `callscope-decomp` workers.
     ///
-    /// Enforces fail-closed packed checks before spawning any worker, deduplicates exact-ICF
-    /// twins, recycles workers on count/RSS limits, recovers from timeouts/crashes, and tracks
+    /// Enforces fail-closed packed checks before spawning any worker, deduplicates repeated
+    /// requests for the same entry, recycles workers on count/RSS limits, recovers from timeouts/crashes, and tracks
     /// combined parent + child worker RSS against `guard`.
     #[allow(clippy::too_many_arguments)]
     pub fn decompile_batch(
@@ -339,41 +381,16 @@ impl DecompPool {
                 .or_insert_with(|| display_label_for_rva(primary, pe, rtti, symbols));
         }
 
-        // 2. Exact-ICF canonical deduplication: dispatch only the lowest RVA per ICF group.
-        let mut icf_canonical: HashMap<usize, u32> = HashMap::new();
-        let mut canonical_for_pos: Vec<u32> = Vec::with_capacity(resolved_primaries.len());
-        let mut unique_queue = VecDeque::new();
-        let mut queued_set = HashSet::new();
-        for &primary in &resolved_primaries {
-            let canonical = if let Some(gid) = graph.func(primary).and_then(|f| f.icf_group_id) {
-                let entry = icf_canonical.entry(gid).or_insert(primary);
-                if primary < *entry {
-                    *entry = primary;
-                }
-                *entry
-            } else {
-                primary
-            };
-            canonical_for_pos.push(canonical);
-            if queued_set.insert(canonical) {
-                unique_queue.push_back(canonical);
-            }
-        }
-        // If a later element lowered the canonical RVA, normalize canonical_for_pos + queue.
-        let mut normalized_queue = VecDeque::new();
-        let mut normalized_seen = HashSet::new();
-        for (i, &orig_primary) in resolved_primaries.iter().enumerate() {
-            let canonical = if let Some(gid) = graph.func(orig_primary).and_then(|f| f.icf_group_id) {
-                *icf_canonical.get(&gid).unwrap_or(&orig_primary)
-            } else {
-                orig_primary
-            };
-            canonical_for_pos[i] = canonical;
-            if normalized_seen.insert(canonical) {
-                normalized_queue.push_back(canonical);
-            }
-        }
-        unique_queue = normalized_queue;
+        // A byte match is not a cache key. Identical relative operands can
+        // refer to different targets, and even pure leaves have individual
+        // names, prototypes, warnings and source ranges. Only share one job
+        // between requests for the same primary address in this image.
+        let mut queued = HashSet::new();
+        let unique_queue: VecDeque<u32> = resolved_primaries
+            .iter()
+            .copied()
+            .filter(|&rva| queued.insert(rva))
+            .collect();
 
         let max_worker_rss = if guard.is_some_and(|g| g.select_profile() == MemoryProfile::LowRam) {
             cfg.max_worker_rss_bytes.min(LOW_RAM_MAX_WORKER_RSS_BYTES)
@@ -531,6 +548,7 @@ impl DecompPool {
                                     c_code: reply.c_code,
                                     signature: reply.signature,
                                     param_count: reply.param_count,
+                                    c_ranges: reply.c_ranges,
                                     discovered_callees: reply.discovered_callees,
                                     switch_tables,
                                     warnings: reply.warnings,
@@ -557,6 +575,7 @@ impl DecompPool {
                                     c_code: None,
                                     signature: None,
                                     param_count: None,
+                                    c_ranges: Vec::new(),
                                     discovered_callees: Vec::new(),
                                     switch_tables: Vec::new(),
                                     warnings: Vec::new(),
@@ -591,6 +610,7 @@ impl DecompPool {
                                     c_code: None,
                                     signature: None,
                                     param_count: None,
+                                    c_ranges: Vec::new(),
                                     discovered_callees: Vec::new(),
                                     switch_tables: Vec::new(),
                                     warnings: Vec::new(),
@@ -637,14 +657,13 @@ impl DecompPool {
             return Err(spawn_err);
         }
 
-        // 3. Reassemble in the exact requested order, cloning canonical results for ICF twins.
+        // Reassemble in input order, including repeated requests.
         let map_guard = results_map
             .lock()
             .map_err(|_| DecompError::Message("worker result mutex poisoned".to_string()))?;
         let mut ordered = Vec::with_capacity(resolved_primaries.len());
-        for (i, &primary) in resolved_primaries.iter().enumerate() {
-            let canonical = canonical_for_pos[i];
-            let Some(base) = map_guard.get(&canonical) else {
+        for &primary in &resolved_primaries {
+            let Some(base) = map_guard.get(&primary) else {
                 summary.errors += 1;
                 let missing = DecompiledFunction {
                     primary_rva: primary,
@@ -659,6 +678,7 @@ impl DecompPool {
                     c_code: None,
                     signature: None,
                     param_count: None,
+                    c_ranges: Vec::new(),
                     discovered_callees: Vec::new(),
                     switch_tables: Vec::new(),
                     warnings: Vec::new(),
@@ -674,71 +694,14 @@ impl DecompPool {
                 continue;
             };
 
-            if primary == canonical {
-                // Canonical function (or duplicate of it in target_rvas): never self-dedup.
-                match base.status {
-                    DecompStatus::Ok => summary.succeeded += 1,
-                    DecompStatus::TimedOut => summary.timed_out += 1,
-                    DecompStatus::Crashed => summary.crashed += 1,
-                    DecompStatus::Error => summary.errors += 1,
-                    DecompStatus::DedupedIcf { .. } => summary.deduped_icf += 1,
-                }
-                ordered.push(base.clone());
-            } else if base.status == DecompStatus::Ok {
-                summary.deduped_icf += 1;
-                let mut cloned = base.clone();
-                cloned.primary_rva = primary;
-                cloned.primary_rva_hex = format!("0x{primary:x}");
-                cloned.va = pe.rva_to_va(primary);
-                cloned.va_hex = format!("0x{:x}", cloned.va);
-                cloned.name = names_by_rva
-                    .get(&primary)
-                    .cloned()
-                    .unwrap_or_else(|| format!("sub_{primary:x}"));
-                cloned.status = DecompStatus::DedupedIcf {
-                    canonical_rva: canonical,
-                };
-                cloned.deduped_from_rva = Some(canonical);
-                cloned.elapsed_ms = 0;
-                if let Some(cb) = &cfg.on_function_done {
-                    cb(&cloned);
-                }
-                ordered.push(cloned);
-            } else {
-                // Canonical function failed: propagate its failure status instead of falsely
-                // reporting the ICF twin as a successful ICF deduplication.
-                match base.status {
-                    DecompStatus::TimedOut => summary.timed_out += 1,
-                    DecompStatus::Crashed => summary.crashed += 1,
-                    DecompStatus::Error | DecompStatus::Ok | DecompStatus::DedupedIcf { .. } => {
-                        summary.errors += 1;
-                    }
-                }
-                let mut cloned = base.clone();
-                cloned.primary_rva = primary;
-                cloned.primary_rva_hex = format!("0x{primary:x}");
-                cloned.va = pe.rva_to_va(primary);
-                cloned.va_hex = format!("0x{:x}", cloned.va);
-                cloned.name = names_by_rva
-                    .get(&primary)
-                    .cloned()
-                    .unwrap_or_else(|| format!("sub_{primary:x}"));
-                cloned.status = base.status.clone();
-                cloned.c_code = None;
-                cloned.deduped_from_rva = Some(canonical);
-                cloned.elapsed_ms = 0;
-                let base_err = base
-                    .error
-                    .as_deref()
-                    .unwrap_or("canonical function failed");
-                cloned.error = Some(format!(
-                    "ICF twin of canonical 0x{canonical:x} which failed: {base_err}"
-                ));
-                if let Some(cb) = &cfg.on_function_done {
-                    cb(&cloned);
-                }
-                ordered.push(cloned);
+            match base.status {
+                DecompStatus::Ok => summary.succeeded += 1,
+                DecompStatus::TimedOut => summary.timed_out += 1,
+                DecompStatus::Crashed => summary.crashed += 1,
+                DecompStatus::Error => summary.errors += 1,
+                DecompStatus::DedupedIcf { .. } => summary.deduped_icf += 1,
             }
+            ordered.push(base.clone());
         }
 
         summary.worker_recycles = recycles.load(Ordering::Relaxed);

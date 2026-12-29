@@ -10109,6 +10109,7 @@ mod tests {
             signature: None,
             param_count: None,
             discovered_callees: Vec::new(),
+            c_ranges: Vec::new(),
             switch_tables: Vec::new(),
             warnings: Vec::new(),
             elapsed_ms: 1,

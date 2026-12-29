@@ -1,4 +1,4 @@
-//! Fixture-free subprocess E2E tests for `callscope progress` and `callscope view`.
+//! Fixture-free subprocess tests for progress, the live view and native dumps.
 //!
 //! Runs natively on both Windows and Linux without any precompiled PE fixture DLLs.
 
@@ -100,6 +100,322 @@ fn windows_native_worker_emits_c_and_assembly() {
     assert_eq!(counts["with_disassembly"], rows.len());
     assert_eq!(counts["match_checked"], 0);
     let _ = fs::remove_dir_all(out);
+}
+
+fn native_test_worker() -> Option<decomp::WorkerBinary> {
+    match decomp::locate_worker(None, None) {
+        Ok(worker) => Some(worker),
+        Err(e) => {
+            assert_ne!(std::env::var("CALLSCOPE_REQUIRE_NATIVE_DECOMP").as_deref(), Ok("1"), "{e}");
+            eprintln!("native worker unavailable, skipping native test: {e}");
+            None
+        }
+    }
+}
+
+#[test]
+fn dump_cli_symbols_reach_c_globals() {
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("cli_globals");
+    let dll = dir.join("globals.dll");
+    let overlay = dir.join("names.json");
+    let mut pe = build_minimal_synthetic_pe64();
+    // Add a writable, non-executable .data section and index one leaf function.
+    // The PE has no exports. Only --symbols can supply these three names.
+    pe.resize(0x600, 0);
+    let coff = 0x84;
+    let opt = coff + 20;
+    let data = opt + 240 + 40;
+    pe[coff + 2..coff + 4].copy_from_slice(&2u16.to_le_bytes());
+    pe[opt + 56..opt + 60].copy_from_slice(&0x3000u32.to_le_bytes());
+    pe[data..data + 5].copy_from_slice(b".data");
+    for (offset, value) in [(8, 0x200u32), (12, 0x2000), (16, 0x200), (20, 0x400), (36, 0xc000_0040)] {
+        pe[data + offset..data + offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let exception = opt + 112 + 3 * 8;
+    pe[exception..exception + 4].copy_from_slice(&0x2040u32.to_le_bytes());
+    pe[exception + 4..exception + 8].copy_from_slice(&12u32.to_le_bytes());
+    pe[0x440..0x444].copy_from_slice(&0x1000u32.to_le_bytes());
+    pe[0x444..0x448].copy_from_slice(&0x1016u32.to_le_bytes());
+    pe[0x448..0x44c].copy_from_slice(&0x2050u32.to_le_bytes());
+    pe[0x450] = 1; // UNWIND_INFO version 1 with an empty prologue
+    pe[0x200..0x216].copy_from_slice(&[
+        0x48, 0x8b, 0x05, 0xf9, 0x0f, 0, 0, // mov rax, [RVA 0x2000]
+        0x48, 0x03, 0x05, 0xfa, 0x0f, 0, 0, // add rax, [RVA 0x2008]
+        0x48, 0x33, 0x05, 0xfb, 0x0f, 0, 0, // xor rax, [RVA 0x2010]
+        0xc3,
+    ]);
+    fs::write(&dll, pe).unwrap();
+    fs::write(
+        &overlay,
+        r#"{"0x2000":"g_scale","0x2008":"g_bias","0x2010":"g_shared_tag"}"#,
+    ).unwrap();
+
+    // Run the actual CLI so the overlay parser and build_symbols_payload are
+    // both in the path. A name appearing only in an asm comment cannot pass.
+    for mode in ["c", "both"] {
+        let json = assert_json_ok(&run_cli([
+            "dump", dll.to_str().unwrap(), "0x1000", "--mode", mode,
+            "--symbols", overlay.to_str().unwrap(), "--workers", "1", "--json",
+            "--worker", worker.bin_path.to_str().unwrap(),
+            "--sleigh-dir", worker.sleigh_dir.to_str().unwrap(),
+        ]), "dump with global names");
+        let row = &json["functions"][0];
+        let c = if mode == "both" { &row["decomp"] } else { row };
+        assert_eq!(c["status"], "ok", "{c}");
+        let code = c["c_code"].as_str().expect("C output");
+        for name in ["g_scale", "g_bias", "g_shared_tag"] {
+            assert!(code.contains(name), "missing {name} in --mode {mode}: {code}");
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dump_cli_distinguishes_colliding_namespace_scopes() {
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("scope_collision");
+    let dll = dir.join("scopes.dll");
+    let overlay = dir.join("names.json");
+    let mut pe = build_minimal_synthetic_pe64();
+    // Synthetic Win64 caller and two distinct leaf bodies. Never execute the PE.
+    pe[0x200..0x219].copy_from_slice(&[
+        0x48, 0x83, 0xec, 0x28,       // sub rsp, 40
+        0xe8, 0x17, 0, 0, 0,          // call 0x1020
+        0xff, 0x15, 0x61, 1, 0, 0,    // call [0x1170] via the IAT
+        0xe8, 0x2c, 0, 0, 0,          // call 0x1040
+        0x48, 0x83, 0xc4, 0x28,       // add rsp, 40
+        0xc3,
+    ]);
+    pe[0x220..0x226].copy_from_slice(&[0xb8, 7, 0, 0, 0, 0xc3]); // return 7
+    pe[0x240..0x244].copy_from_slice(&[0x48, 0x31, 0xc0, 0xc3]); // return 0
+    // Put all three functions in the exception directory for CLI discovery.
+    let exception = 0x98 + 112 + 3 * 8;
+    pe[exception..exception + 4].copy_from_slice(&0x1100u32.to_le_bytes());
+    pe[exception + 4..exception + 8].copy_from_slice(&36u32.to_le_bytes());
+    let entries = [
+        0x1000u32, 0x1019, 0x1130,
+        0x1020, 0x1026, 0x1138,
+        0x1040, 0x1044, 0x1138,
+    ];
+    let (words, _) = pe[0x300..0x324].as_chunks_mut::<4>();
+    for (word, value) in words.iter_mut().zip(entries) {
+        *word = value.to_le_bytes();
+    }
+    pe[0x330..0x338].copy_from_slice(&[1, 4, 1, 0, 4, 0x42, 0, 0]); // UWOP_ALLOC_SMALL
+    pe[0x338..0x33c].copy_from_slice(&[1, 0, 0, 0]);
+
+    // One import descriptor, its null terminator, a lookup table, and an IAT.
+    // Keep it in this fixture's single section. No DLL is loaded.
+    pe[0x340..0x3c0].fill(0);
+    let imports = 0x98 + 112 + 8;
+    pe[imports..imports + 4].copy_from_slice(&0x1140u32.to_le_bytes());
+    pe[imports + 4..imports + 8].copy_from_slice(&40u32.to_le_bytes());
+    for (off, value) in [(0x340, 0x1180u32), (0x34c, 0x1190), (0x350, 0x1170)] {
+        pe[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for off in [0x370, 0x380] {
+        pe[off..off + 8].copy_from_slice(&0x11a0u64.to_le_bytes());
+    }
+    pe[0x390..0x39e].copy_from_slice(b"Synthetic.dll\0");
+    pe[0x3a2..0x3b2].copy_from_slice(b"SyntheticImport\0");
+    fs::write(&dll, pe).unwrap();
+
+    // Space2 and Space340 share the low 16 bits of their Ghidra scope IDs.
+    // Alpha is a noncolliding control. Registration can mask a failure until
+    // the caller is analyzed, even when neither callee is a requested target.
+    let [caller, a, b] = ["0x1000", "0x1020", "0x1040"];
+    for (first, second) in [
+        ("Space2::Wrap", "Alpha::Wrap"),
+        ("Space2::Wrap", "Space340::Wrap"),
+        // Different scope IDs, same low 32 bits (0x3ee4d78e). A 24-bit fix still fails.
+        ("N00144AGGKOKGM::Wrap", "N00052KMIKEKCM::Wrap"),
+    ] {
+        let names = serde_json::json!({"0x1000":"Caller", "0x1020":first, "0x1040":second});
+        fs::write(&overlay, names.to_string()).unwrap();
+        let check = |order: &[&str]| {
+            let args = ["dump", dll.to_str().unwrap()];
+            let flags = [
+                "--symbols", overlay.to_str().unwrap(), "--mode", "c", "--workers", "1", "--json",
+                "--worker", worker.bin_path.to_str().unwrap(),
+                "--sleigh-dir", worker.sleigh_dir.to_str().unwrap(),
+            ];
+            let out = run_cli(args.into_iter().chain(order.iter().copied()).chain(flags));
+            let json = assert_json_ok(&out, "caller with namespaced callees");
+            let rows = json["functions"].as_array().unwrap();
+            assert_eq!(rows.len(), order.len());
+            for (row, &target) in rows.iter().zip(order) {
+                assert_eq!(row["status"], "ok", "{second} {order:?}: {row}");
+                assert_eq!(row["name"], names[target]);
+                let code = row["c_code"].as_str().expect("C output");
+                assert!(!code.trim().is_empty());
+                if target == caller {
+                    // An unordered presence check would permit swapping the two callees.
+                    let mut rest = code;
+                    for name in [first, "SyntheticImport", second] {
+                        let call = format!("{name}(");
+                        assert_eq!(code.matches(&call).count(), 1, "{order:?}: {code}");
+                        rest = rest.split_once(&call).unwrap_or_else(|| {
+                            panic!("misordered call to {name} for {order:?}: {code}")
+                        }).1;
+                    }
+                } else {
+                    let name = names[target].as_str().unwrap();
+                    assert!(code.contains(&format!("{name}(")), "{order:?}: {code}");
+                }
+            }
+        };
+        check(&[caller]);
+        for order in [
+            [caller, a, b], [caller, b, a], [a, caller, b],
+            [a, b, caller], [b, caller, a], [b, a, caller],
+        ] {
+            check(&order);
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_scope_rejects_namespace_owned_by_a_function() {
+    use decomp::{DecompWorker, RegisterSymbolsPayload, SymbolFuncEntry};
+
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("scope_exact_id");
+    let path = dir.join("scope.dll");
+    fs::write(&path, build_minimal_synthetic_pe64()).unwrap();
+
+    // This synthetic namespace has Ghidra ID 0x4000008000000000, exactly the
+    // first function-local scope ID. Registration order selects the two paths.
+    let base = 0x1_4000_0000u64;
+    let root = (base + 0x1000, "RootLeaf");
+    let nested = (base + 0x1020, "NsIIKECCCKKMIAEIGIAIOEMIOC::Wrap");
+    let spawn = |entries: [(u64, &str); 2]| {
+        let symbols = RegisterSymbolsPayload {
+            funcs: entries.into_iter().map(|(va, name)| SymbolFuncEntry {
+                va, name: name.into(), noreturn: false,
+            }).collect(),
+            ..Default::default()
+        };
+        DecompWorker::spawn(&worker, &path, &symbols, 30_000)
+    };
+
+    // If the namespace exists first, the allocator skips its occupied ID.
+    let mut child = spawn([nested, root]).unwrap();
+    for (va, name) in [nested, root] {
+        let reply = child.decompile_one(va, name, "", None, 10_000).unwrap();
+        let code = reply.c_code.expect("namespace-first registration must succeed");
+        assert!(code.contains(&format!("{name}(")), "{code}");
+    }
+    child.shutdown();
+
+    // The reverse order must reject the registration instead of losing the qualifier.
+    let err = match spawn([root, nested]) {
+        Ok(child) => {
+            child.shutdown();
+            panic!("registration accepted an existing function as a namespace");
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("register_symbols") && err.contains("namespace"), "{err}");
+    // Guard the first component even when registering nested data.
+    let symbols = RegisterSymbolsPayload {
+        funcs: vec![SymbolFuncEntry { va: root.0, name: root.1.into(), noreturn: false }],
+        data: vec![decomp::SymbolDataEntry {
+            va: base + 0x1180,
+            name: "NsIIKECCCKKMIAEIGIAIOEMIOC::Child::Value".into(),
+            size: 4,
+            readonly: false,
+        }],
+        ..Default::default()
+    };
+    let err = match DecompWorker::spawn(&worker, &path, &symbols, 30_000) {
+        Ok(child) => {
+            child.shutdown();
+            panic!("nested data used a function as a namespace");
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(err.contains("register_symbols") && err.contains("namespace"), "{err}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_scope_isolation_and_tail_ranges() {
+    use decomp::{DecompWorker, RegisterSymbolsPayload, SymbolDataEntry, SymbolFuncEntry};
+
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("native_scopes");
+    let path = dir.join("scopes.dll");
+    let mut pe = build_minimal_synthetic_pe64();
+    // Wrapper jumps across padding. The body reads an unnamed dword and
+    // two registered globals. A sibling sees the unnamed storage as a qword.
+    pe[0x200..0x205].copy_from_slice(&[0xe9, 0x1b, 0, 0, 0]);
+    pe[0x220..0x233].copy_from_slice(&[
+        0x8b, 0x05, 0xda, 0, 0, 0, 0x03, 0x05, 0xdc, 0, 0, 0, 0x03, 0x05, 0xde, 0, 0, 0, 0xc3,
+    ]);
+    pe[0x240..0x248].copy_from_slice(&[0x48, 0x8b, 0x05, 0xb9, 0, 0, 0, 0xc3]);
+    pe[0x260..0x266].copy_from_slice(&[0xe8, 0xdb, 0xff, 0xff, 0xff, 0xc3]);
+    fs::write(&path, pe).unwrap();
+    let base = 0x1_4000_0000u64;
+    let functions = [(0x1000, "Narrow::Read"), (0x1040, "Wide::Read"), (0x1060, "Call")];
+    let symbols = RegisterSymbolsPayload {
+        funcs: functions.iter().map(|&(rva, name)| SymbolFuncEntry {
+            va: base + rva, name: name.into(), noreturn: false,
+        }).collect(),
+        data: [(0x1108, "shared_count"), (0x1110, "Wide::extra_count")]
+            .into_iter().map(|(rva, name)| SymbolDataEntry {
+                va: base + rva, name: name.into(), size: 4, readonly: false,
+            }).collect(),
+        ..Default::default()
+    };
+    let run = |order: [usize; 3]| {
+        let mut child = DecompWorker::spawn(&worker, &path, &symbols, 30_000).unwrap();
+        let mut results = std::collections::BTreeMap::new();
+        for i in order {
+            let (rva, name) = functions[i];
+            let reply = child.decompile_one(base + rva, name, "", None, 10_000).unwrap();
+            results.insert(i, (reply.c_code.unwrap(), reply.c_ranges, reply.warnings));
+        }
+        child.shutdown();
+        results
+    };
+    let a = run([0, 1, 2]);
+    let b = run([2, 1, 0]);
+    assert_eq!(a, b);
+    assert!(a[&0].0.contains("shared_count") && a[&0].0.contains("extra_count"));
+    assert!(a[&2].0.contains("Wide::Read"));
+    let ranges: Vec<_> = a[&0].1.iter().map(|r| (r.start_rva, r.end_rva)).collect();
+    assert_eq!(ranges, [(0x1000, 0x1005), (0x1020, 0x1033)]);
+
+    // A real conflict with an explicitly registered four-byte global must be
+    // visible both in the C and in the warning list, only on the wide read.
+    let mut overlap = symbols.clone();
+    overlap.data.push(SymbolDataEntry {
+        va: base + 0x1100, name: "narrow_value".into(), size: 4, readonly: false,
+    });
+    let mut child = DecompWorker::spawn(&worker, &path, &overlap, 30_000).unwrap();
+    let warning = "WARNING: Globals starting with '_' overlap smaller symbols at the same address";
+    for i in [1, 0, 1] {
+        let (rva, name) = functions[i];
+        let reply = child.decompile_one(base + rva, name, "", None, 10_000).unwrap();
+        assert_eq!(reply.c_code.unwrap().contains(warning), i == 1);
+        assert_eq!(reply.warnings.iter().filter(|s| *s == warning).count(), usize::from(i == 1));
+    }
+    child.shutdown();
+
+    // Asking for an unregistered target must not name it for later callers.
+    let mut child = DecompWorker::spawn(&worker, &path, &Default::default(), 30_000).unwrap();
+    let mut read = |rva, name: &str| {
+        child.decompile_one(base + rva, name, "", None, 10_000).unwrap().c_code.unwrap()
+    };
+    let caller = read(0x1060, "Call");
+    for name in ["temporary_read", "Wide::Read", "temporary_read"] {
+        assert!(read(0x1040, name).contains(name));
+        assert_eq!(read(0x1060, "Call"), caller);
+    }
+    child.shutdown();
+    let _ = fs::remove_dir_all(dir);
 }
 
 fn http_raw(addr: SocketAddr, req: &[u8]) -> String {
@@ -1011,4 +1327,134 @@ fn map_import_symbols_synthetic_pe_and_rollback_e2e() {
     assert_eq!(remaining, vec!["PreConfirmed::Init"]);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_invoke_both_keeps_declared_passthrough_argument() {
+    use decomp::{DecompWorker, RegisterSymbolsPayload, SymbolFuncEntry};
+
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("invoke_both");
+    let path = dir.join("calls.dll");
+    let mut pe = build_minimal_synthetic_pe64();
+    // Win64 double InvokeBoth(double v, int mode) returns
+    // NS1::Wrap(v + 1.0, mode) + NS2::Wrap(v - 1.0, mode + 1).
+    // EDX reaches the first call unchanged. Only the second call writes it.
+    let caller = [
+        0x53, 0x48, 0x83, 0xec, 0x30,         // save rbx and reserve shadow space + two doubles
+        0x89, 0xd3,                           // mov ebx, edx
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x20,   // save v
+        0xf2, 0x0f, 0x58, 0x05, 0xeb, 0, 0, 0, // addsd xmm0, [RVA 0x1100]
+        0xe8, 0x46, 0, 0, 0,                  // call NS1::Wrap
+        0xf2, 0x0f, 0x11, 0x44, 0x24, 0x28,   // save first result
+        0xf2, 0x0f, 0x10, 0x44, 0x24, 0x20,   // reload v
+        0xf2, 0x0f, 0x5c, 0x05, 0xd2, 0, 0, 0, // subsd xmm0, [RVA 0x1100]
+        0x8d, 0x53, 1,                        // lea edx, [rbx+1]
+        0xe8, 0x4a, 0, 0, 0,                  // call NS2::Wrap
+        0xf2, 0x0f, 0x58, 0x44, 0x24, 0x28,   // add first result
+        0x48, 0x83, 0xc4, 0x30, 0x5b, 0xc3,
+    ];
+    pe[0x200..0x200 + caller.len()].copy_from_slice(&caller);
+    for (offset, op) in [(0x260, 0x58), (0x280, 0x5c)] {
+        // cvtsi2sd xmm1, edx followed by addsd/subsd xmm0, xmm1 and ret.
+        pe[offset..offset + 9].copy_from_slice(&[0xf2, 0x0f, 0x2a, 0xca, 0xf2, 0x0f, op, 0xc1, 0xc3]);
+    }
+    pe[0x300..0x308].copy_from_slice(&1.0f64.to_le_bytes());
+    fs::write(&path, pe).unwrap();
+
+    let base = 0x1_4000_0000u64;
+    let symbols = RegisterSymbolsPayload {
+        funcs: [(0x1000, "NS1::InvokeBoth"), (0x1060, "NS1::Wrap"), (0x1080, "NS2::Wrap")]
+            .into_iter()
+            .map(|(rva, name)| SymbolFuncEntry { va: base + rva, name: name.into(), noreturn: false })
+            .collect(),
+        ..Default::default()
+    };
+    let mut child = DecompWorker::spawn(&worker, &path, &symbols, 30_000).unwrap();
+    // Give only the first callee a source-backed declaration. A caller
+    // prototype alone does not establish what a callee consumes.
+    let reply = child.decompile_one(
+        base + 0x1000,
+        "NS1::InvokeBoth",
+        "extern float8 NS1::Wrap(float8 v,int4 mode);",
+        Some("float8 InvokeBoth(float8 v,int4 mode);"),
+        10_000,
+    ).unwrap();
+    child.shutdown();
+    let _ = fs::remove_dir_all(dir);
+    assert!(reply.warnings.is_empty(), "{:?}", reply.warnings);
+    let code = reply.c_code.unwrap();
+    let compact: String = code.split_whitespace().collect();
+    let (first, second) = compact.split_once("NS2::Wrap(").expect("cross-namespace call");
+    assert!(first.contains("Wrap(v+") && first.contains(",mode)"), "{code}");
+    assert!(second.starts_with("v-") && second.contains(",mode+1)"), "{code}");
+}
+
+#[test]
+fn dump_cli_bounds_throws_by_import_identity() {
+    let Some(worker) = native_test_worker() else { return };
+    let dir = temp_dir("throws");
+    let path = dir.join("throws.dll");
+    let mut pe = build_minimal_synthetic_pe64();
+    // Two callers, each with a sentinel function immediately after its last
+    // call and padding. One uses a JMP thunk and the other calls the IAT.
+    pe[0x200..0x20a].copy_from_slice(&[0x48, 0x83, 0xec, 0x28, 0xe8, 0x37, 0, 0, 0, 0x90]);
+    pe[0x220..0x22a].copy_from_slice(&[0x48, 0x83, 0xec, 0x28, 0xff, 0x15, 0x46, 1, 0, 0]);
+    pe[0x240..0x246].copy_from_slice(&[0xff, 0x25, 0x2a, 1, 0, 0]);
+    for off in [0x20a, 0x22a] {
+        pe[off..off + 6].copy_from_slice(&[0xb8, 0x45, 0x23, 1, 0, 0xc3]);
+    }
+    let exception = 0x98 + 112 + 3 * 8;
+    pe[exception..exception + 4].copy_from_slice(&0x1100u32.to_le_bytes());
+    pe[exception + 4..exception + 8].copy_from_slice(&48u32.to_le_bytes());
+    let entries = [
+        0x1000u32, 0x100a, 0x1130, 0x100a, 0x1010, 0x1138,
+        0x1020, 0x102a, 0x1130, 0x102a, 0x1030, 0x1138,
+    ];
+    for (word, value) in pe[0x300..0x330].as_chunks_mut::<4>().0.iter_mut().zip(entries) {
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    pe[0x330..0x338].copy_from_slice(&[1, 4, 1, 0, 4, 0x42, 0, 0]);
+    pe[0x338..0x33c].copy_from_slice(&[1, 0, 0, 0]);
+    pe[0x340..0x3c0].fill(0);
+    let imports = 0x98 + 112 + 8;
+    pe[imports..imports + 4].copy_from_slice(&0x1140u32.to_le_bytes());
+    pe[imports + 4..imports + 8].copy_from_slice(&40u32.to_le_bytes());
+    for (off, value) in [(0x340, 0x1180u32), (0x34c, 0x1190), (0x350, 0x1170)] {
+        pe[off..off + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for off in [0x370, 0x380] {
+        pe[off..off + 8].copy_from_slice(&0x11a0u64.to_le_bytes());
+    }
+    for (dll, symbol, throws) in [
+        ("MSVCR110.dll", "_CxxThrowException", true),
+        ("Synthetic.dll", "_CxxThrowException", false),
+        ("msvcr110.dll", "OrdinaryCall", false),
+    ] {
+        pe[0x390..0x3c0].fill(0);
+        pe[0x390..0x390 + dll.len()].copy_from_slice(dll.as_bytes());
+        pe[0x3a2..0x3a2 + symbol.len()].copy_from_slice(symbol.as_bytes());
+        fs::write(&path, &pe).unwrap();
+        let out = run_cli([
+            "dump", path.to_str().unwrap(), "0x1000", "0x1020", "0x100a", "--mode", "c",
+            "--workers", "1", "--json", "--worker", worker.bin_path.to_str().unwrap(),
+            "--sleigh-dir", worker.sleigh_dir.to_str().unwrap(),
+        ]);
+        let result = assert_json_ok(&out, "import flow");
+        let rows = result["functions"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (row, limit) in rows[..2].iter().zip([0x100a, 0x102a]) {
+            assert_eq!(row["status"], "ok", "{row}");
+            let c = row["c_code"].as_str().unwrap();
+            assert!(c.contains('('), "{row}");
+            assert_eq!(c.contains("0x12345"), !throws, "{dll} {symbol}: {row}");
+            if throws {
+                let ranges = row["c_ranges"].as_array().unwrap();
+                assert!(!ranges.is_empty());
+                assert!(ranges.iter().all(|r| r["end_rva"].as_u64().unwrap() <= limit), "{row}");
+            }
+        }
+        assert!(rows[2]["c_code"].as_str().unwrap().contains("0x12345"));
+    }
+    let _ = fs::remove_dir_all(dir);
 }

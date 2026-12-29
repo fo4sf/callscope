@@ -1,5 +1,6 @@
 #include "arch.hpp"
 
+#include "comment.hh"
 #include "grammar.hh"
 #include "jumptable.hh"
 #include "printc.hh"
@@ -9,6 +10,8 @@
 #include <memory>
 #include <set>
 #include <sstream>
+#include <stdexcept>
+#include <typeinfo>
 
 namespace callscope {
 namespace {
@@ -46,17 +49,111 @@ std::string hex_default_name(uint64_t va) {
     return oss.str();
 }
 
-// The global address lookup can miss functions registered in a named child
-// scope. Resolve the same scope on both registration and decompilation, and
-// look up the exact entry address there before creating a new symbol.
+// Scope::clearUnlocked would discard explicitly registered, name-locked data.
+// Journal just the plain data symbols added by analysis, including those in
+// child namespaces. No per-request walk over the registered function table.
+class WorkerScope final : public ghidra::ScopeInternal {
+    WorkerScope &root_;
+    // Ghidra uses a function symbol's ID as its local scope's database key.
+    // Its default packs only 16 bits of the namespace ID above a per-scope
+    // 40-bit counter. Allocate functions from one sequence on the root, high
+    // in the counter field and still in Ghidra's internal symbol ID range.
+    ghidra::uint8 nextFunctionId_ = ghidra::Symbol::ID_BASE + (ghidra::uint8{1} << 39);
+    bool recording_ = false;
+    std::set<ghidra::Symbol *> added_;
+
+    ghidra::Scope *buildSubScope(ghidra::uint8 id, const std::string &name) override {
+        return new WorkerScope(id, name, glb, &root_);
+    }
+
+    void addSymbolInternal(ghidra::Symbol *sym) override {
+        if (sym->getId() == 0 && dynamic_cast<ghidra::FunctionSymbol *>(sym)) {
+            // Includes imports and temporary targets. Namespace scopes share
+            // the same database, so skip any key they already occupy.
+            auto &id = root_.nextFunctionId_;
+            while (glb->symboltab->resolveScope(id) != nullptr) ++id;
+            setSymbolId(sym, id++);
+        }
+        ScopeInternal::addSymbolInternal(sym);
+        if (root_.recording_ && typeid(*sym) == typeid(ghidra::Symbol)) {
+            root_.added_.insert(sym);
+        }
+    }
+
+    void removeSymbol(ghidra::Symbol *sym) override {
+        root_.added_.erase(sym);
+        ScopeInternal::removeSymbol(sym);
+    }
+
+public:
+    WorkerScope(ghidra::uint8 id, const std::string &name, ghidra::Architecture *arch,
+                WorkerScope *root = nullptr)
+        : ScopeInternal(id, name, arch), root_(root ? *root : *this) {}
+
+    using Scope::getRangeTree;
+    void startAnalysis() { recording_ = true; }
+    void restore() {
+        recording_ = false;
+        while (!added_.empty()) {
+            auto *sym = *added_.begin();
+            sym->getScope()->removeSymbol(sym);
+        }
+    }
+};
+
+// A target missing from register_symbols gets a temporary function. Keeping
+// it would make later callers depend on which targets ran on this worker.
+struct RequestEntry {
+    ghidra::Database *db;
+    ghidra::Address addr;
+    ghidra::FunctionSymbol *created = nullptr;
+    bool added_range = false;
+
+    ~RequestEntry() {
+        if (!created) return;
+        auto *scope = created->getScope();
+        scope->removeSymbol(created); // also releases this target's Funcdata
+        if (added_range) db->removeRange(scope, addr.getSpace(), addr.getOffset(), addr.getOffset());
+    }
+};
+
+// Database::findCreateScope accepts an occupied ID without checking its
+// owner. Resolve each sanitized component separately so we cannot even
+// create a child under a function-local scope. Keep Ghidra's hash routine.
+ghidra::Scope *symbolNamespace(ghidra::Database *db, const std::string &name,
+                               std::string &basename) {
+    auto *scope = db->getGlobalScope();
+    const std::string delim = scope->getArch()->getScopeDelimiter();
+    size_t start = 0;
+    while (!delim.empty()) {
+        const size_t end = name.find(delim, start);
+        if (end == std::string::npos) break;
+        const auto part = name.substr(start, end - start);
+        auto *child = db->findCreateScopeFromSymbolName(part + delim, basename, scope);
+        if (!child || child->getFunction() || child->getParent() != scope || child->getName() != part) {
+            // LowlevelError is recoverable in the bulk registration paths.
+            // An identity mismatch must instead reject the entire request.
+            throw std::runtime_error("namespace ID already owned by a different scope: " + part);
+        }
+        scope = child;
+        start = end + delim.size();
+    }
+    basename = name.substr(start);
+    return scope;
+}
+
+// Database::addRange rebuilds the scope's entire resolver map. Batch the
+// entry points per namespace when registering a large symbol overlay.
 ghidra::Funcdata *findOrAddFunction(ghidra::Database *symbols, const ghidra::Address &addr,
-                                    const std::string &name) {
+                                    const std::string &name,
+                                    std::map<ghidra::Scope *, ghidra::RangeList> *batch,
+                                    RequestEntry *request = nullptr) {
     ghidra::Scope *glob = symbols->getGlobalScope();
     if (auto *fd = glob->queryFunction(addr)) {
         return fd;
     }
     std::string basename;
-    ghidra::Scope *scope = symbols->findCreateScopeFromSymbolName(name, basename, glob);
+    ghidra::Scope *scope = symbolNamespace(symbols, name, basename);
     if (scope == nullptr || basename.empty()) {
         scope = glob;
         basename = name;
@@ -65,7 +162,61 @@ ghidra::Funcdata *findOrAddFunction(ghidra::Database *symbols, const ghidra::Add
         return fd;
     }
     auto *symbol = scope->addFunction(addr, basename);
+    if (request) request->created = symbol;
+    if (symbol && scope != glob) {
+        const auto va = addr.getOffset();
+        auto *ns = dynamic_cast<WorkerScope *>(scope);
+        if (batch && ns) {
+            // A later registration must retain earlier functions and data.
+            auto it = batch->try_emplace(scope, ns->getRangeTree()).first;
+            it->second.insertRange(addr.getSpace(), va, va);
+        } else if (!scope->inScope(addr, 1, ghidra::Address())) {
+            symbols->addRange(scope, addr.getSpace(), va, va);
+            if (request) request->added_range = true;
+        }
+    }
     return symbol ? symbol->getFunction() : nullptr;
+}
+
+// BlockBasic::getStart/getStop span holes when Ghidra merges a tail jump
+// with its destination. The public encoding exposes every original interval.
+std::vector<CodeRange> analyzedRanges(ghidra::Funcdata *fd, CallscopeArchitecture &arch) {
+    const auto &blocks = fd->getBasicBlocks();
+    if (blocks.getSize() == 0) return {};
+    std::stringstream packed;
+    ghidra::PackedEncode encoder(packed);
+    for (ghidra::int4 i = 0; i < blocks.getSize(); ++i) {
+        static_cast<const ghidra::BlockBasic *>(blocks.getBlock(i))->encodeBody(encoder);
+    }
+    ghidra::PackedDecode decoder(&arch);
+    decoder.ingestStream(packed);
+    const uint64_t base = arch.imageBase();
+    const uint64_t limit = base + arch.sizeOfImage();
+    ghidra::RangeList bytes;
+    while (decoder.peekElement()) {
+        ghidra::RangeList cover;
+        cover.decode(decoder);
+        for (const auto &range : cover) {
+            if (range.getSpace() != arch.getDefaultCodeSpace() ||
+                range.getFirst() < base || range.getLast() >= limit) {
+                arch.printWarning("partial block coverage: range outside code image");
+                continue;
+            }
+            // FlowInfo::splitBasic records the last instruction's start.
+            const auto len = arch.translate->instructionLength(range.getLastAddr());
+            if (len <= 0 || static_cast<uint64_t>(len) > limit - range.getLast()) {
+                arch.printWarning("partial block coverage: invalid final instruction");
+                continue;
+            }
+            bytes.insertRange(range.getSpace(), range.getFirst(), range.getLast() + len - 1);
+        }
+    }
+    std::vector<CodeRange> result;
+    for (const auto &range : bytes) {
+        result.push_back({static_cast<uint32_t>(range.getFirst() - base),
+                          static_cast<uint32_t>(range.getLast() - base + 1)});
+    }
+    return result;
 }
 
 } // namespace
@@ -76,6 +227,13 @@ CallscopeArchitecture::CallscopeArchitecture(const std::string &pe_path, std::os
 void CallscopeArchitecture::initialize() {
     ghidra::DocumentStorage store;
     init(store);
+}
+
+ghidra::Scope *CallscopeArchitecture::buildDatabase(ghidra::DocumentStorage &) {
+    symboltab = new ghidra::Database(this, true);
+    auto *global = new WorkerScope(0, "", this);
+    symboltab->attachScope(global, nullptr);
+    return global;
 }
 
 uint64_t CallscopeArchitecture::imageBase() const {
@@ -121,7 +279,7 @@ void CallscopeArchitecture::registerFunction(uint64_t va, const std::string &nam
     std::string clean_name = sanitize_symbol_name(name, hex_default_name(va));
     ghidra::Funcdata *fd;
     try {
-        fd = findOrAddFunction(symboltab, addr, clean_name);
+        fd = findOrAddFunction(symboltab, addr, clean_name, &pending_ranges_);
     } catch (const ghidra::LowlevelError &e) {
         warnings_.push_back(std::string("registerFunction failed for ") + clean_name + ": " + e.explain);
         return;
@@ -131,10 +289,18 @@ void CallscopeArchitecture::registerFunction(uint64_t va, const std::string &nam
     }
 }
 
+void CallscopeArchitecture::finishFunctionBatch() {
+    for (const auto &item : pending_ranges_) {
+        symboltab->setRange(item.first, item.second);
+    }
+    pending_ranges_.clear();
+}
+
 void CallscopeArchitecture::registerImport(
     uint64_t iat_va,
     uint64_t synthetic_ref_va,
-    const std::string &name) {
+    const std::string &name,
+    bool is_noreturn) {
     ghidra::AddrSpace *spc = getDefaultCodeSpace();
     ghidra::Address iat_addr(spc, iat_va);
     ghidra::Address ref_addr(spc, synthetic_ref_va);
@@ -145,12 +311,17 @@ void CallscopeArchitecture::registerImport(
             ghidra::FunctionSymbol *fs = glob->addFunction(ref_addr, clean_name);
             if (fs != nullptr && fs->getFunction() != nullptr) {
                 fs->getFunction()->setNoCode(true);
+                if (is_noreturn) fs->getFunction()->getFuncProto().setNoReturn(true);
             }
         }
         glob->addExternalRef(iat_addr, ref_addr, "__imp_" + clean_name);
     } catch (const ghidra::LowlevelError &e) {
         warnings_.push_back(std::string("registerImport failed for ") + clean_name + ": " + e.explain);
     }
+}
+
+void CallscopeArchitecture::registerImportSite(uint64_t caller, uint64_t site, uint64_t ref) {
+    if (caller && site && ref) import_sites_[caller][site] = ref;
 }
 
 void CallscopeArchitecture::registerDataSymbol(
@@ -170,7 +341,7 @@ void CallscopeArchitecture::registerDataSymbol(
     try {
         ghidra::Datatype *dt = types->getBase(clamped, ghidra::TYPE_UNKNOWN);
         std::string basename;
-        ghidra::Scope *scope = symboltab->findCreateScopeFromSymbolName(clean_name, basename, glob);
+        ghidra::Scope *scope = symbolNamespace(symboltab, clean_name, basename);
         if (scope == nullptr || basename.empty()) {
             scope = glob;
             basename = clean_name;
@@ -222,8 +393,9 @@ DecompileResult CallscopeArchitecture::decompileFunction(
     ghidra::Address addr(spc, va);
     std::string clean_name = sanitize_symbol_name(name, hex_default_name(va));
     ghidra::Funcdata *fd;
+    RequestEntry request{symboltab, addr};
     try {
-        fd = findOrAddFunction(symboltab, addr, clean_name);
+        fd = findOrAddFunction(symboltab, addr, clean_name, nullptr, &request);
     } catch (const ghidra::LowlevelError &e) {
         res.error = e.explain;
         res.warnings = warnings_;
@@ -252,9 +424,17 @@ DecompileResult CallscopeArchitecture::decompileFunction(
         }
     }
 
+    auto *global = static_cast<WorkerScope *>(symboltab->getGlobalScope());
+    global->startAnalysis();
     try {
         if (fd->isProcStarted()) {
             clearAnalysis(fd);
+        }
+        // Immutable PE import bindings are local to the owning function.
+        if (auto sites = import_sites_.find(va); sites != import_sites_.end()) {
+            for (const auto &[site, ref] : sites->second) {
+                fd->getOverride().insertDeindirect(ghidra::Address(spc, site), ghidra::Address(spc, ref));
+            }
         }
         allacts.setCurrent("decompile");
         ghidra::Action *root = allacts.getCurrent();
@@ -265,6 +445,16 @@ DecompileResult CallscopeArchitecture::decompileFunction(
         print->setOutputStream(&c_out);
         print->docFunction(fd);
         res.c_code = c_out.str();
+
+        // Ghidra stores analysis warnings (including overlapping globals) as
+        // function comments. clearAnalysis removes them after this request.
+        const auto end = commentdb->endComment(fd->getAddress());
+        for (auto it = commentdb->beginComment(fd->getAddress()); it != end; ++it) {
+            const auto *comment = *it;
+            if (comment->getType() & (ghidra::Comment::warning | ghidra::Comment::warningheader)) {
+                warnings_.push_back(comment->getText());
+            }
+        }
 
         std::ostringstream sig_out;
         fd->getFuncProto().printRaw(fd->getName(), sig_out);
@@ -313,6 +503,13 @@ DecompileResult CallscopeArchitecture::decompileFunction(
             }
         }
 
+        try {
+            res.c_ranges = analyzedRanges(fd, *this);
+        } catch (const ghidra::DecoderError &e) {
+            warnings_.push_back("block coverage unavailable: " + e.explain);
+        } catch (const ghidra::LowlevelError &e) {
+            warnings_.push_back("block coverage unavailable: " + e.explain);
+        }
         res.ok = true;
     } catch (const ghidra::LowlevelError &e) {
         res.ok = false;
@@ -320,13 +517,18 @@ DecompileResult CallscopeArchitecture::decompileFunction(
     } catch (const std::exception &e) {
         res.ok = false;
         res.error = e.what();
+    } catch (...) {
+        res.error = "unknown error during analysis";
     }
 
     // Immediately release per-function SSA/P-code/block heap allocations.
     try {
         clearAnalysis(fd);
     } catch (...) {
+        res.ok = false;
+        res.error = "failed to clear function analysis";
     }
+    global->restore();
     res.warnings = warnings_;
     return res;
 }

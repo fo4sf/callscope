@@ -18,7 +18,7 @@ pub use pool::{
 };
 pub use types::{build_rtti_context_for_func, sanitize_c_ident, RttiTypeContext};
 pub use worker::{
-    locate_worker, DecompError, DecompWorker, DecompWorkerReply, RawSwitchTable,
+    locate_worker, CRange, DecompError, DecompWorker, DecompWorkerReply, RawSwitchTable,
     RegisterSymbolsPayload, SymbolDataEntry, SymbolFuncEntry, SymbolImportEntry, WorkerBinary,
     WorkerCallError, PROTOCOL_VERSION, SYNTHETIC_IMPORT_BASE_VA,
 };

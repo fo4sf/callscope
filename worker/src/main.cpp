@@ -196,6 +196,7 @@ int main(int argc, char **argv) {
                             ++funcs_added;
                         }
                     }
+                    arch->finishFunctionBatch();
                 }
                 if (const auto *imports = req.get("imports"); imports && imports->kind == callscope::json::Value::Kind::Array) {
                     for (const auto &imp : imports->arr_val) {
@@ -203,7 +204,15 @@ int main(int argc, char **argv) {
                         uint64_t ref_va = imp.get_u64("ref_va");
                         std::string name = imp.get_string("name");
                         if (iat_va != 0 && ref_va != 0 && !name.empty()) {
-                            arch->registerImport(iat_va, ref_va, name);
+                            const bool noreturn = imp.get_bool("noreturn", false);
+                            arch->registerImport(iat_va, ref_va, name, noreturn);
+                            const auto *sites = imp.get("sites");
+                            if (noreturn && sites && sites->kind == callscope::json::Value::Kind::Array) {
+                                for (const auto &site : sites->arr_val) {
+                                    arch->registerImportSite(site.get_u64("caller_va"),
+                                                             site.get_u64("site_va"), ref_va);
+                                }
+                            }
                             ++imports_added;
                         }
                     }
@@ -276,6 +285,13 @@ int main(int argc, char **argv) {
                         << ",\"param_count\":" << dr.param_count
                         << ",\"discovered_callees\":";
                     write_u32_array(oss, dr.discovered_callees);
+                    oss << ",\"c_ranges\":[";
+                    for (size_t i = 0; i < dr.c_ranges.size(); ++i) {
+                        if (i > 0) oss << ',';
+                        oss << "{\"start_rva\":" << dr.c_ranges[i].start_rva
+                            << ",\"end_rva\":" << dr.c_ranges[i].end_rva << '}';
+                    }
+                    oss << ']';
                     oss << ",\"switch_tables\":[";
                     for (size_t i = 0; i < dr.switch_tables.size(); ++i) {
                         if (i > 0) oss << ',';

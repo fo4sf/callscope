@@ -3217,8 +3217,9 @@ callscope dump <pe> (<target...> | --all | --filter <pat>) [--mode asm|c|both] [
 
 Emit labeled Intel-syntax Win64 disassembly (iced-x86) and/or native C++ Ghidra 12.2
 decompilation (callscope-decomp, zero Java/Python) with cold-chunk headers,
-call/tail/import/vcall/string/vtable annotations, lazy RTTI C types, exact-ICF
-deduplication, and optional --map note overlays.
+call/tail/import/vcall/string/vtable annotations, lazy RTTI C types, and optional
+--map note overlays. Native analysis shares work only for repeated requests to
+the same entry. Different entries with identical bytes are analyzed separately.
 Refuses packed/high-entropy sections unless --force-packed is passed.
 
 Options:
