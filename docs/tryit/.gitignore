@@ -1,0 +1,5 @@
+# Built files are never committed.
+*.dll
+*.exp
+*.lib
+*.obj
