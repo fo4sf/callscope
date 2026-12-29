@@ -1,5 +1,5 @@
 # Disposable GitHub-hosted Windows runner only. No disk selector is accepted.
-# DiskPart only creates a file. Every later operation starts from that image.
+# Provision only a fresh file. Every operation is scoped to that image.
 #Requires -Version 7.2
 [CmdletBinding()]
 param()
@@ -127,8 +127,18 @@ try {
         }
     } finally { $file.Dispose() }
 
+    # Use the ordinary physical-disk access model on the new device. Do not
+    # copy the backing file's private ACL onto the volume or give packages
+    # access to the backing file. NTFS continues to enforce per-job ACLs.
+    # Allow DiskPart time to exit fully before starting its second script.
+    Start-Sleep -Seconds 15
+    Assert-PrivateScratchFile
+    if ((Get-PrivateScratchImage).Attached -ne $false) { throw 'Unexpected attachment.' }
+    $select = 'select vdisk file="' + $image + '"'
+    [IO.File]::WriteAllLines($plan, [string[]]@($select, 'attach vdisk', 'exit'), [Text.Encoding]::ASCII)
     $mountAttempted = $true
-    Mount-DiskImage -ImagePath $image -StorageType VHD -Access ReadWrite -NoDriveLetter -Confirm:$false | Out-Null
+    & "$env:SystemRoot\System32\diskpart.exe" /s $plan
+    if ($LASTEXITCODE -ne 0) { throw "Attaching the CI image failed with exit $LASTEXITCODE." }
     $raw = Get-PrivateScratchDisk 'RAW' 0
     Initialize-Disk -InputObject $raw -PartitionStyle MBR -Confirm:$false
     $initialized = Get-PrivateScratchDisk 'MBR' 0
