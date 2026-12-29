@@ -309,13 +309,13 @@ mod proof {
 
     // Go through the real manifest, sidecar, pinned compiler and known-answer
     // object comparison, without a Hub, network credentials or a second tool list.
-    fn ci_preflight(drive: &str) -> io::Result<()> {
+    fn ci_preflight(drive: &str, prior_temp: &Path) -> io::Result<()> {
         let bin = PathBuf::from(env::var_os("CALLSCOPE_MSVC_BIN").expect("MSVC tools required"));
         assert!(bin.is_absolute());
         let folder = Folder::new(&env::temp_dir())?;
         let cli = || {
             let mut c = Command::new(env!("CARGO_BIN_EXE_callscope-verifier"));
-            c.current_dir(&folder.0);
+            c.current_dir(&folder.0).env("TMP", prior_temp).env("TEMP", prior_temp);
             c
         };
         fs::write(folder.0.join("placeholder"), [0])?;
@@ -367,7 +367,7 @@ mod proof {
         match mode.as_str() {
             "timeout" => limits.wall_ms = 4_000,
             "cancel" => limits.should_stop = || env::temp_dir().join("cancel").is_file(),
-            "kill" => {}
+            "kill" | "restart" => {}
             _ => panic!("unexpected interruption"),
         }
         let tools = vec![("cl.exe", fs::read(env::current_exe()?)?)];
@@ -440,10 +440,16 @@ mod proof {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert!(junction(), "expected abandoned compiler temp junction");
-            assert!(command().args(["--reap","1"]).status()?.success());
-            // Profile cleanup must remove the junction without visiting the
-            // sentinel in the still-existing target. Reap that area separately.
-            assert_eq!(fs::read(work.join(STAMP))?, CONTROL.as_bytes());
+            if mode == "restart" {
+                // No manual sweep. A fresh CLI check must reclaim both
+                // abandoned roots before the known-answer compile.
+                ci_preflight(&env::var("CALLSCOPE_TEST_VOLUME").unwrap(), &isolated.0)?;
+            } else {
+                assert!(command().args(["--reap","1"]).status()?.success());
+                // Profile cleanup must leave the still-existing destination
+                // untouched. Reclaim bounded storage separately below.
+                assert_eq!(fs::read(work.join(STAMP))?, CONTROL.as_bytes());
+            }
         }
         assert!(matches!(fs::symlink_metadata(&temp), Err(e) if e.kind() == io::ErrorKind::NotFound));
         if mode == "kill" { limits.cleanup_bounded()?; }
@@ -520,7 +526,8 @@ mod proof {
         interrupted(&root, &limits, "kill")?;
         println!("bounded_volume_ci timeout and hard kill cleanup verified");
         println!("bounded_volume_ci stale link removed without traversal");
-        ci_preflight(&drive)?;
+        interrupted(&root, &limits, "restart")?;
+        println!("bounded_volume_ci check after kill reclaimed both workspaces");
         empty()?;
         println!("bounded_volume_ci rejected 2 MiB and compiled x64 COFF at 64 MiB");
         println!("bounded_volume_ci OK");

@@ -172,8 +172,7 @@ pub(super) fn start(b:&Bundle,cmd:&str,path:&Path,extra:&[String])->Result<()>{
     }
     let settings=Settings::load(path)?;
     let _lock=operator::start(path)?;
-    settings.limits().cleanup_bounded()
-        .map_err(|_|"could not reclaim abandoned bounded scratch")?;
+    operator::reclaim(&settings.limits())?;
     let checker=Checker{bundle:b,key,config:path,settings};
     let mut counts=BTreeMap::new();
     let result=checker.work(cmd,&mut counts);

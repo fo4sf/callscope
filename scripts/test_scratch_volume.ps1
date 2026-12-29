@@ -189,6 +189,7 @@ try {
         'bounded_volume_ci explicit cancellation cleanup verified'
         'bounded_volume_ci timeout and hard kill cleanup verified'
         'bounded_volume_ci stale link removed without traversal'
+        'bounded_volume_ci check after kill reclaimed both workspaces'
         'bounded_volume_ci rejected 2 MiB and compiled x64 COFF at 64 MiB'
         'bounded_volume_ci OK'
     )

@@ -239,6 +239,10 @@ pub fn run() -> Result<()> {
         } else {
             sandbox::Limits::default()
         };
+        if limits.scratch_volume.is_some() {
+            // A previous preflight itself may have died with a full volume.
+            operator::reclaim(&limits)?;
+        }
         self_test(&b.tools,limits)?;
         println!("isolated compiler and comparator self-test passed");
         return Ok(())
