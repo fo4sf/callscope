@@ -95,6 +95,8 @@ impl From<store::Error> for Failure {
 
 async fn guard(State(state):State<Shared>, req:Request, next:Next) -> Response {
     let headers = req.headers();
+    let upload = req.method() != "GET" || headers.contains_key(header::TRANSFER_ENCODING)
+        || headers.get(header::CONTENT_LENGTH).is_some_and(|v|v!="0");
     let same = headers.get(header::HOST).is_some_and(|v| v.as_bytes()==state.host.as_bytes())
         && headers.get_all(header::ORIGIN).iter().all(|v| v.as_bytes()==state.origin.as_bytes())
         && !headers.get("sec-fetch-site").is_some_and(|v| v=="cross-site" && req.method()!="GET");
@@ -106,7 +108,7 @@ async fn guard(State(state):State<Shared>, req:Request, next:Next) -> Response {
         next.run(req).await
     };
     // Never drain or reuse a connection after refusing an upload.
-    if res.status().is_client_error() || res.status().is_server_error() {
+    if upload && (res.status().is_client_error() || res.status().is_server_error()) {
         res.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
     let h = res.headers_mut();
@@ -129,6 +131,10 @@ fn auth(headers:&HeaderMap) -> Result<Option<[u8;32]>,Failure> {
         return Err(LOGIN);
     }
     Ok(Some(Sha256::digest(token.as_bytes()).into()))
+}
+
+fn verification_action(op:&str) -> bool {
+    matches!(op,"verify-next"|"verify-finish"|"verify-handback"|"verify-renew"|"verify-status"|"verify-release")
 }
 
 // A separate, bounded read connection checks credentials before consuming
@@ -160,7 +166,7 @@ async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Byt
         let _permit = permit;
         let mut db = state.db.lock().map_err(|_|DATABASE)?;
         if let Some((op, data)) = &command {
-            if matches!(op.as_str(), "verify-next" | "verify-finish" | "verify-handback") {
+            if verification_action(op) {
                 return verify(&mut db, &state.project, &hash.ok_or(LOGIN)?, op, data);
             }
         }
@@ -175,6 +181,7 @@ async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Byt
             return Ok(result);
         }
         let mut value = store::board(&mut db,me.is_some(),now)?;
+        if me.is_none() {return Ok(Json(value));}
         // A collaborator can see who holds work. Submission details belong to
         // its author and the review team, even in an authenticated snapshot.
         if let Some(viewer) = me.as_ref().filter(|m| m.role=="agent") {
@@ -218,7 +225,7 @@ async fn board(State(state):State<Shared>, headers:HeaderMap) -> Output {
 async fn change(State(state):State<Shared>, Path(op):Path<String>, request:Request) -> Output {
     let headers=request.headers();
     let hash = auth(headers)?.ok_or(LOGIN)?;
-    preflight(state.clone(),hash,matches!(op.as_str(),"verify-next"|"verify-finish"|"verify-handback")).await?;
+    preflight(state.clone(),hash,verification_action(&op)).await?;
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next()).unwrap_or_default().trim();
     if !content_type.eq_ignore_ascii_case("application/json") {
@@ -227,6 +234,7 @@ async fn change(State(state):State<Shared>, Path(op):Path<String>, request:Reque
     let limit=match op.as_str() {
         "import"|"submit" => 2*1024*1024,
         "return" => 16*1024,
+        "verify-next" => 128*1024,
         _ => 1024,
     };
     if request.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok())
@@ -247,7 +255,10 @@ async fn change(State(state):State<Shared>, Path(op):Path<String>, request:Reque
 struct Empty {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct VerifyNext { pin: String }
+struct VerifyNext { pin: String, skip: Option<Vec<i64>> }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyStatus { pin:String, paused:bool }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Id { id: String }
@@ -284,12 +295,18 @@ fn verify(db:&mut Connection, project:&str, hash:&[u8;32], op:&str, data:&[u8]) 
     let result = match op {
         "verify-next" => {
             let request: VerifyNext = parse(data)?;
-            jobs::next(&tx,project,&request.pin,now)?
+            jobs::next(&tx,project,&request.pin,now,request.skip)?
         }
-        "verify-handback" => jobs::handback(&tx,parse(data)?,now)?,
+        "verify-handback" | "verify-renew" => jobs::update_lease(&tx,parse(data)?,now,op=="verify-renew")?,
+        "verify-release" => jobs::release(&tx,parse(data)?,now)?,
+        "verify-status" => {
+            let request:VerifyStatus=parse(data)?;
+            jobs::contact(&tx,&request.pin,now,request.paused)?
+        }
         "verify-finish" => jobs::finish(&tx,parse(data)?,now)?,
         _ => return Err(DENIED),
     };
+    if op!="verify-status" {jobs::heartbeat(&tx,now,false).map_err(|_|DATABASE)?;}
     tx.commit().map_err(|_| DATABASE)?;
     Ok(Json(result))
 }

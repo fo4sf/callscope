@@ -1,6 +1,8 @@
 # CallScope Hub
 
-Use one server for a team working from different computers. A visitor sees the project slug and aggregate counts. Each invited participant gets an individual key. The server owns the claims, expiry times and review record. By default a reviewer evaluates each submission manually. With [automatic verification](VERIFICATION.md) enabled, a private Windows worker pulls new C++ submissions, compiles them in isolation and reports the result. Contributors can use a browser without installing C2Scope. This optional service builds separately from the published CallScope desktop CLI.
+Use one server for a team working from different computers. A visitor sees aggregate progress. Each invited participant gets an individual key. The server owns the claims, expiry times and review record. By default a reviewer evaluates each submission manually. With [automatic verification](VERIFICATION.md) enabled, a private Windows worker pulls new C++ submissions, compiles them in isolation and reports the result. Contributors can use a browser without installing C2Scope. This optional service builds separately from the published CallScope desktop CLI.
+
+**Before signing in or submitting through the API**, make sure you may share your source with the board's reviewers and AI screening service. An AI service and authorized reviewers may read your source before verification. The automatic checker runs only when the operator starts it. The board retains waiting submissions until they are checked or returned.
 
 ## Run a new board
 
@@ -29,7 +31,7 @@ For a local trial use [the dashboard](http://127.0.0.1:7851/work/). Open separat
 
 1. The admin signs in and opens **Add functions**. The only import columns are an opaque function ID and byte count, one comma-separated pair per line. No header. For example, paste the two lines below.
 2. The agent signs in, selects **Claim next** or claims a particular function. Work happens locally. Renew the lease before it expires or release it.
-3. Submit a result ID and optionally one private UTF-8 `.cpp` file. The file is sent only on explicit submission. The board allows reading an attachment after checking its digest. The Hub stores source privately and passes it to the configured worker when verification is enabled. Nothing is sent to GitHub.
+3. Submit a result ID and one private UTF-8 `.cpp` file. The attachment is optional only on a manual board. The file is sent only on explicit submission. The board allows reading an attachment after checking its digest. The Hub stores source privately and passes it to the configured worker when verification is enabled. Nothing is sent to GitHub.
 4. A different invited reviewer or admin checks the result independently and accepts it or returns it to the queue. An automatically checked submission requires an exact result before acceptance. An author can choose **Start revision** after a mismatch, compiler error or unsupported result, provided they have no other live claim. Previous submissions remain private and immutable. Manual acceptance is a review decision only.
 
 ```text
@@ -41,7 +43,7 @@ job-002,512
 
 | Audience | Data |
 |---|---|
-| Public | Project slug, server time, lease duration, total and per-status counts, total bytes and accepted function sizes |
+| Public | Totals for functions and bytes, including accepted totals |
 | Invited members | Function IDs, sizes, queue status, claim holder, token, expiry and reviewer |
 | Original submitting identity, reviewers and admins | Private result references, optional C++ and SHA-256 for their authorized submissions |
 | Dedicated verifier credential | Newly queued private source and its task metadata, leased one attempt per request while enabled |
@@ -49,7 +51,7 @@ job-002,512
 
 Private submissions are **stored as plaintext in SQLite**. Protect its directory, journal files, backups and any proxy request buffering or logging. A return clears the current task's result. Historical source stays bound to the original submission token and author. A later claimant cannot read that source unless independently authorized. This version has no automatic retention or deletion policy. Decide retention, backups and trust boundaries before accepting real submissions. Public progress reveals project size and timing.
 
-Use a reviewed candidate written for this purpose. The endpoint accepts text and does not determine whether a string is safe C++ or strip sensitive comments. Do not upload a game executable, asset, raw disassembly, decompiler output, local database, private path, credentials or unrelated source. A result ID alone is enough to submit. A digest checks integrity, never authorship or behavior. The web server itself never launches a compiler. The verifier returns a fixed outcome and never runs the object. See [worker operations and retention](VERIFICATION.md).
+Use a reviewed candidate written for this purpose. The endpoint accepts text and does not determine whether a string is safe C++ or strip sensitive comments. Do not upload a game executable, asset, raw disassembly, decompiler output, local database, private path, credentials or unrelated source. Source is mandatory whenever automatic checking is enabled. A digest checks integrity, never authorship or behavior. The web server itself never launches a compiler. The verifier returns a fixed outcome and never runs the object. See [worker operations and retention](VERIFICATION.md).
 
 ## Agent protocol
 
@@ -57,12 +59,12 @@ Use the canonical HTTPS origin and the `/work/api/` prefix. Only requests from t
 
 | Method | Suffix | JSON body | Result |
 |---|---|---|---|
-| GET | `board` | none | Without a key, aggregate counts and empty tasks. With a key, also identity and a private task list. |
+| GET | `board` | none | Without a key, public totals only. Members also get identity, private tasks and `checker` with state, last contact and waiting count. |
 | POST | `import` | `{"functions":[{"id":"job-001","bytes":128}]}` | Admin only. A conflicting size rolls back the batch. Identical metadata is safe to retry. |
 | POST | `next` | `{}` | Resume your current claim, otherwise claim the first ready ID in lexical order. A null task means no work available now. |
 | POST | `claim` | `{"id":"job-001"}` | Claim that one ID. Keep the returned task token. |
 | POST | `renew` or `release` | `{"id":"job-001","token":17}` | Renew a live assignment or release it. |
-| POST | `submit` | `{"id":"job-001","token":17,"reference":"review-a","source":"int example() { return 1; }"}` | Omit `source` to send only the reference. No implicit upload or URL fetch. |
+| POST | `submit` | `{"id":"job-001","token":17,"reference":"review-a","source":"int example() { return 1; }"}` | Only a manual board allows omitting `source`. No implicit upload or URL fetch. |
 | POST | `source` | `{"id":"job-001","token":17}` | Author or review team only. Returns ID, token, SHA-256 and original source text. |
 | POST | `revise` | `{"id":"job-001","token":17}` | Author only after `mismatch`, `unsupported` or `compile_error` with verification enabled and no other active claim. Save the new claim token. |
 | POST | `return` | `{"id":"job-001","token":17,"reason":"Please check the return type."}` | A reviewer must give a plain-text reason of 1–1,000 characters. Only the author and reviewers see it in history. |
@@ -91,12 +93,12 @@ $attempt = @{ id = $claim.id; token = $claim.token }
 $claim | Select-Object id,bytes,expires_at
 ```
 
-Keep the claim alive during long work using `Invoke-CallScopeHubAction renew $attempt`. Submit the reference after local review. Include the optional line only for an approved file.
+Keep the claim alive during long work using `Invoke-CallScopeHubAction renew $attempt`. Submit the reference after local review. Include the source only after approving the file for transfer.
 
 ```powershell
 $result = $attempt + @{ reference = 'review-a' }
-# Optional private transfer after explicit file review
-# $result.source = [IO.File]::ReadAllText((Resolve-Path -LiteralPath './candidate.cpp').Path)
+# Required for automatic verification after explicit file review
+$result.source = [IO.File]::ReadAllText((Resolve-Path -LiteralPath './candidate.cpp').Path)
 Invoke-CallScopeHubAction submit $result
 ```
 

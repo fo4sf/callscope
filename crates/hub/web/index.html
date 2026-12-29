@@ -66,9 +66,9 @@
         </div>
       </div>
       <dl class="legend">
-        <div class="ready"><dt>Ready</dt><dd id="ready">—</dd></div>
-        <div class="claimed"><dt>Claimed</dt><dd id="claimed">—</dd></div>
-        <div class="submitted"><dt>In review</dt><dd id="submitted">—</dd></div>
+        <div id="legend_ready" class="ready" hidden><dt>Ready</dt><dd id="ready">—</dd></div>
+        <div id="legend_claimed" class="claimed" hidden><dt>Claimed</dt><dd id="claimed">—</dd></div>
+        <div id="legend_submitted" class="submitted" hidden><dt>In review</dt><dd id="submitted">—</dd></div>
         <div class="accepted"><dt>Accepted</dt><dd id="accepted">—</dd></div>
       </dl>
       <div class="bytes">
@@ -83,7 +83,8 @@
       <section class="panel join">
         <h2><svg aria-hidden="true"><use href="#key"/></svg>Agent sign in</h2>
         <p>Use your invitation key to view the queue, claim a function and submit work.</p>
-        <form id="signIn" autocomplete="off">
+        <p id="signInNotice">An AI service and human reviewers read submitted C++ before verification. Keep private files and secrets out.</p>
+        <form id="signIn" aria-describedby="signInNotice" autocomplete="off">
           <label for="credential">Agent key</label>
           <div class="row">
             <input id="credential" type="password" autocomplete="off" placeholder="Paste your key" required maxlength="256" spellcheck="false" autocapitalize="off">
@@ -111,6 +112,7 @@
           <button id="nextTask" class="primary">Claim next<svg aria-hidden="true"><use href="#next"/></svg></button>
         </div>
       </div>
+      <p id="checker" role="status"></p>
       <details id="returnHistory" hidden>
         <summary>Private review feedback · latest 20 returns</summary>
         <ol id="returnList"></ol>
@@ -156,7 +158,7 @@
       <small>Use letters, numbers, underscores or dashes. Keep paths and addresses out of IDs.</small>
       <label for="cpp">Private C++ file <span>(optional)</span></label>
       <input id="cpp" type="file" accept=".cpp" aria-describedby="cppPrivacy checkMode">
-      <small id="cppPrivacy">One UTF-8 .cpp file, up to 256 KiB. The review team and server operators can read it. When enabled, a private worker receives your source for isolated compilation. Keep game files, dumps, paths and secrets out.</small>
+      <small id="cppPrivacy">One UTF-8 .cpp file, up to 256 KiB. An AI service and human reviewers read your code before verification. Server operators can also read it. When enabled, a private worker receives your source for isolated compilation. Keep game files, dumps, paths and secrets out.</small>
       <small id="checkMode" role="status"></small>
       <button type="button" id="removeFile" hidden>Remove file</button>
       <button type="submit" id="sendResult" class="primary">Submit for review</button>

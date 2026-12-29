@@ -54,7 +54,7 @@ async function setup(role = 'reviewer', id = 'peer') {
           return {ok:true, json:async () => ({task:structuredClone(task)})};
         }
       }
-      const snapshot = init.headers.Authorization ? board : {...board,me:null,tasks:[]};
+      const snapshot = init.headers.Authorization ? board : {counts:{total:1,accepted:0,bytes:48,accepted_bytes:0}};
       return {ok:true, json:async () => structuredClone(snapshot)};
     }
   });
@@ -80,7 +80,7 @@ test('poll updates an open review, blocks unknown and failed checks, and fences 
   open();
   assert.match($('info').textContent, /Check queued/);
   board.verification_enabled = false;
-  for (const verification of ['running','mismatch','compile_error','unsupported','worker_error','private diagnostic','constructor','']) {
+  for (const verification of ['running','mismatch','compile_error','unsupported','held','worker_error','private diagnostic','constructor','']) {
     await refresh({verification});
     assert.equal(accept(), undefined);
     assert.match($('taskActions').textContent, /Return to queue/);
@@ -256,4 +256,19 @@ test('return needs a reason, renders feedback as text and clears it on sign out'
   $('signOut').onclick();
   assert.equal($('reason').value, '');
   assert.equal($('returnList').textContent, '');
+});
+
+test('checker status and contact time are member-only, AI notices precede sign-in and submission', async () => {
+  const {$, board, refresh} = await setup();
+  assert.match(html, /id="signInNotice"[^>]*>[^<]*AI service and human reviewers/);
+  assert.match(html, /id="cppPrivacy"[^>]*>[^<]*AI service and human reviewers/);
+  for (const state of ['paused','online','offline']) {
+    board.checker = {state, waiting:5, last_contact:10};
+    await refresh({verification:'held'});
+    assert.match($('list').textContent, /Held/);
+    assert.ok($('checker').textContent.includes('Checker ' + state + ' · 5 waiting · last contact'));
+  }
+  $('signOut').onclick();
+  assert.equal($('checker').textContent, '');
+  assert.equal($('legend_submitted').hidden, true);
 });

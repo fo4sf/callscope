@@ -8,6 +8,8 @@ mod http;
 mod sandbox;
 #[cfg(windows)]
 mod worker;
+#[cfg(windows)]
+mod operator;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

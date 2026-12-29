@@ -51,7 +51,7 @@
 
   function summary() {
     const counts = board.counts;
-    $('project').textContent = board.project;
+    $('project').textContent = board.me ? board.project : 'Shared project';
     $('total').textContent = integer.format(counts.total);
     $('outstanding').textContent = counts.total ? integer.format(counts.total - counts.accepted) + ' remaining' : 'No functions yet';
     $('ratio').textContent = fraction(counts.accepted, counts.total);
@@ -60,10 +60,19 @@
     $('byteRatio').textContent = fraction(counts.accepted_bytes, counts.bytes);
     $('byteBar').max = counts.bytes || 1;
     $('byteBar').value = counts.accepted_bytes;
-    $('leaseGuide').textContent = 'Claims last ' + duration(board.lease_seconds) + '. Renew before time runs out.';
+    $('leaseGuide').textContent = board.me
+      ? 'Claims last ' + duration(board.lease_seconds) + '. Renew before time runs out.'
+      : 'A timed claim gives one agent the work.';
     $('segments').replaceChildren();
     let offset = 0;
     for (const status of ['accepted', 'submitted', 'claimed', 'ready']) {
+      if (status !== 'accepted') {
+        $('legend_' + status).hidden = !board.me;
+        if (!board.me) {
+          $(status).textContent = '';
+          continue;
+        }
+      }
       $(status).textContent = integer.format(counts[status]);
       if (!counts[status]) continue;
       const length = 100 * counts[status] / counts.total;
@@ -93,6 +102,7 @@
     mismatch: {group:'issue', label:'Mismatch', hint:'The compiled function differs from the target.'},
     compile_error: {group:'issue', label:'Compile error', hint:'The compiler could not build this submission.'},
     unsupported: {group:'issue', label:'Unsupported', hint:'This source could not be checked. Review the supported C++ subset and resource limits.'},
+    held: {group:'issue', label:'Held', hint:'Checking is on hold. The operator can release this exact submission or a reviewer can return it.'},
     worker_error: {group:'issue', label:'Worker error', hint:'Verification did not finish. Contact the operator before retrying.'}
   };
 
@@ -104,6 +114,14 @@
 
   function renderQueue() {
     if (!board?.me) return;
+    const checker = board.checker;
+    if (checker) {
+      const status = ['online','paused'].includes(checker.state) ? checker.state : 'offline';
+      const last = checker.last_contact == null ? 'no contact yet'
+        : 'last contact ' + new Date(checker.last_contact * 1000).toLocaleString();
+      $('checker').textContent = 'Checker ' + status + ' · ' + integer.format(checker.waiting) + ' waiting · ' + last;
+      $('checker').dataset.state = status;
+    }
     const returns = board.returns || [];
     $('returnHistory').hidden = returns.length === 0;
     $('returnList').replaceChildren(...returns.map(r => {
@@ -305,6 +323,15 @@
     clearSource();
     detailState = '';
     $('batch').querySelector('button').disabled = false;
+    $('project').textContent = 'Shared project';
+    $('leaseGuide').textContent = 'A timed claim gives one agent the work.';
+    $('checker').textContent = '';
+    $('checker').dataset.state = '';
+    $('segments').replaceChildren();
+    for (const name of ['ready','claimed','submitted']) {
+      $('legend_' + name).hidden = true;
+      $(name).textContent = '';
+    }
     for (const id of ['identity','queue','signOut']) $(id).hidden = true;
     for (const id of ['credential','reason','reference','functionRows','searchInput']) $(id).value = '';
     for (const id of ['list','returnList','taskActions','info','taskTitle','taskHint','checkMode','identity','position']) $(id).replaceChildren();
@@ -331,7 +358,7 @@
       if (!response.ok) {
         const err = new Error('Request failed (' + response.status + ')');
         err.status = response.status;
-        if (err.status === 409 || err.status === 400) {
+        if ([400,409,429].includes(err.status)) {
           const body = await response.json().catch(() => null);
           if (typeof body?.error === 'string') err.description = body.error;
         }
@@ -360,7 +387,7 @@
     try {
       const data = await api('board', credential);
       if (epoch !== generation) return;
-      if (!data.counts || !Array.isArray(data.tasks) || !!data.me !== !!credential) throw new Error();
+      if (!data.counts || (credential && !Array.isArray(data.tasks)) || !!data.me !== !!credential) throw new Error();
       board = data;
       key = credential;
       lastRead = performance.now();

@@ -73,18 +73,18 @@ pub fn open(path: &Path) -> Op<(Connection,String)> {
     }
     let project:String = db.query_row("SELECT name FROM hub_project WHERE id=1",[],|r|r.get(0))?;
     if !slug(&project){return Err("invalid hub project".into());}
-    if ver < VERSION {
+    if ver < VERSION || jobs::needs_upgrade(&db)? {
         // A second operator may have upgraded this file while we waited.
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None,"user_version",|r| r.get::<_,i64>(0))? {
             old @ (1 | 2) => {
                 tx.prepare("SELECT t.id, t.source_sha256, s.token, s.sha256 FROM hub_tasks t
                             JOIN hub_sources s ON s.task=t.id AND s.token=t.token")?;
-                if old == 1 { jobs::init(&tx)?; }
+                if old == 1 { jobs::init(&tx)?; } else { jobs::upgrade(&tx)?; }
                 crate::quota::init(&tx)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
             }
-            VERSION => (),
+            VERSION => jobs::upgrade(&tx)?,
             _ => return Err("unexpected schema change during upgrade".into()),
         }
         tx.commit()?;

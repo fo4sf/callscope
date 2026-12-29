@@ -1,4 +1,5 @@
-use crate::{compare, http, sandbox};
+mod queue;
+use crate::{compare, http, sandbox, operator};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -9,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 type Result<T> = std::result::Result<T, &'static str>;
-const USAGE: &str = "callscope-verifier pin CONFIG | check CONFIG PIN | once CONFIG PIN | run CONFIG PIN
-Supply CALLSCOPE_VERIFIER_KEY only for once/run. Use an isolated Windows verifier.";
+const USAGE: &str = "callscope-verifier pin CONFIG | check CONFIG PIN | once CONFIG PIN | run CONFIG PIN | drain CONFIG PIN | release CONFIG PIN TOKEN SHA256
+Use CONFIG.settings.json for local screening and pause policy. Keep CALLSCOPE_VERIFIER_KEY private.";
 const CONFIG_ERROR: &str = "invalid private verifier configuration";
 const PROTOCOL_ERROR: &str = "untrusted verification response rejected";
 const TOOL_ERROR: &str = "cannot load the local MSVC compiler bundle";
@@ -67,6 +68,8 @@ struct Job {
 struct Response {
     #[serde(deserialize_with="Option::deserialize")]
     job: Option<Job>,
+    #[serde(default)]
+    leased: u64,
 }
 
 fn slug(s: &str) -> bool {
@@ -182,14 +185,15 @@ fn validate(j:&Job,project:&str) -> Result<()> {
     Ok(())
 }
 
-fn outcome(b:&Bundle,j:&Job,limits:&sandbox::Limits) -> &'static str {
+fn outcome(b:&Bundle,j:&Job,settings:&operator::Settings) -> &'static str {
     let Some((f,expected))=b.targets.get(&j.id) else {return "unsupported"};
     if j.bytes!=f.bytes || !self_contained(&j.source) {return "unsupported"}
     // Rebuild a possible match in a fresh profile. Never run candidate code or
     // accept an object supplied by a contributor.
     for attempt in 0..2 {
         use sandbox::Compile;
-        let obj = match sandbox::compile(&b.tools,&f.flags,&j.source,limits) {
+        if operator::stop() || settings.busy() {return "paused"}
+        let obj = match sandbox::compile(&b.tools,&f.flags,&j.source,&settings.limits()) {
             Ok(Compile::Object(obj)) => obj,
             Ok(Compile::Error(_)) if attempt==0 => return "compile_error",
             Ok(Compile::Error(_) | Compile::Unsupported) => return "unsupported",
@@ -206,26 +210,6 @@ fn outcome(b:&Bundle,j:&Job,limits:&sandbox::Limits) -> &'static str {
     "exact"
 }
 
-fn cycle(b:&Bundle,key:&str) -> Result<Option<&'static str>> {
-    let request = json!({"pin": b.pin}).to_string();
-    let data=http::post(&b.origin,key,"verify-next",request.as_bytes())?;
-    let response:Response=serde_json::from_slice(&data).map_err(|_|PROTOCOL_ERROR)?;
-    let Some(j)=response.job else {return Ok(None)};
-    validate(&j,&b.project)?;
-    let result=outcome(b,&j,&sandbox::Limits::default());
-    // Only this allowlisted receipt crosses back to the Hub.
-    let mut receipt=json!({"pin":b.pin,"id":j.id,"token":j.token,"lease":j.lease,"source_sha256":j.source_sha256});
-    let action=if result=="handback" {"verify-handback"} else {
-        receipt["outcome"]=json!(result);
-        "verify-finish"
-    };
-    let data=http::post(&b.origin,key,action,receipt.to_string().as_bytes())?;
-    if serde_json::from_slice::<serde_json::Value>(&data).map_err(|_|PROTOCOL_ERROR)?!=json!({"ok":true}){
-        return Err(PROTOCOL_ERROR);
-    }
-    Ok(Some(result))
-}
-
 pub fn run() -> Result<()> {
     let args:Vec<_>=std::env::args().skip(1).collect();
     if matches!(args.as_slice(),[cmd] if cmd=="--help" || cmd=="-h") {
@@ -233,48 +217,19 @@ pub fn run() -> Result<()> {
     }
     let (pin_only,cmd,path,pin)=match args.as_slice() {
         [op,path] if op=="pin" => (true,op,path,""),
-        [op,path,pin] if matches!(op.as_str(),"check"|"once"|"run") => (false,op,path,pin.as_str()),
+        [op,path,pin] if matches!(op.as_str(),"check"|"once"|"run"|"drain") => (false,op,path,pin.as_str()),
+        [op,path,pin,_,_] if op=="release" => (false,op,path,pin.as_str()),
         _=>return Err(USAGE),
     };
     let b=load(Path::new(path))?;
     if pin_only {println!("{}",b.pin);return Ok(())}
     if pin!=b.pin {return Err("private target or toolchain pin mismatch")}
-    self_test(&b.tools)?;
-    if cmd=="check" {println!("isolated compiler and comparator self-test passed");return Ok(())}
-    let key=std::env::var("CALLSCOPE_VERIFIER_KEY").map_err(|_|"missing verifier key")?;
-    let mut idle=0;
-    let mut errors=0;
-    loop {
-        let delay=match cycle(&b,&key) {
-            Ok(Some(result))=>{
-                println!("{result}");
-                idle=0;
-                errors=0;
-                if result=="worker_error" {return Err("worker fault, inspect the isolated host")}
-                if result=="handback" {10} else {0}
-            }
-            Ok(None)=>{
-                if cmd=="once" {println!("idle");return Ok(())}
-                errors=0;
-                idle=(idle+1).min(5);
-                idle
-            }
-            Err("verification lease conflict") if cmd=="run" => {
-                eprintln!("discarding stale result");
-                2
-            }
-            Err("cannot send verifier request"|"cannot receive verifier response"|
-                "cannot read verifier response"|"verifier response timed out"|"Hub temporarily unavailable")
-                if cmd=="run" && errors<3 => {
-                    errors+=1;
-                    eprintln!("verification connection interrupted, retrying");
-                    1<<errors
-                }
-            Err(e)=>return Err(e),
-        };
-        if cmd=="once" {return Ok(())}
-        std::thread::sleep(Duration::from_secs(delay));
+    if cmd=="check" {
+        self_test(&b.tools)?;
+        println!("isolated compiler and comparator self-test passed");
+        return Ok(())
     }
+    queue::start(&b,cmd,Path::new(path),&args[3..])
 }
 
 #[cfg(test)]

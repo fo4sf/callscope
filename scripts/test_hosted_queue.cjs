@@ -38,11 +38,7 @@ test("anonymous progress, invite checks, metadata-only imports and batch rollbac
   assert.equal(board.tasks[0].status, "ready");
   assert.equal(board.lease_seconds, 1800);
   const visitor = await api("board");
-  assert.equal(visitor.project, "demo");
-  assert.equal(visitor.me, null);
-  assert.deepEqual(visitor.tasks, []);
-  assert.deepEqual(visitor.counts, { ready: 1, claimed: 0, submitted: 0, accepted: 0,
-    bytes: first.bytes, accepted_bytes: 0, total: 1 });
+  assert.deepEqual(visitor, { counts: { accepted: 0, bytes: first.bytes, accepted_bytes: 0, total: 1 } });
   assert.ok(!JSON.stringify(visitor).includes(first.id));
 });
 
@@ -74,7 +70,7 @@ test("racing agents get one lease, resume it, renew, release and fence the old t
   const retry = (await api("claim", key, { id })).task;
   assert.notEqual(retry.token, fence.token);
   await api("release", key, fence, "denied");
-  const counts = (await api("board")).counts;
+  const counts = (await api("board", worker)).counts;
   assert.equal(counts.claimed, 1);
   assert.equal(counts.ready, 1);
 });
@@ -107,8 +103,7 @@ test("a submission needs a different reviewer and remains private through return
   assert.equal((await api("next", worker, {})).task, null);
 
   const visitor = await api("board");
-  assert.deepEqual(visitor.tasks, []);
-  assert.equal(visitor.me, null);
+  assert.deepEqual(Object.keys(visitor), ["counts"]);
   assert.equal(visitor.counts.accepted, 1);
   assert.equal(visitor.counts.accepted_bytes, first.bytes);
   assert.doesNotMatch(JSON.stringify(visitor), /peer|manager|private|reference|token|exact/);
@@ -233,8 +228,7 @@ test("worker-only leases bind exact source and gate independent review without p
   const claim = { id, token };
   await api("submit", worker, { ...claim, reference, source });
   const before = await api("board");
-  assert.deepEqual(before.tasks, []);
-  assert.equal(before.counts.submitted, 1);
+  assert.deepEqual(before, { counts: { total: 1, bytes: first.bytes, accepted: 0, accepted_bytes: 0 } });
   assert.ok(!("verification_enabled" in before));
   assert.ok(!JSON.stringify(before).includes(pin));
   await api("board", verifier, undefined, 401);
@@ -270,7 +264,7 @@ test("worker-only leases bind exact source and gate independent review without p
   assert.deepEqual(await api("verify-finish", verifier, finish), { ok: true });
   await api("verify-finish", verifier, { ...finish, outcome: "mismatch" }, 409);
   const after = await api("board");
-  assert.deepEqual(after, { ...before, now: after.now });
+  assert.deepEqual(after, before);
   assert.doesNotMatch(JSON.stringify(after), /exact|private|token|verification|sha256/);
   for (const identity of [observer, worker, peer, admin]) {
     const board = await api("board", identity);
@@ -368,7 +362,7 @@ test("an expired lease reopens, the previous owner cannot submit late", async t 
   await api("import",admin,{functions:[first]});
   const {id,token} = (await api("next",worker,{})).task;
   await new Promise(resolve => setTimeout(resolve,2150));
-  assert.equal((await api("board")).counts.ready,1);
+  assert.equal((await api("board",worker)).counts.ready,1);
   const fresh = (await api("next",peer,{})).task;
   assert.equal(fresh.id,id);
   assert.ok(fresh.token > token);
@@ -484,14 +478,96 @@ test("unauthorized POST requests are rejected before a stalled body is read", as
 test("public totals refresh after a write and never share a member response", async t => {
   const { api, admin, worker } = await fixture(t);
   await api("import", admin, { functions: [first] });
-  assert.equal((await api("board")).counts.ready, 1);
+  assert.equal((await api("board")).counts.total, 1);
+  await api("import", admin, { functions: [second] });
   await api("next", worker, {});
   const visitors = Array.from({ length: 60 }, () => api("board"));
   const member = api("board", worker);
   for (const snapshot of await Promise.all(visitors)) {
-    assert.equal(snapshot.counts.claimed, 1);
-    assert.equal(snapshot.me, null);
-    assert.deepEqual(snapshot.tasks, []);
+    assert.deepEqual(snapshot, { counts: { total: 2, bytes: first.bytes + second.bytes,
+      accepted: 0, accepted_bytes: 0 } });
   }
   assert.equal((await member).tasks[0].owner, "solver");
+});
+
+test("checker contacts are private, pin-bound and show online, paused, offline and waiting", async t => {
+  const { api, admin, worker, cli } = await fixture(t);
+  const verifier = JSON.parse(cli("enable-verification", "--pin", pin)).key;
+  await api("import", admin, { functions: [first] });
+  const { id, token } = (await api("next", worker, {})).task;
+  await api("submit", worker, { id, token, reference: "r", source: "int f();" });
+  const board = async () => (await api("board", worker)).checker;
+  const snapshot = await api("board");
+  assert.deepEqual(snapshot, { counts: { total: 1, bytes: first.bytes, accepted: 0, accepted_bytes: 0 } });
+  await api("verify-status", worker, { pin, paused: false }, 403);
+  await api("verify-status", verifier, { pin: otherPin, paused: false }, 403);
+  assert.deepEqual(await board(), { state: "offline", last_contact: null, waiting: 1 });
+  for (const paused of [true, false]) {
+    await api("verify-status", verifier, { pin, paused });
+    const checker = await board();
+    assert.equal(checker.state, paused ? "paused" : "online");
+    assert.ok(checker.last_contact > 0);
+    assert.equal(checker.waiting, 1);
+    assert.deepEqual(await api("board"), snapshot);
+  }
+  cli("disable-verification");
+  assert.equal((await board()).state, "offline");
+});
+
+test("a held result stays private and requires a checker release bound to the same immutable source", async t => {
+  const { api, admin, worker, peer, cli, restart } = await fixture(t);
+  const verifier = JSON.parse(cli("enable-verification", "--pin", pin)).key;
+  await api("import", admin, { functions: [first, second] });
+  cli("limits", "--waiting", "1");
+  const { id, token } = (await api("next", worker, {})).task;
+  const claim = { id, token };
+  await api("submit", worker, { ...claim, reference: "a", source: "int sample();" });
+  const take = async (skip = []) => api("verify-next", verifier, { pin, skip });
+  const { job } = await take();
+  const feedback = { pin, ...claim, lease: job.lease, source_sha256: job.source_sha256 };
+  const release = { pin, token, source_sha256: job.source_sha256 };
+  await api("verify-renew", worker, feedback, 403);
+  await api("verify-renew", verifier, { ...feedback, source_sha256: otherPin }, 409);
+  await api("verify-renew", verifier, feedback);
+  await api("verify-release", verifier, release, 409);
+  assert.deepEqual(await take(), { job: null, leased: 1 });
+  await api("verify-finish", verifier, { ...feedback, outcome: "held", detail: "unexpected" }, 400);
+  await api("verify-finish", verifier, { ...feedback, outcome: "held" });
+  await restart();
+  assert.equal((await api("board", worker)).tasks[0].verification, "held");
+  assert.equal((await api("board", worker)).checker.waiting, 1);
+  await api("verify-renew", verifier, feedback, 409);
+  await api("accept", peer, claim, 409);
+  await api("revise", worker, claim, 409);
+  const other = (await api("next", worker, {})).task;
+  await api("submit", worker, { id: other.id, token: other.token, reference: "b" }, 429);
+  assert.deepEqual(await take(), { job: null, leased: 0 });
+  await api("verify-release", admin, release, 403);
+  await api("verify-release", verifier, { ...release, pin: otherPin }, 403);
+  await api("verify-release", verifier, { ...release, source_sha256: otherPin }, 409);
+  await api("verify-release", verifier, release);
+  await api("verify-release", verifier, release, 409);
+  assert.deepEqual(await take([token]), { job: null, leased: 0 });
+  const next = (await take()).job;
+  assert.notEqual(next.lease, job.lease);
+  assert.equal(next.token, token);
+  await api("verify-finish", verifier, { ...feedback, lease: next.lease, outcome: "held" });
+  await api("return", peer, { ...claim, reason: "Revise" });
+  await api("verify-release", verifier, release, 409);
+  assert.equal((await api("board", worker)).checker.waiting, 0);
+});
+
+test("later work is available after a deferred lease, earlier work is visible to the next drain", async t => {
+  const { api, admin, worker, cli } = await fixture(t);
+  const verifier = JSON.parse(cli("enable-verification", "--pin", pin)).key;
+  await api("import", admin, { functions: [first, second] });
+  for (const f of [first, second]) {
+    const { id, token } = (await api("next", worker, {})).task;
+    await api("submit", worker, { id, token, reference: f.id, source: "int f();" });
+  }
+  const take = async skip => (await api("verify-next", verifier, { pin, skip })).job;
+  const { id, token, lease, source_sha256 } = await take([]);
+  await api("verify-handback", verifier, { pin, id, token, lease, source_sha256 });
+  assert.equal((await take([token])).id, second.id);
+  assert.equal((await take([])).token, token);
 });

@@ -3,7 +3,7 @@
 //! The host only reads candidate.obj after the compiler has terminated.
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::mem::{size_of, size_of_val};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::{ffi::OsStrExt,fs::{MetadataExt,OpenOptionsExt}};
@@ -14,8 +14,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::*,
     System::{
         IO::{CreateIoCompletionPort, GetQueuedCompletionStatus},
-        JobObjects::*, Threading::*,
-        SystemServices::{JOB_OBJECT_MSG_END_OF_JOB_TIME, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT},
+        JobObjects::*, Threading::*, Pipes::{CreatePipe, PeekNamedPipe},
+        SystemServices::{JOB_OBJECT_MSG_END_OF_JOB_TIME, JOB_OBJECT_MSG_JOB_MEMORY_LIMIT, JOB_OBJECT_MSG_NOTIFICATION_LIMIT},
     },
 };
 
@@ -127,6 +127,79 @@ fn owner_sid()->Result<String>{
         String::from_utf16(std::slice::from_raw_parts(p,n)).map_err(io::Error::other)
     }
 }
+const COMPILER: &str = "CallScope.Verifier.";
+const SCREEN: &str = "CallScope.Screen.";
+
+// The marker outlives a hard kill. Its exclusive handle prevents another
+// checker starting up at the same time from removing a live job.
+struct Owner {
+    name: String,
+    marker: PathBuf,
+    lock: fs::File,
+}
+
+impl Owner {
+    fn claim(prefix: &str) -> Result<Self> {
+        let mut random=[0u8;16];
+        getrandom::fill(&mut random).map_err(|_|io::Error::other("random unavailable"))?;
+        let name=format!("{prefix}{:032x}",u128::from_le_bytes(random));
+        let marker=std::env::temp_dir().join(format!("{name}.owner"));
+        let mut lock=fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&marker)?;
+        lock.write_all(format!("v1\n{}\n{name}", owner_sid()?).as_bytes())?;
+        lock.sync_data()?;
+        Ok(Self {name,marker,lock})
+    }
+    fn finish(self) -> Result<()> {
+        drop(self.lock);
+        match fs::remove_file(self.marker) {
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(()),
+            result=>result,
+        }
+    }
+}
+
+pub fn cleanup_abandoned()->Result<usize>{
+    let mut count=0;
+    let temp=std::env::temp_dir();
+    let sid=owner_sid()?;
+    for item in fs::read_dir(&temp)? {
+        let item=item?;
+        let file=item.file_name();
+        let Some(name)=file.to_str().and_then(|s|s.strip_suffix(".owner")) else {continue};
+        let Some(suffix)=name.strip_prefix(COMPILER).or_else(||name.strip_prefix(SCREEN)) else {continue};
+        if suffix.len()!=32 || !suffix.bytes().all(|b|b.is_ascii_digit() || matches!(b,b'a'..=b'f')) {continue}
+        let marker=item.path();
+        let lock=match fs::OpenOptions::new().read(true).share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&marker) {
+            Ok(f)=>f,
+            Err(e) if matches!(e.raw_os_error(), Some(2|3|32))=>continue,
+            Err(e)=>return Err(e),
+        };
+        let metadata=lock.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0 {continue}
+        let mut body=Vec::new();
+        (&lock).take(512).read_to_end(&mut body)?;
+        if body!=format!("v1\n{sid}\n{name}").as_bytes(){continue}
+        let root=temp.join(name);
+        match fs::symlink_metadata(&root){
+            Ok(m) if m.is_dir() && m.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT==0 =>fs::remove_dir_all(root)?,
+            Ok(_)=>continue,
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e)
+        }
+        if name.starts_with(COMPILER) {
+            // The kill may have occurred before profile creation or just after deletion.
+            let hr=unsafe{DeleteAppContainerProfile(wide(name).as_ptr())};
+            if hr<0 && !matches!(hr as u32,0x80070002|0x80070003|0x80070490) {
+                return Err(io::Error::other(format!("stale profile cleanup failed ({hr:#x})")));
+            }
+        }
+        Owner {name:name.to_owned(),marker,lock}.finish()?;
+        count+=1;
+    }
+    Ok(count)
+}
+
 struct Scratch(PathBuf);
 impl Scratch {
     fn cleanup(&mut self) -> Result<()> {
@@ -202,42 +275,72 @@ fn job_port(job: HANDLE) -> Result<Handle> {
     }
 }
 
-fn exhausted(job: HANDLE, port: HANDLE, cpu_ticks: i64) -> Result<bool> {
+// Job I/O notifications bound cumulative writes even for temporary files
+// already deleted. Keep some headroom for in-flight writes. This is an
+// active watchdog, not a transactional filesystem quota.
+fn write_guard(job: HANDLE, mib: usize) -> Result<u64> {
+    let bytes=(mib as u64).checked_mul(1<<20).ok_or_else(||io::Error::other("scratch budget overflow"))?;
+    let watermark=bytes-(bytes/4).min(1<<20);
+    let info=JOBOBJECT_NOTIFICATION_LIMIT_INFORMATION{
+        IoWriteBytesLimit: watermark,
+        LimitFlags: JOB_OBJECT_LIMIT_JOB_WRITE_BYTES,
+        ..Default::default()
+    };
+    unsafe {check(SetInformationJobObject(job, JobObjectNotificationLimitInformation,
+        std::ptr::from_ref(&info).cast(), size_of_val(&info) as u32))?;}
+    Ok(watermark)
+}
+
+fn oversized(work:&Path,mut bytes:u64) -> Result<bool> {
+    for (idx,item) in fs::read_dir(work)?.enumerate() {
+        let entry=item?;
+        let meta=entry.metadata()?;
+        // Ordinary single-file compiles require a flat scratch directory.
+        if idx>=256 || !meta.is_file() || meta.file_attributes()&FILE_ATTRIBUTE_REPARSE_POINT!=0
+            || meta.len()>bytes {return Ok(true)}
+        bytes-=meta.len();
+    }
+    Ok(false)
+}
+
+fn exhausted(job: HANDLE, port: HANDLE, cpu_ticks: i64, write_limit:u64, delay:u32) -> Result<bool> {
     // SAFETY: fixed-size accounting buffer, dedicated job-only port. The
     // payload is an opaque PID here. It is never dereferenced as OVERLAPPED.
     unsafe {
-        let mut info=JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        check(QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
-            std::ptr::from_mut(&mut info).cast(), size_of_val(&info) as u32, null_mut()))?;
-        if info.TotalUserTime.saturating_add(info.TotalKernelTime) >= cpu_ticks {
-            return Ok(true);
-        }
+        let mut delay=delay;
         loop {
             let mut key=0;
             let mut message=0;
             let mut payload=null_mut();
-            if GetQueuedCompletionStatus(port, &mut message, &mut key, &mut payload, 0) == 0 {
+            if GetQueuedCompletionStatus(port, &mut message, &mut key, &mut payload, delay) == 0 {
                 let err=io::Error::last_os_error();
-                if err.raw_os_error()==Some(WAIT_TIMEOUT as i32) {return Ok(false)}
+                if err.raw_os_error()==Some(WAIT_TIMEOUT as i32) {break}
                 return Err(err);
             }
             if key == job as usize && matches!(message,
-                JOB_OBJECT_MSG_END_OF_JOB_TIME | JOB_OBJECT_MSG_JOB_MEMORY_LIMIT) {
+                JOB_OBJECT_MSG_END_OF_JOB_TIME | JOB_OBJECT_MSG_JOB_MEMORY_LIMIT | JOB_OBJECT_MSG_NOTIFICATION_LIMIT) {
                 return Ok(true);
             }
+            delay=0;
         }
+        let mut info=JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+        check(QueryInformationJobObject(job, JobObjectBasicAndIoAccountingInformation,
+            std::ptr::from_mut(&mut info).cast(), size_of_val(&info) as u32, null_mut()))?;
+        Ok(info.BasicInfo.TotalUserTime.saturating_add(info.BasicInfo.TotalKernelTime)>=cpu_ticks
+            || info.IoInfo.WriteTransferCount>=write_limit)
     }
 }
 
-fn run_bounded(process:&Child, port:&Handle, cpu_ticks:i64, wall_ms:u64) -> Result<Exit> {
+fn run_bounded(process:&Child, port:&Handle, cpu_ticks:i64, wall_ms:u64, scratch:&Path, write_limit:u64) -> Result<Exit> {
     let start=std::time::Instant::now();
     let budget=std::time::Duration::from_millis(wall_ms);
     loop {
-        let delay=budget.saturating_sub(start.elapsed()).as_millis().min(25) as u32;
-        let status=unsafe {WaitForSingleObject(process.0, delay)};
-        if stage("job accounting",exhausted(process.1,port.0,cpu_ticks))? {
+        let delay=budget.saturating_sub(start.elapsed()).as_millis().min(if write_limit < 8<<20 {4} else {25}) as u32;
+        if stage("job accounting",exhausted(process.1,port.0,cpu_ticks,write_limit,delay))?
+            || stage("scratch accounting",oversized(scratch,write_limit))? {
             return Ok(Exit::Resource);
         }
+        let status=unsafe {WaitForSingleObject(process.0, 0)};
         match status {
             WAIT_TIMEOUT if start.elapsed() >= budget => return Ok(Exit::Wall),
             WAIT_TIMEOUT => continue,
@@ -312,6 +415,7 @@ fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:
         if h.is_null(){return stage("job creation", Err(io::Error::last_os_error()))}
         let job=Handle(h);
         let port=stage("job completion port",job_port(job.0))?;
+        let write_limit=stage("job write budget",write_guard(job.0,budget.scratch_mib))?;
         let mut limits=JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_ACTIVE_PROCESS|
             JOB_OBJECT_LIMIT_JOB_MEMORY|JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION|JOB_OBJECT_LIMIT_JOB_TIME;
@@ -337,7 +441,7 @@ fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:
         }
         let mut pi=PROCESS_INFORMATION::default();
         stage("compiler creation",check(CreateProcessW(executable.as_ptr(),command.as_mut_ptr(),null(),null(),i32::from(diagnose),
-            CREATE_SUSPENDED|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT|BELOW_NORMAL_PRIORITY_CLASS,
+            CREATE_SUSPENDED|CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT|IDLE_PRIORITY_CLASS,
             env.as_ptr().cast(),cwd.as_ptr(),&startup.StartupInfo,&mut pi)))?;
         let process=Child(pi.hProcess,job.0);
         let thread=Handle(pi.hThread);
@@ -351,8 +455,146 @@ fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:
             if value!=1 || len!=4{return Err(io::Error::other("unconfirmed AppContainer token"))}
         }
         if ResumeThread(thread.0)!=1 {return stage("compiler resume",Err(io::Error::last_os_error()))}
-        run_bounded(&process,&port,cpu_ticks,budget.wall_ms)
+        run_bounded(&process,&port,cpu_ticks,budget.wall_ms,tmp,write_limit)
     }
+}
+
+// Quote for CommandLineToArgvW / MSVCRT. No shell is involved.
+fn quote(value:&str)->Result<String>{
+    if value.contains('\0') {return Err(io::Error::other("invalid screening argument"))}
+    let mut out=String::from("\"");
+    let mut slashes=0;
+    for ch in value.chars() {
+        if ch=='\\' {slashes+=1;continue;}
+        let count=if ch=='"' {2*slashes+1} else {slashes};
+        out.extend(std::iter::repeat_n('\\',count));
+        slashes=0;
+        out.push(ch);
+    }
+    out.extend(std::iter::repeat_n('\\',2*slashes));
+    out.push('"');
+    Ok(out)
+}
+
+fn screen_output(pipe: HANDLE, bytes: &mut Vec<u8>)->Result<()> {
+    let mut chunk=[0u8;4096];
+    loop {
+        let mut available=0;
+        // SAFETY: only this thread reads the anonymous pipe. A peek before
+        // each read keeps a quiet or partial writer from blocking the timeout.
+        unsafe {
+            if PeekNamedPipe(pipe,null_mut(),0,null_mut(),&mut available,null_mut())==0 {
+                let e=io::Error::last_os_error();
+                if e.raw_os_error()==Some(ERROR_BROKEN_PIPE as i32) {return Ok(())}
+                return Err(e);
+            }
+            if available==0 { return Ok(()) }
+            if (available as usize)>chunk.len()-bytes.len(){
+                return Err(io::Error::other("screen output exceeded limit"));
+            }
+            let mut n=0;
+            check(ReadFile(pipe,chunk.as_mut_ptr(),available,&mut n,null_mut()))?;
+            if n==0 {return Ok(())}
+            bytes.extend_from_slice(&chunk[..n as usize]);
+        }
+    }
+}
+
+// Keep the owner-selected screener separate from the compiler sandbox.
+// No inherited environment, console, secret or shell. Even grandchildren
+// join the job at creation. Close/terminate it on every exit.
+fn screen_job(command:&[String],source:&Path,timeout_ms:u64)->Result<Vec<u8>>{
+    let Some(exe)=command.first() else {return Err(io::Error::other("empty screen command"))};
+    let path=Path::new(exe);
+    if timeout_ms==0 || !path.is_absolute() || !path.extension().is_some_and(|ext|ext.eq_ignore_ascii_case("exe")) {
+        return Err(io::Error::other("screening requires an absolute executable and positive timeout"));
+    }
+    let dir=source.parent().ok_or_else(||io::Error::other("missing screen directory"))?;
+    let mut args=command.iter().map(|arg|quote(arg)).collect::<Result<Vec<_>>>()?;
+    args.push(quote(source.to_str().ok_or_else(||io::Error::other("invalid screen directory"))?)?);
+    let mut line=wide(args.join(" "));
+    let win=std::env::var("SystemRoot").map_err(|_|io::Error::other("missing system directory"))?;
+    let env=wide(format!("PATH={win}\\System32\0SystemRoot={win}\0TEMP={0}\0TMP={0}\0WINDIR={win}\0",dir.display()));
+    let input=fs::File::open("NUL")?;
+    let error=fs::File::create("NUL")?;
+    // SAFETY: all startup handles, attribute addresses and UTF-16 buffers
+    // live through process creation. Only the three standard handles pass.
+    unsafe {
+        let raw=CreateJobObjectW(null(),null());
+        if raw.is_null(){return Err(io::Error::last_os_error())}
+        let job=Handle(raw);
+        let mut limits=JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE|JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+        check(SetInformationJobObject(job.0,JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),size_of_val(&limits) as u32))?;
+        let (mut read,mut write)=(null_mut(),null_mut());
+        check(CreatePipe(&mut read,&mut write,null(),4096))?;
+        let read=Handle(read);
+        let write=Handle(write);
+        let handles=[input.as_raw_handle(), write.0, error.as_raw_handle()];
+        for h in handles {check(SetHandleInformation(h,HANDLE_FLAG_INHERIT,HANDLE_FLAG_INHERIT))?;}
+        let mut attrs=Attributes::new(2)?;
+        attrs.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST,&handles)?;
+        attrs.set(PROC_THREAD_ATTRIBUTE_JOB_LIST,&job.0)?;
+        let mut startup=STARTUPINFOEXW::default();
+        startup.StartupInfo.cb=size_of_val(&startup) as u32;
+        startup.lpAttributeList=attrs.0.as_mut_ptr().cast();
+        startup.StartupInfo.dwFlags=STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput=handles[0];
+        startup.StartupInfo.hStdOutput=handles[1];
+        startup.StartupInfo.hStdError=handles[2];
+        let mut pi=PROCESS_INFORMATION::default();
+        check(CreateProcessW(wide(exe).as_ptr(),line.as_mut_ptr(),null(),null(),1,
+            CREATE_NO_WINDOW|CREATE_UNICODE_ENVIRONMENT|EXTENDED_STARTUPINFO_PRESENT|BELOW_NORMAL_PRIORITY_CLASS,
+            env.as_ptr().cast(),wide(dir).as_ptr(),&startup.StartupInfo,&mut pi))?;
+        let child=Child(pi.hProcess,job.0);
+        let _thread=Handle(pi.hThread);
+        drop(write);
+        let mut stdout=Vec::new();
+        let start=std::time::Instant::now();
+        let timeout=std::time::Duration::from_millis(timeout_ms);
+        let result=loop{
+            let delay=timeout.saturating_sub(start.elapsed()).as_millis().min(20) as u32;
+            let status=WaitForSingleObject(child.0,delay);
+            if let Err(e)=screen_output(read.0,&mut stdout){break Err(e)}
+            match status {
+                WAIT_OBJECT_0 => {
+                    let mut code=0;
+                    check(GetExitCodeProcess(child.0,&mut code))?;
+                    if code!=0 {break Err(io::Error::other("screen exited unsuccessfully"))}
+                    break Ok(stdout)
+                }
+                WAIT_TIMEOUT if start.elapsed()>=timeout => break Err(io::Error::new(io::ErrorKind::TimedOut,"screen timed out")),
+                WAIT_TIMEOUT=>continue,
+                _=>break Err(io::Error::last_os_error()),
+            }
+        };
+        check(TerminateJobObject(job.0,1))?;
+        // A signaled parent does not prove its descendants are gone.
+        let deadline=std::time::Instant::now()+std::time::Duration::from_secs(2);
+        loop {
+            let mut info=JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            check(QueryInformationJobObject(job.0,JobObjectBasicAccountingInformation,
+                std::ptr::from_mut(&mut info).cast(),size_of_val(&info) as u32,null_mut()))?;
+            if info.ActiveProcesses==0 {break}
+            if std::time::Instant::now()>=deadline{return Err(io::Error::other("screen cleanup timed out"))}
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        result
+    }
+}
+
+pub fn screen(command:&[String], source:&str, timeout_ms:u64)->Result<Vec<u8>>{
+    let owner=stage("screen workspace",Owner::claim(SCREEN))?;
+    let root=std::env::temp_dir().join(&owner.name);
+    stage("screen directory",fs::create_dir(&root))?;
+    let mut guard=Scratch(root.clone());
+    let path=root.join("candidate.cpp");
+    let result=stage("screen input",fs::write(&path,source))
+        .and_then(|()|stage("screen process",screen_job(command,&path,timeout_ms)));
+    stage("screen cleanup",guard.cleanup())?;
+    stage("screen marker cleanup",owner.finish())?;
+    result
 }
 
 pub fn compile(tools:&Tools, flags:&[String], source:&str, limits:&Limits)->Result<Compile> {
@@ -378,11 +620,9 @@ fn read_object(work:&Path)->Result<Compile> {
 }
 
 fn compile_inner(tools:&Tools,flags:&[String],source:&str,limits:&Limits,diagnose:bool)->Result<Compile>{
-    let mut random=[0u8;16];
-    getrandom::fill(&mut random).map_err(|_|io::Error::other("random unavailable"))?;
-    let name=format!("CallScope.Verifier.{:032x}",u128::from_le_bytes(random));
-    let mut sid=Sid::new(&name)?;
-    let root=std::env::temp_dir().join(name);
+    let owner=stage("compiler workspace", Owner::claim(COMPILER))?;
+    let mut sid=Sid::new(&owner.name)?;
+    let root=std::env::temp_dir().join(&owner.name);
     stage("tool directory ACL",sid.directory(&root,false))?;
     let mut guard=Scratch(root.clone());
     let work=root.join("work");
@@ -406,5 +646,6 @@ fn compile_inner(tools:&Tools,flags:&[String],source:&str,limits:&Limits,diagnos
     // Surface cleanup failures on the normal path. Drop also covers early exits.
     stage("scratch cleanup",guard.cleanup())?;
     sid.cleanup()?;
+    stage("workspace marker cleanup",owner.finish())?;
     Ok(result)
 }

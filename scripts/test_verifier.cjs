@@ -58,6 +58,9 @@ test("private worker compiles and replays matches, gates review and keeps receip
   assert.throws(()=>run("pin","config.json"),/invalid private/);
   write(config);
   assert.match(run("check","config.json",pin),/self-test passed/);
+  assert.throws(()=>run("once","config.json",pin),/settings/);
+  writeFileSync(join(cwd,"config.json.settings.json"),JSON.stringify({screening_off:true}));
+  assert.equal(run("pin","config.json"),pin);
   assert.equal(run("once","config.json",pin),"idle");
   await api("import",admin,{functions:[...functions,{id:"unknown",bytes:4}].map(({id,bytes})=>({id,bytes}))});
   const log = [];
@@ -104,7 +107,7 @@ test("private worker compiles and replays matches, gates review and keeps receip
     assert.equal(status,want);
     const board=await api("board");
     assert.equal(board.counts.accepted,accepted);
-    assert.deepEqual(board.tasks,[]);
+    assert.equal(board.tasks,undefined);
     assert.ok(!JSON.stringify(board).includes("private-report"));
     if (want==="exact") {
       await api("accept",peer,claim);
@@ -127,5 +130,53 @@ test("private worker compiles and replays matches, gates review and keeps receip
     "mismatch","compile_error","unsupported","unsupported","unsupported","unsupported","unsupported","exact","exact",
     "callscope-verifier: verifier login refused"
   ]);
-  assert.deepEqual(readdirSync(cwd).sort(),["config.json","expected.bin"]);
+  assert.deepEqual(readdirSync(cwd).sort(),["config.json","config.json.running","config.json.settings.json","expected.bin"]);
 });
+
+test("drain binds a hold to the exact local approval and defers invalid screen output",
+  {timeout:120000},async t=>{
+    const {origin,cli,api,admin,worker}=await fixture(t);
+    const cwd=mkdtempSync(join(tmpdir(),"screen demo "));
+    t.after(()=>rmSync(cwd,{recursive:true,force:true,maxRetries:5}));
+    const env={...process.env,TEMP:cwd,TMP:cwd};
+    const call=(...args)=>execFileSync(exe,args,{cwd,env,encoding:"utf8",windowsHide:true,timeout:45000,stdio:"pipe"}).trim();
+    const ids=["approved","flagged","wrong","blank","timeout","last"];
+    const functions=ids.map(id=>({...normal,id}));
+    writeFileSync(join(cwd,"expected"),Buffer.from([0x8d,0x41,1,0xc3]));
+    writeFileSync(join(cwd,"local"),JSON.stringify({origin,project:"demo",compiler_dir,reference_file:"expected",functions}));
+    const pin=call("pin","local");
+    env.CALLSCOPE_VERIFIER_KEY=JSON.parse(cli("enable-verification","--pin",pin)).key;
+    const screen=join(cwd,"stand-in.cjs");
+    writeFileSync(screen,[
+      'const fs=require("node:fs");',
+      'if (process.env.CALLSCOPE_VERIFIER_KEY || fs.readdirSync(".").join()!=="candidate.cpp")process.exit(22);',
+      'const src=fs.readFileSync(process.argv[2]);',
+      'const hash=require("node:crypto").createHash("sha256").update(src).digest("hex");',
+      'switch(src.toString().split("//")[1]){',
+      'case "flagged":console.log("hold "+hash);break;',
+      'case "wrong":console.log("pass "+"0".repeat(64));break;',
+      'case "blank":break;',
+      'case "timeout":setTimeout(()=>{},30000);break;',
+      'default:console.log("pass "+hash);}'
+    ].join("\n"));
+    writeFileSync(join(cwd,"local.settings.json"),JSON.stringify({screen_command:[process.execPath,screen],
+      screen_timeout_ms:3000,cpu_ms:16000,wall_ms:95000,memory_mib:550,scratch_mib:70,pause_programs:["example-paused.exe"]}));
+    assert.equal(call("pin","local"),pin);
+    await api("import",admin,{functions:ids.map(id=>({id,bytes:4}))});
+    const rows=[];
+    for(const id of ids) {
+      const {token}=(await api("claim",worker,{id})).task;
+      const source=good+"//"+id;
+      await api("submit",worker,{id,token,source,reference:"test"});
+      rows.push({id,token,hash:require("node:crypto").createHash("sha256").update(source).digest("hex")});
+    }
+    assert.throws(()=>call("drain","local",pin),/three consecutive screening errors/);
+    const states=async()=>Object.fromEntries((await api("board",worker)).tasks.map(r=>[r.id,r.verification]));
+    assert.deepEqual(await states(),{approved:"exact",flagged:"held",wrong:"queued",blank:"queued",timeout:"queued",last:"queued"});
+    call("release","local",pin,String(rows[1].token),rows[1].hash);
+    assert.equal(call("once","local",pin),"exact");
+    assert.equal((await states()).flagged,"exact");
+    writeFileSync(join(cwd,"local.settings.json"),JSON.stringify({screening_off:true}));
+    assert.equal(call("pin","local"),pin);
+    assert.match(call("drain","local",pin),/counts \{"exact":4\}/);
+  });

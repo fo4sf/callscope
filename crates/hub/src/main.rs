@@ -146,7 +146,7 @@ async fn run() -> Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     println!("{}",json!({"url":format!("{origin}/work/")}));
     std::io::stdout().flush()?;
-    axum::serve(listener,app).with_graceful_shutdown(async {
+    axum::serve(listener,app).with_graceful_shutdown(async move {
         #[cfg(unix)]
         tokio::select! {
             _ = terminate.recv() => {},

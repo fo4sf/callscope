@@ -197,6 +197,15 @@ fn task(db: &Connection, id: &str) -> Result<Task, Error> {
 /// visible without a timer thread or any writes from GET requests.
 pub fn board(db: &mut Connection, private: bool, now: i64) -> Result<Value, Error> {
     let tx = db.transaction()?;
+    if !private {
+        let counts = tx.query_row(
+            "SELECT count(*),coalesce(sum(bytes),0),count(*) FILTER(WHERE status='accepted'),
+                coalesce(sum(bytes) FILTER(WHERE status='accepted'),0) FROM hub_tasks", [],
+            |r| Ok(json!({"total":r.get::<_,i64>(0)?, "bytes":r.get::<_,i64>(1)?,
+                "accepted":r.get::<_,i64>(2)?, "accepted_bytes":r.get::<_,i64>(3)?})))?;
+        tx.commit()?;
+        return Ok(json!({"counts":counts}));
+    }
     let counts = tx.query_row(
         "SELECT count(*) FILTER(WHERE status='ready' OR expires_at<=?1),
                 count(*) FILTER(WHERE status='claimed' AND expires_at>?1),
@@ -219,11 +228,11 @@ pub fn board(db: &mut Connection, private: bool, now: i64) -> Result<Value, Erro
         },
     )?;
     let mut tasks = Vec::new();
-    if private {
+    {
         let mut stmt = tx.prepare(
             "SELECT id,bytes,status,owner,token,expires_at,reference,reviewer,source_sha256,
              CASE WHEN c.deadline<=?1 THEN
-                CASE WHEN c.attempts>=?2 THEN 'worker_error' ELSE 'queued' END
+                CASE WHEN c.attempts>=?2 THEN 'held' ELSE 'queued' END
              ELSE c.state END
              FROM hub_tasks LEFT JOIN hub_checks c USING(token) ORDER BY id",
         )?;
@@ -236,9 +245,8 @@ pub fn board(db: &mut Connection, private: bool, now: i64) -> Result<Value, Erro
         }
     }
     let mut result = json!({"counts": counts, "tasks": tasks});
-    if private {
-        result["verification_enabled"] = json!(jobs::enabled(&tx)?);
-    }
+    result["verification_enabled"] = json!(jobs::enabled(&tx)?);
+    result["checker"] = jobs::status(&tx,now)?;
     tx.commit()?;
     Ok(result)
 }
@@ -622,8 +630,7 @@ mod tests {
         assert!(act(&mut db, "peer", true, Return("a", replacement, "revise"), 117, 10).is_err());
         let public = board(&mut db, false, 118).unwrap();
         assert_eq!(public, json!({
-            "tasks": [],
-            "counts": {"ready":0, "claimed":1, "submitted":0, "accepted":1,
+            "counts": {"accepted":1,
                        "total":2, "bytes":36, "accepted_bytes":19}
         }));
         let old: String = db.query_row(

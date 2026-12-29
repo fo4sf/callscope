@@ -111,6 +111,9 @@ pub fn post(origin: &str, key: &str, action: &str, body: &[u8]) -> Result<Vec<u8
     let (host, port, secure) = origin_parts(origin)?;
     let path = match action {
         "verify-next" => w!("/work/api/verify-next"),
+        "verify-renew" => w!("/work/api/verify-renew"),
+        "verify-status" => w!("/work/api/verify-status"),
+        "verify-release" => w!("/work/api/verify-release"),
         "verify-handback" => w!("/work/api/verify-handback"),
         "verify-finish" => w!("/work/api/verify-finish"),
         _ => return Err("invalid verifier action"),
@@ -118,7 +121,8 @@ pub fn post(origin: &str, key: &str, action: &str, body: &[u8]) -> Result<Vec<u8
     if key.len() != 68 || !key.starts_with("csh_") || !key[4..].bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("invalid verifier key format");
     }
-    if body.is_empty() || body.len() > 1024 { return Err("invalid verifier request size"); }
+    let maximum = if action == "verify-next" { 96*1024 } else { 1024 };
+    if body.is_empty() || body.len() > maximum { return Err("invalid verifier request size"); }
     let started = Instant::now();
     let name: Vec<u16> = host.encode_utf16().chain([0]).collect();
     let headers: Vec<u16> = format!(
