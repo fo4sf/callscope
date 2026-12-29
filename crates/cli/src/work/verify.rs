@@ -27,6 +27,7 @@ fn options(s:&str) -> Result<Vec<&str>,DbError> {
     if args.len()>24 || args.iter().any(|arg|!matches!(*arg,
         "/Od"|"/O1"|"/O2"|"/Ox"|"/Os"|"/Ot"|"/Oi"|"/Oi-"|"/Ob0"|"/Ob1"|"/Ob2"|"/Ob3"|
         "/GS"|"/GS-"|"/GR"|"/GR-"|"/EHsc"|"/EHa"|"/MD"|"/MT"|"/W0"|"/W3"|"/W4"|"/WX"|
+        "/arch:AVX"|"/GA"|
         "/fp:fast"|"/fp:precise"|"/fp:strict"|"/Zl"|"/Zc:inline"|"/Zc:inline-"|"/Gw"|"/Gw-"))
     { return Err(invalid("unsupported compiler flags, use comma-separated code generation options")); }
     Ok(args)
@@ -174,6 +175,17 @@ mod tests {
         assert_eq!(super::classify(result.clone(), Some(&prior))["status"], "exact");
         result["object_sha256"]=json!("bad");
         assert_eq!(super::classify(result, Some(&prior))["status"], "unverified");
+    }
+    #[test]
+    fn avx_and_executable_tls_are_explicit_replay_inputs() {
+        for flags in ["/arch:AVX", "/GA", "/O2,/arch:AVX,/GA", "/GA,/arch:AVX,/MD"] {
+            assert_eq!(super::options(flags).unwrap(), flags.split(',').collect::<Vec<_>>());
+        }
+        for flags in ["/arch:", "/arch:AVX2", "/arch:AVX512", "/arch:AVX /link",
+                      "/arch:avx", "/GA-", "/GA@rsp", "/GA,/Fofoo", "/GA ", "/GA,,/O2"] {
+            assert!(super::options(flags).is_err(), "accepted {flags}");
+        }
+        assert!(super::options(&["/GA"; 25].join(",")).is_err());
     }
     #[test]
     fn verification_flags_do_not_accept_commands_or_outputs() {

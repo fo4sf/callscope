@@ -122,7 +122,9 @@ Invoke-CallScopeWork replay --record --agent reviewer --task $item.task --token 
 Invoke-CallScopeWork accept --agent reviewer --task $item.task --token $item.token --source $source
 ```
 
-Use `--flags '/O2,/GS-,/MD'` to supply alternative allowed options to both checks. Replay checks the submitted or accepted exact receipt against the supplied source, tool and target hashes, flags and relocation count. A plain replay leaves the queue unchanged. Use `--record` on a pending exact submission to attach the review to its latest check. The latest recorded replay must have succeeded under the accepting reviewer's ID. A subsequent recorded mismatch or checker failure blocks acceptance until a successful recorded replay. Invalid inputs can be rejected before a check starts. A completed review cannot be revised with `--record`.
+Use `--flags '/O2,/GS-,/MD'` to supply alternative allowed options to both checks. For example, add `/arch:AVX` for a target using AVX or `/GA` when testing executable-specific thread-local storage access. These are opt-in compiler settings. Keep the exact same flags in the same order for replay. A flag can change the emitted instructions, and the checker must still resolve every relocation.
+
+Replay checks the submitted or accepted exact receipt against the supplied source, tool and target hashes, flags and relocation count. A plain replay leaves the queue unchanged. Use `--record` on a pending exact submission to attach the review to its latest check. The latest recorded replay must have succeeded under the accepting reviewer's ID. A subsequent recorded mismatch or checker failure blocks acceptance until a successful recorded replay. Invalid inputs can be rejected before a check starts. A completed review cannot be revised with `--record`.
 
 Inspect `work checks --task KEY` for up to 100 checks and 100 recorded replays with their reviewer and originating check ID. A queue is cooperative. It cannot establish who controls an ID. Use a separate trusted reviewer, inspect the code and results, and store your own evidence. General research submissions can be accepted without replay, with no exact byte credit.
 

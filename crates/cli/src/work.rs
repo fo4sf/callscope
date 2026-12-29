@@ -35,6 +35,7 @@ Only verification of trusted local source compiles code. No fixture is run.
   verify  --agent ID --task K --token T --pe FILE --source FILE.cpp
           --checker PATH/x64check.py --python PATH --compiler PATH/cl.exe
           [--flags /O2,/GS-,/MT]                     Check a claimed function
+          Optional /arch:AVX and /GA are per target. Replay with the identical flags in order.
   replay  Same options as verify, as a reviewer      Read-only unless --record is supplied
           [--record]                                Record a pending review for acceptance
 

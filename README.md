@@ -25,7 +25,7 @@ callscope progress summary progress.jsonl --json
 callscope view --progress progress.jsonl --snapshot-html progress.html
 ```
 
-Open `progress.html` to inspect the result, or run `callscope view --progress progress.jsonl --open` for live updates. On Windows you can also double-click `callscope.exe` to watch the log next to it, or drop supported files onto the executable.
+Open `progress.html` to inspect the result, or run `callscope view --progress progress.jsonl --open` for live updates. On Windows, double-clicking `callscope.exe` opens the [team board](AGENT-WORK.md) first if a valid `team.work.sqlite3` is beside it. Otherwise it looks for the adjacent progress log. To choose a specific queue or log, drop that file onto the executable.
 
 **How to read the counts.** A function can have both disassembly and C output. An unchecked function contributes to neither matches nor mismatches. For example, a successful first dump can show `with_disassembly = 1`, `with_c_output = 1` and `match_checked = 0`. Supply compatible checker results through `progress import-c2` or `view --c2-json` to track comparisons. Check the compiler and relocation evidence before recording a byte-exact result.
 
@@ -556,8 +556,8 @@ Serves a pure-Rust, zero-dependency loopback HTTP + SSE dashboard (bound to `127
 
 ```bash
 # Start live dashboard (binds 127.0.0.1:7842 only).
-# On Windows, double-clicking callscope.exe does this for the progress.jsonl next to it, and
-# dropping files onto it (.jsonl, .json, a callscope database or map, the program) shows those.
+# On Windows, a team.work.sqlite3 beside the executable takes priority on double-click.
+# Use view --progress progress.jsonl --open to select the progress log explicitly.
 callscope view --db out/game.sqlite3 --map out/game.map.sqlite3 --progress out/progress.jsonl --c2-json lbench64.json --open
 
 # Emit a standalone offline HTML snapshot

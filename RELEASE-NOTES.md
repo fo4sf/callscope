@@ -6,13 +6,16 @@ Use one local tool to inspect a Windows x64 program, compare assembly with nativ
 
 - **Read a function two ways.** `dump --mode both` pairs labeled assembly with C from the bundled native Ghidra 12.2 worker. JSON includes warnings and retained C block ranges. Symbol overlays can name globals. Separate entries with identical bytes keep their own analysis. Recognized MSVC throw calls terminate control flow.
 - **Keep research across builds.** `export --sqlite` and `db` provide a local query cache. `map` stores reviewed names, signatures and notes separately. Preview a symbol import with `--dry-run`, record a unique batch name and inspect the summary before relying on a change.
-- **Coordinate a local team.** [The work queue](AGENT-WORK.md) supports exclusive timed claims, renewal, submission, review and reassignment with a persistent event history. Use a dedicated local database and trusted participants.
+- **Coordinate a local team.** Discover functions, assign work by goal, and watch claims and reviews on a live local board. On Windows, double-click the executable with `team.work.sqlite3` beside it, or drag one queue file onto the executable. See [the team guide](AGENT-WORK.md) for setup.
+- **Verify compiled functions.** Use a trusted local compiler and external checker, then have a second reviewer replay the exact source with matching tools and options. The compiler allowlist now includes `/arch:AVX` and `/GA`. The board counts verified bytes separately from general research.
 - **Preserve independent confirmations.** Explicit repeats in a new batch now record evidence. Undo recognizes paired upgrades from older maps. For a narrow missing-history case, [map rollback](README.md) can check an independently reconstructed map supplied with `--legacy-replay`. Unknown batches produce errors.
 - **Share a map between local sessions.** Opening an initialized map skips a redundant write. Writable map connections now wait up to 30 seconds for a busy SQLite lock. Serialize long imports when several researchers share a file.
 - **Compare versions or related programs.** `reloc --carry-over` transfers eligible annotations as provisional anchors. `rosetta` ranks structural candidates across binaries. A seeded Rosetta suggestion starts as `ai_guess`.
 - **Follow analysis as it runs.** Write a progress log, inspect it with `progress summary` and open the loopback dashboard with `view`, or save a local snapshot. Disassembly, C output and externally checked matches have separate counts.
 
 ## Upgrade and verify
+
+- **Keep a queue backup.** Goal-based assignment, recorded replay and exact acceptance require a v3 queue. Stop writers, make a consistent SQLite backup and run `work upgrade --queue COPY --agent lead` on a separate copy. Verify the upgraded queue and move everyone to the same copy and client version. See [the upgrade instructions](AGENT-WORK.md).
 
 - **Save generated batch IDs.** Map edits, carry-over and Rosetta seeding generate separate IDs by default. Automations that previously assumed a fixed ID should record the returned ID or specify an explicit group. A stale repeat confirmation stops the whole import. The error identifies the name, RVA and one-based position after sorting by RVA.
 - **Use relative evidence references.** The work queue rejects absolute paths and parent traversal on submission. Existing event history stays intact.
