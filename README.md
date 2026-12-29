@@ -2,7 +2,7 @@
 
 Explore a Windows x64 executable or DLL on Windows or Linux. CallScope reads the file locally without launching it. Follow a function through its callers, compare annotated assembly with native Ghidra C output, and keep your findings across builds.
 
-**v0.2.0 release candidate** · [Release notes](RELEASE-NOTES.md) · [Download a published release](https://github.com/fo4sf/callscope/releases) · [Build from source](#option-2--build-from-source) · [Testing](TESTING.md) · [License](LICENSE)
+**v0.2.0** · [Release notes](RELEASE-NOTES.md) · [Download a published release](https://github.com/fo4sf/callscope/releases) · [Build from source](#option-2--build-from-source) · [Testing](TESTING.md) · [License](LICENSE)
 
 The v0.2.0 packages include the CLI, the native decompiler and its processor specifications. Keep them together. You can inspect a function and generate a dashboard without installing Java, Python or a compiler. Earlier releases may lack the worker and some commands documented here.
 

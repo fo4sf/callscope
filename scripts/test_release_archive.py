@@ -140,7 +140,9 @@ def smoke(package: Path, work: Path, fixture: Path, version: str):
     require(run("--version") == f"callscope {version}", "CLI version mismatch")
     require(run("--version", program=worker).split()[:2] == ["callscope-decomp", version],
             "worker version mismatch")
-    result = json.loads(run("dump", pe, "entry_alpha", "--mode", "both", "--json"))
+    log = work / "progress log.jsonl"
+    result = json.loads(run("dump", pe, "entry_alpha", "--mode", "both",
+                            "--progress-log", log, "--json"))
     require(result["mode"] == "both" and result["count"] == len(result["functions"]) == 1,
             "wrong function count or mode")
     summary = result["summary"]
@@ -154,6 +156,11 @@ def smoke(package: Path, work: Path, fixture: Path, version: str):
     require(c["status"] == "ok" and c["primary_rva"] == rva
             and c["c_code"].strip() and c["c_ranges"], "missing or mismatched native C")
 
+    counts = json.loads(run("progress", "summary", log, "--json"))
+    require(counts["total_events"] == counts["tracked_functions"] == 1
+            and counts["with_disassembly"] == counts["with_c_output"] == 1
+            and counts["match_checked"] == counts["byte_exact"] == 0,
+            "assembly and C output must not count as a checked match")
     db = work / "test map.sqlite3"
     batch, name = "archive-check", "AlphaVerified"
     run("map", "set-name", pe, hex(rva), name, "--confidence", "confirmed",
@@ -166,11 +173,14 @@ def smoke(package: Path, work: Path, fixture: Path, version: str):
 
     require(symbols("confirmed") == {rva: name}, "confirmed map did not survive reopen")
     html = work / "offline snapshot.html"
-    run("view", "--snapshot-html", html, "--pe", pe, "--map", db)
+    run("view", "--snapshot-html", html, "--pe", pe, "--map", db, "--progress", log)
     snapshot = re.search(r'<script id="callscope-snapshot" type="application/json">(.*?)</script>',
                          html.read_text(encoding="utf-8"), re.S)
     require(snapshot, "missing offline dashboard data")
     overview = json.loads(snapshot.group(1))["overview"]
+    require(overview["with_disassembly"] == overview["with_c_output"] == 1
+            and overview["status_counts"]["byte_exact"] == 0,
+            "snapshot does not reflect the progress log")
     require(overview["map_loaded"] and overview["map_counts"]["confirmed"] == 1
             and not overview["source_errors"], "snapshot missing the mapped function")
     run("map", "rollback", "--batch", batch, "--map", db)
@@ -203,7 +213,14 @@ def smoke(package: Path, work: Path, fixture: Path, version: str):
         ("add", "lead"), ("claim", "analyst"), ("submit", "analyst"), ("accept", "reviewer")
     ] and all(e["task"] == key and e["token"] == job["token"] for e in events[1:]),
             "unexpected work history after reopen")
+    # The JSON envelope is versioned separately from the on-disk queue.
+    with queue.open("rb") as stream:
+        header = stream.read(72)
+    require(header[68:72] == b"CSW1" and int.from_bytes(header[60:64], "big") == 1,
+            "unexpected SQLite work queue format")
     return {"instructions": asm["emitted_insns"], "c_ranges": len(c["c_ranges"]),
+            "progress_events": counts["total_events"], "match_checked": counts["match_checked"],
+            "byte_exact": counts["byte_exact"], "queue_version": 1,
             "map_reopen": True, "dashboard_snapshot": True, "rollback": True, "work_review": True}
 
 

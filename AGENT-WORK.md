@@ -1,5 +1,7 @@
 # Working together on one computer
 
+CallScope 0.2.0 uses version 1 of the SQLite work queue. Start a new queue for each project. Assign work explicitly with `work add`. Acceptance records peer review. It does not award verified bytes or run a compiler.
+
 Give every agent the same absolute path to a dedicated local queue, the same input build and a distinct agent ID. Agree on a key for each unit of work. Two agents requesting the same task contend for one lease. The queue does not start agents, send messages, lock source files or edit your annotation map. Agent names are cooperative identities. Use trusted processes and keep the database and evidence private.
 
 A reusable instruction for each worker follows.
@@ -30,7 +32,7 @@ Invoke-CallScopeWork add --agent lead --task demo.entry_alpha --note 'Review dir
 Invoke-CallScopeWork list
 ```
 
-**Worker.** Save the assignment returned by `claim`. Omit `--task` to claim the oldest available item. Save evidence under an assignment-specific filename. Use a new queue key for another build. Submit a short identifier or a relative reference such as `ev/v1.md`. The queue rejects rooted paths, drive or URI prefixes, parent traversal and surrounding whitespace. This check does not sanitize free text or earlier event history.
+**Worker.** Save the assignment returned by `claim`. Omit `--task` to claim the oldest available item. Save evidence under an assignment-specific filename. Use a new queue key for another build. Submit a short identifier or a relative reference such as `ev/v1.md`. The queue rejects rooted paths, drive or URI prefixes, home shortcuts such as `~name/`, parent traversal and surrounding whitespace. Free text and earlier event history remain unchanged.
 
 ```powershell
 $job = (Invoke-CallScopeWork claim --agent analyst --task demo.entry_alpha --lease-seconds 3600).task

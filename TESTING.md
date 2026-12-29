@@ -2,7 +2,7 @@
 
 Use the mode that fits your environment. If testing on behalf of someone else, obtain their permission before submitting a report or opening a pull request.
 
-**Release candidate under test** — [v0.2.0](RELEASE-NOTES.md)
+**Version under test** — [v0.2.0](RELEASE-NOTES.md)
 **Repository:** https://github.com/fo4sf/callscope
 **Latest Release Binaries:** https://github.com/fo4sf/callscope/releases/latest
 **Where to Submit Results:** [Issue #1 (Real-Binary Test Results)](https://github.com/fo4sf/callscope/issues/1) or [GitHub Discussions](https://github.com/fo4sf/callscope/discussions)
@@ -81,7 +81,9 @@ cargo build --release --bin callscope
 ./target/release/callscope --help
 ```
 
-**Windows without the fixture compiler.** From an MSVC developer shell with CMake, build the native worker before running the reduced checks. Run the Clippy, Node and Python checks above with the appropriate local executables. Record any fixture or platform tests that you skipped.
+**Windows with full fixtures.** CI generates nine synthetic inputs on Ubuntu. Both test jobs use the same `synthetic-win64-fixtures` artifact, retained for one day. For a local replay, extract the artifact from the matching commit into `fixtures/build/`. Build the native worker as shown below, set `CALLSCOPE_REQUIRE_NATIVE_DECOMP=1` and run `cargo test --locked --workspace --no-fail-fast`. The cache parity test accepts an absolute interpreter path in `CALLSCOPE_TEST_PYTHON`. The synthetic DLLs are data inputs.
+
+**Windows without those fixtures.** From an MSVC developer shell with CMake, run the reduced checks. Run the Clippy, Node and Python checks above with the appropriate local executables. Record any fixture or platform tests that you skipped.
 
 ```powershell
 cmake -S worker -B target/worker-build
@@ -89,8 +91,9 @@ cmake --build target/worker-build --config Release --parallel
 $env:CALLSCOPE_REQUIRE_NATIVE_DECOMP = '1'
 cargo test --locked --workspace --lib --bins
 cargo test --locked -p decomp --test pool_mock
-cargo test --locked -p callscope --test live_view_e2e
-cargo test --locked -p db --test rollback_history
+cargo test --locked -p callscope --test live_view_e2e --test map_batches
+cargo test --locked -p db --test rollback_history --test reused_batch
+cargo test --locked -p db --test map_sqlite wal_
 ```
 
 ---
@@ -288,4 +291,4 @@ Steps:
 
 ---
 
-*Maintainer note: Update the `Release candidate under test` header and `Section 1 (Current Release Focus Areas)` in `TESTING.md` on every tagged release so pointing any agent at the repo always tests the latest changes.*
+*Maintainers should update the version under test and Section 1 for each tagged release.*

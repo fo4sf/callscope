@@ -255,10 +255,10 @@ fn apply(
             require_owner(&task, token, agent)?;
             // Evidence is a reference only. Check both path styles on every host.
             if !text(evidence, 1024) || evidence.trim() != evidence
-                || evidence.contains(':') || evidence.starts_with(['/', '\\'])
+                || evidence.contains(':') || evidence.starts_with(['/', '\\', '~'])
                 || evidence.split(['/', '\\']).any(|s| matches!(s.trim(), ".." | "~"))
             {
-                return Err(error("use a short symbolic or relative evidence reference without a drive, root or parent traversal"));
+                return Err(error("use a short symbolic or relative evidence reference without a drive, root, home prefix or parent traversal"));
             }
             task.status = "submitted".into();
             task.expires_at = None;
@@ -496,7 +496,8 @@ mod tests {
         let submit = |evidence| Action::Submit { token, evidence, note: None };
         let changes = conn.total_changes();
         for bad in [r"C:\secret", r"\\server\share", "/private", r"\root", "../up",
-                    r"ev\..\up", "~/home", "file:///name", " ev/report", "bad\nline"] {
+                    r"ev\..\up", "~/home", "~reviewer/ev.md", r"~reviewer\ev.md",
+                    "file:///name", " ev/report", "bad\nline"] {
             assert!(run(3, submit(bad)).is_err(), "accepted {bad:?}");
             assert_eq!(conn.total_changes(), changes);
         }

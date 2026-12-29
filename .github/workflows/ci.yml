@@ -13,7 +13,35 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  fixtures:
+    name: Build synthetic Win64 test inputs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate and verify fixtures
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang binutils
+          python3 -I -B fixtures/build_fixtures.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-win64-fixtures
+          retention-days: 1
+          if-no-files-found: error
+          overwrite: true
+          path: |
+            fixtures/build/synthetic_host.dll
+            fixtures/build/fixture_v1.dll
+            fixtures/build/fixture_v2.dll
+            fixtures/build/fixture_v1.versionlib.bin
+            fixtures/build/fixture_v1_v2fmt.versionlib.bin
+            fixtures/build/fixture_v1_bad.versionlib.bin
+            fixtures/build/fixture_v1.dmp
+            fixtures/build/fixture_v1.trace.jsonl
+            fixtures/build/fixture_manifest.json
+
   verify-linux:
+    needs: fixtures
     name: Full suite, fixtures, clippy & scripts (Ubuntu 24.04)
     runs-on: ubuntu-24.04
 
@@ -21,10 +49,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install clang, binutils, and cmake for fixtures and native decompiler worker
+      - name: Install cmake for the native decompiler worker
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang binutils cmake
+          sudo apt-get install -y --no-install-recommends cmake
 
       - name: Setup pinned Rust toolchain
         uses: dtolnay/rust-toolchain@1.101.0
@@ -34,8 +62,10 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build deterministic Win64 PE32+ test fixtures
-        run: python3 fixtures/build_fixtures.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-win64-fixtures
+          path: fixtures/build
 
       - name: Build native C++ callscope-decomp worker (pinned Ghidra 12.2)
         run: |
@@ -88,6 +118,7 @@ jobs:
           python3 -I -B scripts/package_release.py --cli target/release/callscope --worker target/worker-build/callscope-decomp --sleigh target/worker-build/sleigh --fixture fixtures/build/fixture_v1.dll
 
   verify-windows:
+    needs: fixtures
     name: Build, unit tests, clippy & scripts (Windows)
     runs-on: windows-latest
 
@@ -116,17 +147,18 @@ jobs:
           cmake --build target/worker-build --config Release --parallel
           .\target\worker-build\Release\callscope-decomp.exe --version
 
-      - name: Run Rust workspace unit tests, bins, pool_mock & live_view_e2e
+      - uses: actions/download-artifact@v4
+        with:
+          name: synthetic-win64-fixtures
+          path: fixtures/build
+
+      - name: Run Rust workspace tests (requiring native worker)
         shell: pwsh
         env:
           CALLSCOPE_REQUIRE_NATIVE_DECOMP: "1"
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo test --locked --workspace --lib --bins
-          cargo test --locked -p decomp --test pool_mock
-          cargo test --locked -p callscope --test live_view_e2e
-          cargo test --locked -p db --test rollback_history
-          cargo test --locked -p db --test map_sqlite wal_
+          cargo test --locked --workspace --no-fail-fast
 
       - name: Run Clippy with -D warnings
         shell: pwsh
