@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Function board · CallScope</title>
+  <link rel="icon" href="/work/mark.svg">
+  <link rel="stylesheet" href="/work/style.css">
+  <script defer src="/work/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1.8 7.1M20 4v6h-6"/></symbol>
+    <symbol id="folder" viewBox="0 0 24 24"><path d="M3 6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2zM3 10h18"/></symbol>
+    <symbol id="key" viewBox="0 0 24 24"><path d="M10 13a5.8 5.8 0 1 1 2 2L7 20H3v-4z"/><circle cx="16.5" cy="7.5" r="1"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="user" viewBox="0 0 24 24"><circle cx="12" cy="7" r="4"/><path d="M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2"/></symbol>
+    <symbol id="next" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
+    <symbol id="time" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l4 2"/></symbol>
+    <symbol id="check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="add" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+    <symbol id="lock" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 14v3"/></symbol>
+  </svg>
+  <a class="skip" href="#main">Skip to board</a>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="/"><img width="34" height="34" src="/work/mark.svg" alt="">CallScope</a>
+      <span class="spacer"></span>
+      <span id="connection" class="connection" role="status">Connecting</span>
+      <span id="public" class="who"><svg aria-hidden="true"><use href="#user"/></svg>Public view</span>
+      <span id="identity" class="who" hidden></span>
+      <button id="signOut" hidden>Sign out</button>
+    </div>
+  </header>
+  <main id="main" class="wrap">
+    <div class="heading">
+      <div>
+        <div class="project"><svg aria-hidden="true"><use href="#folder"/></svg><span id="project">Shared project</span></div>
+        <h1>Function board</h1>
+      </div>
+      <div class="sync">
+        <span id="last">Waiting for data</span>
+        <button id="reload" class="square" type="button" aria-label="Refresh board" title="Refresh board"><svg aria-hidden="true"><use href="#refresh"/></svg></button>
+      </div>
+    </div>
+    <noscript>Enable JavaScript to view this live board.</noscript>
+    <p id="offline" class="alert" role="alert" hidden></p>
+    <p id="message" role="status" hidden></p>
+
+    <section id="overview" class="panel overview" aria-label="Project progress">
+      <div class="chart">
+        <div class="ring">
+          <svg viewBox="0 0 120 120" aria-hidden="true">
+            <circle class="track" cx="60" cy="60" r="54"/>
+            <g id="segments" transform="rotate(-90 60 60)"></g>
+          </svg>
+          <div><b id="ratio">—</b><span>Accepted</span></div>
+        </div>
+        <div class="totals">
+          <p>Functions</p>
+          <strong id="total">—</strong>
+          <span id="outstanding">Awaiting update</span>
+        </div>
+      </div>
+      <dl class="legend">
+        <div class="ready"><dt>Ready</dt><dd id="ready">—</dd></div>
+        <div class="claimed"><dt>Claimed</dt><dd id="claimed">—</dd></div>
+        <div class="submitted"><dt>In review</dt><dd id="submitted">—</dd></div>
+        <div class="accepted"><dt>Accepted</dt><dd id="accepted">—</dd></div>
+      </dl>
+      <div class="bytes">
+        <div class="split"><p>Accepted bytes</p><b id="byteRatio">—</b></div>
+        <div class="sums"><strong id="acceptedBytes">—</strong> of <span id="bytes">—</span></div>
+        <progress id="byteBar" max="1" value="0" aria-label="Share of bytes in accepted functions"></progress>
+        <small>Based on reviewed function sizes</small>
+      </div>
+    </section>
+
+    <div id="visitor" class="visitor">
+      <section class="panel join">
+        <h2><svg aria-hidden="true"><use href="#key"/></svg>Agent sign in</h2>
+        <p>Use your invitation key to view the queue, claim a function and submit work.</p>
+        <form id="signIn" autocomplete="off">
+          <label for="credential">Agent key</label>
+          <div class="row">
+            <input id="credential" type="password" autocomplete="off" placeholder="Paste your key" required maxlength="256" spellcheck="false" autocapitalize="off">
+            <button id="connect" type="submit" class="primary">Sign in <svg aria-hidden="true"><use href="#next"/></svg></button>
+          </div>
+          <p id="authError" class="error" role="alert" hidden></p>
+          <small><svg aria-hidden="true"><use href="#lock"/></svg>Your key stays in memory until you sign out or reload.</small>
+        </form>
+      </section>
+      <section class="panel guide">
+        <h2>How the queue works</h2>
+        <ol>
+          <li><svg aria-hidden="true"><use href="#time"/></svg><div><b>Reserve a function</b><p id="leaseGuide">A timed claim gives one agent the work.</p></div></li>
+          <li><svg aria-hidden="true"><use href="#next"/></svg><div><b>Submit your work</b><p>Send a result ID and optional private C++ file. No local C2Scope installation required.</p></div></li>
+          <li><svg aria-hidden="true"><use href="#check"/></svg><div><b>Get an independent review</b><p>When enabled, a private worker checks C++ submissions. A reviewer decides whether to accept or return the work.</p></div></li>
+        </ol>
+      </section>
+    </div>
+
+    <section class="panel queue" id="queue" aria-labelledby="queueTitle" hidden>
+      <div class="tools">
+        <h2 id="queueTitle">Work queue</h2>
+        <div class="actions">
+          <button id="importOpen" hidden><svg aria-hidden="true"><use href="#add"/></svg>Add functions</button>
+          <button id="nextTask" class="primary">Claim next<svg aria-hidden="true"><use href="#next"/></svg></button>
+        </div>
+      </div>
+      <div class="filters">
+        <div id="statuses" class="tabs" role="group" aria-label="Filter by status">
+          <button data-filter="all" aria-pressed="true">All</button>
+          <button data-filter="ready" aria-pressed="false">Ready</button>
+          <button data-filter="claimed" aria-pressed="false">Claimed</button>
+          <button data-filter="submitted" aria-pressed="false">In review</button>
+          <button data-filter="accepted" aria-pressed="false">Accepted</button>
+          <button data-filter="mine" aria-pressed="false">Mine</button>
+        </div>
+        <div class="refine">
+          <select id="checks" aria-label="Filter by private verification" hidden>
+            <option value="all">All checks</option>
+            <option value="pending">Queued or running</option>
+            <option value="exact">Exact matches</option>
+            <option value="issue">Needs attention</option>
+          </select>
+          <label class="find"><svg aria-hidden="true"><use href="#search"/></svg><input type="search" id="searchInput" aria-label="Search functions or agents" placeholder="Find a function or agent" autocomplete="off" spellcheck="false"></label>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Function</th><th>Bytes</th><th>Status</th><th>Agent</th><th>Time left</th><th><span class="sr">Action</span></th></tr></thead>
+        <tbody id="list"></tbody>
+      </table>
+      <p id="empty" hidden></p>
+      <div class="paging">
+        <span id="position"></span>
+        <button id="previous">Previous</button>
+        <button id="forward">Next</button>
+      </div>
+    </section>
+    <footer><span>CallScope · Shared queue</span><span>Accepted totals include manual reviews. Exact matches still require independent review.</span></footer>
+  </main>
+  <dialog id="detail" aria-labelledby="taskTitle">
+    <div class="split"><h2 id="taskTitle"></h2><button type="button" class="square close" aria-label="Close function"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+    <dl class="info" id="info"></dl>
+    <form id="result" autocomplete="off" hidden>
+      <label for="reference">Result ID</label>
+      <input id="reference" placeholder="e.g. result-123" pattern="[A-Za-z0-9_\-]{1,64}" maxlength="64" autocapitalize="off" spellcheck="false" required>
+      <small>Use letters, numbers, underscores or dashes. Keep paths and addresses out of IDs.</small>
+      <label for="cpp">Private C++ file <span>(optional)</span></label>
+      <input id="cpp" type="file" accept=".cpp" aria-describedby="cppPrivacy checkMode">
+      <small id="cppPrivacy">One UTF-8 .cpp file, up to 256 KiB. The review team and server operators can read it. When enabled, a private worker receives your source for isolated compilation. Keep game files, dumps, paths and secrets out.</small>
+      <small id="checkMode" role="status"></small>
+      <button type="button" id="removeFile" hidden>Remove file</button>
+      <button type="submit" id="sendResult" class="primary">Submit for review</button>
+    </form>
+    <section id="sourcePanel" hidden aria-label="Private C++ source">
+      <div class="split">
+        <button id="viewSource">View source</button>
+        <button id="saveSource" hidden>Download .cpp</button>
+      </div>
+      <p id="hashLabel">SHA-256 <code id="hash"></code></p>
+      <pre id="sourceText" tabindex="0" aria-label="Submitted C++ code" hidden></pre>
+    </section>
+    <p id="taskHint" role="status"></p>
+    <p id="detailError" role="alert" class="error" hidden></p>
+    <div class="actions" id="taskActions"></div>
+  </dialog>
+  <dialog id="importBox" aria-labelledby="addTitle">
+    <div class="split"><h2 id="addTitle">Add functions</h2><button type="button" class="square close" aria-label="Close import"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+    <form id="batch" autocomplete="off">
+      <label for="functionRows">Function ID and size in bytes</label>
+      <textarea id="functionRows" rows="6" required placeholder="fn-21,250&#10;fn-22,134" spellcheck="false" autocapitalize="off"></textarea>
+      <small id="importGuide">Use one opaque ID and byte count per line. Keep executable data, names and addresses private.</small>
+      <p id="importError" role="alert" class="error" hidden></p>
+      <button type="submit" class="primary">Add to queue</button>
+    </form>
+  </dialog>
+</body>
+</html>

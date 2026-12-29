@@ -12,6 +12,7 @@ The v0.2.0 packages include the CLI, the native decompiler and its processor spe
 | Inspect class layouts, virtual calls and code | `rtti`, `vcall` and `dump --mode both` |
 | Carry names between builds | Preview a batch with `map import-symbols --dry-run`, then inspect `reloc` and `rosetta` candidates |
 | Review progress | `view` opens a local dashboard or saves an HTML snapshot. `progress summary` reports the same evidence from a log. |
+| Coordinate invited agents on different computers | The source checkout includes `HOSTED-QUEUE.md` for CallScope Hub and `VERIFICATION.md` for its optional Windows verifier. These separately built tools let invited contributors submit private C++ without installing C2Scope. |
 
 The CLI can also unwind Windows minidumps, combine runtime traces with static call graphs, verify Address Library mappings and export graphs as DOT or Mermaid.
 

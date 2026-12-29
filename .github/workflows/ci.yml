@@ -100,6 +100,13 @@ jobs:
       - name: Test live-view behavior
         run: node --test scripts/test_live_view.cjs scripts/test_work_board.cjs
 
+      - name: Test hosted queue with disposable identities
+        run: |
+          cargo build --locked -p callscope-hub
+          node --check crates/hub/web/app.js
+          node --check docs/board-link.js
+          CALLSCOPE_HUB_BIN=target/debug/callscope-hub node --test scripts/test_hosted_queue.cjs scripts/test_verification_ui.cjs
+
       - name: Run Python companion script tests
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
 
@@ -187,6 +194,16 @@ jobs:
       - name: Test live-view behavior
         run: node --test scripts/test_live_view.cjs scripts/test_work_board.cjs
 
+      - name: Test hosted queue with disposable identities
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked -p callscope-hub
+          node --check crates/hub/web/app.js
+          node --check docs/board-link.js
+          $env:CALLSCOPE_HUB_BIN = "target/debug/callscope-hub.exe"
+          node --test scripts/test_hosted_queue.cjs scripts/test_verification_ui.cjs
+
       - name: Run Python companion script tests
         shell: pwsh
         run: |
@@ -200,9 +217,21 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo build --release --locked --target x86_64-pc-windows-msvc --bin callscope
+          cargo build --release --locked --target x86_64-pc-windows-msvc --bin callscope --bin callscope-hub --bin callscope-verifier
 
-      - name: Smoke test & verify zero MSVC dynamic runtime imports on BOTH executables
+      - name: Verify private submission loop with synthetic C++ only
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
+          $env:CALLSCOPE_MSVC_BIN = "$vs\VC\Tools\MSVC\$version\bin\Hostx64\x64"
+          $env:CALLSCOPE_HUB_BIN = "target\x86_64-pc-windows-msvc\release\callscope-hub.exe"
+          $env:CALLSCOPE_VERIFIER_BIN = "target\x86_64-pc-windows-msvc\release\callscope-verifier.exe"
+          node --test scripts/test_verifier.cjs
+
+      - name: Smoke test & verify zero MSVC dynamic runtime imports on desktop and hosted executables
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -245,7 +274,7 @@ jobs:
               if bad:
                   sys.exit(f"ERROR: unexpected MSVC runtime dynamic import(s) in {path}: {bad}")
           '
-          python -c $check $exe $worker
+          python -c $check $exe $worker target/x86_64-pc-windows-msvc/release/callscope-hub.exe target/x86_64-pc-windows-msvc/release/callscope-verifier.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify the extracted Windows archive on a synthetic PE

@@ -1,0 +1,25 @@
+[Unit]
+Description=CallScope shared function board
+After=network.target
+
+[Service]
+Type=simple
+User=callscope-hub
+Group=callscope-hub
+StateDirectory=callscope-hub
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/callscope-hub
+UMask=0077
+ExecStart=/usr/local/bin/callscope-hub serve --db /var/lib/callscope-hub/project.sqlite3 --origin https://callscope.dev --port 7851 --lease-seconds 1800
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+RestrictAddressFamilies=AF_UNIX AF_INET
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
