@@ -87,6 +87,11 @@ fn directory(path: &Path) -> Result<(fs::File, u64, [u8; 16])> {
     if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(invalid());
     }
+    let identity = directory_id(&file)?;
+    Ok((file, identity.0, identity.1))
+}
+
+pub(super) fn directory_id(file: &fs::File) -> Result<(u64, [u8; 16])> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: the open handle and the typed output buffer outlive the query.
     unsafe {
@@ -95,7 +100,7 @@ fn directory(path: &Path) -> Result<(fs::File, u64, [u8; 16])> {
             std::mem::size_of_val(&info) as u32,
         ))?;
     }
-    Ok((file, info.VolumeSerialNumber, info.FileId.Identifier))
+    Ok((info.VolumeSerialNumber, info.FileId.Identifier))
 }
 
 impl Volume {

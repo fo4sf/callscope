@@ -487,6 +487,9 @@ pub fn act(
                     "release"
                 }
                 Submit(_, _, reference, body, model) => {
+                    if body.is_none() && jobs::enabled(&tx)? {
+                        return Err(Error::Invalid("Automatic verification requires C++ source."));
+                    }
                     if !valid_key(reference) {
                         return Err(Error::Invalid("expected an opaque result reference"));
                     }

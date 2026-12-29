@@ -3,8 +3,8 @@
 use serde::Deserialize;
 use serde_json::{Value,json};
 use std::{collections::HashMap,io::{Read,Write},path::PathBuf,process::{Command,Stdio},
-    sync::Mutex,time::{Duration,Instant}};
-use tokio::sync::Semaphore;
+    sync::{Arc,Mutex},time::{Duration,Instant}};
+use crate::slots::Permit;
 
 const AUTH:&str="https://github.com";
 const API:&str="https://api.github.com";
@@ -23,7 +23,7 @@ struct Account {id:i64,login:String}
 struct Pending { flow:String, code:String, expires:Instant, next:Instant, interval:Duration }
 pub struct Devices {
     client:Option<String>, fixture:Option<String>,
-    flows:Mutex<HashMap<String,Pending>>, capacity:Semaphore,
+    flows:Mutex<HashMap<String,Pending>>,
 }
 
 fn atom(text:&str,max:usize)->bool{
@@ -70,8 +70,14 @@ fn request(url:String, data:String, user:bool)->Result<Vec<u8>>{
     response
 }
 
-async fn fetch<T:serde::de::DeserializeOwned>(url:String, data:String, user:bool)->Result<T>{
-    let body=tokio::task::spawn_blocking(move||request(url,data,user)).await.map_err(|_|ERROR)??;
+async fn fetch<T:serde::de::DeserializeOwned>(url:String, data:String, user:bool, permit:&Arc<Permit>)->Result<T>{
+    // A disconnected HTTP request cannot cancel a running blocking operation.
+    // Retain its slot until the provider process actually finishes.
+    let permit=permit.clone();
+    let body=tokio::task::spawn_blocking(move||{
+        let _permit=permit;
+        request(url,data,user)
+    }).await.map_err(|_|ERROR)??;
     serde_json::from_slice(&body).map_err(|_|ERROR)
 }
 
@@ -85,19 +91,18 @@ impl Devices {
             }
         }
         Ok(Self{client:client.map(str::to_owned),fixture:fixture.map(str::to_owned),
-            flows:Mutex::new(HashMap::new()),capacity:Semaphore::new(4)})
+            flows:Mutex::new(HashMap::new())})
     }
 
     fn url(&self,base:&str,path:&str)->String{
         format!("{}{path}",self.fixture.as_deref().unwrap_or(base))
     }
-    pub async fn start(&self,identity:&str)->Result<Value>{
+    pub async fn start(&self,identity:&str,permit:&Arc<Permit>)->Result<Value>{
         let client=self.client.as_ref().ok_or(OFF)?;
-        let _permit=self.capacity.try_acquire().map_err(|_|BUSY)?;
         let mut bytes=[0u8;24];
         getrandom::fill(&mut bytes).map_err(|_|ERROR)?;
         let flow:String=bytes.iter().map(|b|format!("{b:02x}")).collect();
-        let c:Challenge=fetch(self.url(AUTH,"/login/device/code"),format!("client_id={client}"),false).await?;
+        let c:Challenge=fetch(self.url(AUTH,"/login/device/code"),format!("client_id={client}"),false,permit).await?;
         if !atom(&c.device_code,256) || !atom(&c.user_code,32) || c.verification_uri!="https://github.com/login/device" ||
             !(1..=1800).contains(&c.expires_in) || c.interval>120 || (c.interval==0 && self.fixture.is_none()){
             return Err(ERROR)
@@ -112,9 +117,8 @@ impl Devices {
         Ok(json!({"flow":flow,"user_code":c.user_code,"verification_uri":c.verification_uri,
             "expires_in":c.expires_in,"interval":c.interval}))
     }
-    pub async fn poll(&self,identity:&str,flow:&str)->Result<Option<(i64,String)>>{
+    pub async fn poll(&self,identity:&str,flow:&str,permit:&Arc<Permit>)->Result<Option<(i64,String)>>{
         let client=self.client.as_ref().ok_or(OFF)?;
-        let _permit=self.capacity.try_acquire().map_err(|_|BUSY)?;
         let mut pending={
             let mut flows=self.flows.lock().map_err(|_|ERROR)?;
             let row=flows.get(identity).ok_or(EXPIRED)?;
@@ -125,7 +129,7 @@ impl Devices {
         };
         let grant="urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code";
         let reply:Exchange=fetch(self.url(AUTH,"/login/oauth/access_token"),
-            format!("client_id={client}&device_code={}&grant_type={grant}",pending.code),false).await?;
+            format!("client_id={client}&device_code={}&grant_type={grant}",pending.code),false,permit).await?;
         if let Some(error)=reply.error {
             match error.as_str() {
                 "authorization_pending"=>(),
@@ -140,7 +144,7 @@ impl Devices {
         let token=reply.access_token.ok_or(ERROR)?;
         if !atom(&token,512) || reply.scope.is_some_and(|s|!s.is_empty()) ||
             !reply.token_type.is_some_and(|s|s.eq_ignore_ascii_case("bearer")){return Err(ERROR)}
-        let account:Account=fetch(self.url(API,"/user"),format!("Authorization: Bearer {token}\n"),true).await?;
+        let account:Account=fetch(self.url(API,"/user"),format!("Authorization: Bearer {token}\n"),true,permit).await?;
         if account.id<=0 || !atom(&account.login,64) || Instant::now()>=pending.expires ||
             self.flows.lock().map_err(|_|ERROR)?.contains_key(identity){return Err(EXPIRED)}
         Ok(Some((account.id,account.login)))

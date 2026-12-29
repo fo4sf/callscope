@@ -27,6 +27,7 @@ fn main() -> std::io::Result<()> {
         Some("--screen") => proof::screen_fixture(),
         Some("--long-child") => proof::long_child(),
         Some("--abandoned") => proof::abandoned(),
+        Some("--bounded-stall") => proof::bounded_stall(),
         Some("--reap") => {
             assert_eq!(sandbox::cleanup_abandoned()?,std::env::args().nth(2).unwrap().parse::<usize>().unwrap());
             Ok(())
@@ -42,12 +43,13 @@ mod proof {
     use std::io::Write;
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::os::windows::process::CommandExt;
-    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::time::{Duration, Instant};
     use windows_sys::Win32::{
         NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRROW_XP},
+        Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
         System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, GetPriorityClass, IDLE_PRIORITY_CLASS},
     };
 
@@ -91,6 +93,34 @@ mod proof {
         Ok(())
     }
 
+    // The runner supplies its own Packages directory in the synthetic request.
+    // Check AC/Temp explicitly even on hosts where Windows leaves TMP unchanged.
+    fn package_ac(packages: &str) -> io::Result<PathBuf> {
+        let compiler = env::current_exe()?;
+        let name = compiler.parent().unwrap().file_name().unwrap();
+        assert!(name.to_string_lossy().starts_with("CallScope.Verifier."));
+        Ok(Path::new(packages).join(name).join("AC"))
+    }
+
+    fn denied_elsewhere(dir: &Path, temp: &Path) -> io::Result<()> {
+        match fs::File::create_new(dir.join("_CL_unexpected.tmp")) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
+            Ok(_) => std::process::exit(80000),
+        }
+        for child in fs::read_dir(dir)? {
+            let path = child?.path();
+            if path.as_os_str().eq_ignore_ascii_case(temp.as_os_str()) { continue; }
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(io::Error::other("unexpected profile redirection"));
+            }
+            if meta.is_dir() { denied_elsewhere(&path, temp)?; }
+        }
+        Ok(())
+    }
+
+    const STAMP: &str = "_CL_active.tmp";
     pub fn fixture() -> io::Result<()> {
         if env::args().any(|s| s=="--ci-workspace") {
             // Report only a test stage and an OS status, never a path.
@@ -101,29 +131,38 @@ mod proof {
             let file = PathBuf::from(env::args().next_back().unwrap());
             let folder = file.parent().unwrap();
             let contents = fs::read(&file).unwrap_or_else(|e| status(1,e));
-            assert_eq!(contents, b"volume-access");
+            let packages = std::str::from_utf8(&contents).unwrap().strip_prefix("volume-access\n").unwrap();
+            let ac = package_ac(packages).unwrap_or_else(|e| status(6,e));
+            let temp = ac.join("Temp");
             let output = folder.join(LEAF);
             fs::write(&output, b"probe").unwrap_or_else(|e| status(2,e));
             let cwd = env::current_dir().unwrap_or_else(|e| status(3,e));
             if cwd != folder {std::process::exit(40000)}
-            // Windows may replace the requested TEMP/TMP during startup.
-            // If it did, prove the package cannot write to the alternate path.
-            for path in [tmp,env::temp_dir(), PathBuf::from(env::var_os("TEMP").unwrap())] {
-                if path == folder {continue}
-                if !path.ends_with("AC/Temp") {std::process::exit(60000)}
-                match fs::File::create_new(path.join("bounded-probe.tmp")) {
-                    Err(e) if e.raw_os_error()==Some(5) => {}
-                    Err(e) => status(7,e),
-                    Ok(_) => std::process::exit(80000),
-                }
+            // A C1083-style denial must fail the test. Each intermediate must
+            // be readable through the verified working directory as well.
+            let routes = [tmp, env::temp_dir(), PathBuf::from(env::var_os("TEMP").unwrap()), temp.clone()];
+            for (i, path) in routes.iter().enumerate() {
+                let name = format!("_CL_{i}.tmp");
+                let mut out = fs::File::create_new(path.join(&name)).unwrap_or_else(|e| status(7,e));
+                out.write_all(CONTROL.as_bytes()).unwrap_or_else(|e| status(8,e));
+                drop(out);
+                let copy = fs::read(folder.join(name)).unwrap_or_else(|e| status(9,e));
+                assert_eq!(copy, CONTROL.as_bytes());
             }
+            denied_elsewhere(&ac, &temp).unwrap_or_else(|e| status(10,e));
             let relative = fs::read("candidate.cpp").unwrap_or_else(|e| status(5,e));
-            assert_eq!(relative, contents);
+            assert!(relative == contents);
             return Ok(());
         }
         let request = fs::read_to_string("candidate.cpp")?;
         let (op, arg) = request.split_once('\n').expect("controlled test case");
         if op == "volume-once" { return one_shot_write(arg); }
+        if op == "volume-stall" {
+            let _live = fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open("held")?;
+            fs::write(package_ac(arg)?.join("Temp").join(STAMP), CONTROL)?;
+            std::thread::sleep(Duration::from_secs(30));
+            return Err(io::Error::other("stalled job survived"));
+        }
         let code = match attempt(op,arg) {
             Ok(()) => 0,
             Err(error) if error.kind()==io::ErrorKind::TimedOut => -2,
@@ -212,6 +251,7 @@ mod proof {
                 Compile::Unsupported => (matches!(op,"memory"|"cpu"|"scratch"),"resource limit".to_owned()),
                 Compile::Error(n)|Compile::Unexpected(n) => (false,format!("unexpected exit {n}")),
                 Compile::Wall => (false,"unexpected wall limit".to_owned()),
+                Compile::Cancelled => (false,"unexpected cancellation".to_owned()),
             };
             if let Some(l)=listener {
                 assert_eq!(l.accept().unwrap_err().kind(),io::ErrorKind::WouldBlock);
@@ -241,16 +281,20 @@ mod proof {
     }
 
     fn one_shot_write(mode: &str) -> io::Result<()> {
-        let inside = match mode {
-            "inside" => true,
-            "outside" => { require_hosted_windows(); false }
-            _ => panic!("unknown one-shot fixture"),
-        };
         let work = env::current_dir()?;
+        let (inside, dir, name) = match mode {
+            "inside" => (true, work.clone(), "one-shot.dat"),
+            "outside" => { require_hosted_windows(); (false, work.clone(), "one-shot.dat") }
+            _ => {
+                let packages = mode.strip_prefix("temp\n").expect("unknown one-shot fixture");
+                (true, package_ac(packages)?.join("Temp"), "_CL_full.tmp")
+            }
+        };
         let bounded = work.ancestors().any(|p| p.file_name()
             .is_some_and(|name| name.eq_ignore_ascii_case("CallScopeScratch")));
         assert_eq!(bounded, inside, "unexpected fixture directory");
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open("one-shot.dat")?;
+        let mut file = fs::File::create_new(dir.join(name))?;
+        assert!(work.join(name).is_file(), "write did not reach the bounded directory");
         let bytes = vec![0x5au8; SINGLE_WRITE];
         match file.write(&bytes) {
             Err(e) if inside && e.raw_os_error() == Some(DISK_FULL) => {
@@ -265,13 +309,13 @@ mod proof {
 
     // Go through the real manifest, sidecar, pinned compiler and known-answer
     // object comparison, without a Hub, network credentials or a second tool list.
-    fn ci_preflight(drive: &str) -> io::Result<()> {
+    fn ci_preflight(drive: &str, prior_temp: &Path) -> io::Result<()> {
         let bin = PathBuf::from(env::var_os("CALLSCOPE_MSVC_BIN").expect("MSVC tools required"));
         assert!(bin.is_absolute());
         let folder = Folder::new(&env::temp_dir())?;
         let cli = || {
             let mut c = Command::new(env!("CARGO_BIN_EXE_callscope-verifier"));
-            c.current_dir(&folder.0);
+            c.current_dir(&folder.0).env("TMP", prior_temp).env("TEMP", prior_temp);
             c
         };
         fs::write(folder.0.join("placeholder"), [0])?;
@@ -300,7 +344,7 @@ mod proof {
         Ok(())
     }
 
-    pub fn bounded_volume_ci() -> io::Result<()> {
+    fn hosted_volume() -> io::Result<(String, Limits)> {
         require_hosted_windows();
         let drive = env::var("CALLSCOPE_TEST_VOLUME").expect("disposable scratch volume required");
         assert!(drive.len() == 2 && drive.as_bytes()[0].is_ascii_alphabetic() && drive.ends_with(':'));
@@ -310,6 +354,112 @@ mod proof {
             scratch_volume: Some(sandbox::bounded_volume(&drive, 64)?),
             ..Limits::default()
         };
+        Ok((drive, limits))
+    }
+
+    fn packages_root() -> PathBuf {
+        PathBuf::from(env::var_os("LOCALAPPDATA").unwrap()).join("Packages")
+    }
+
+    pub fn bounded_stall() -> io::Result<()> {
+        let (_, mut limits) = hosted_volume()?;
+        let mode = env::args().nth(2).unwrap();
+        match mode.as_str() {
+            "timeout" => limits.wall_ms = 4_000,
+            "cancel" => limits.should_stop = || env::temp_dir().join("cancel").is_file(),
+            "kill" | "restart" => {}
+            _ => panic!("unexpected interruption"),
+        }
+        let tools = vec![("cl.exe", fs::read(env::current_exe()?)?)];
+        let input = format!("volume-stall\n{}", packages_root().display());
+        let outcome = sandbox::compile(&tools, &[], &input, &limits)?;
+        assert!(matches!((mode.as_str(), outcome),
+            ("timeout", Compile::Wall) | ("cancel", Compile::Cancelled)),
+            "unexpected compiler interruption outcome");
+        Ok(())
+    }
+
+    fn interrupted(root: &Path, limits: &Limits, mode: &str) -> io::Result<()> {
+        // Keep the unbounded workspace and its owner marker isolated too.
+        let isolated = Folder::new(&env::temp_dir())?;
+        let exe = env::current_exe()?;
+        let command = || {
+            let mut c = Command::new(&exe);
+            c.env("TEMP", &isolated.0).env("TMP", &isolated.0).creation_flags(CREATE_NO_WINDOW);
+            c
+        };
+        // Stop a stalled compiler even on an early error or failed assertion.
+        struct Running(std::process::Child);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let mut running = Running(command().args(["--bounded-stall", mode]).spawn()?);
+        let parent = &mut running.0;
+        let start = Instant::now();
+        let work = loop {
+            if let Some(dir) = fs::read_dir(root)?.flatten().map(|e|e.path())
+                .find(|p| p.is_dir() && fs::read(p.join(STAMP)).is_ok_and(|v| v == CONTROL.as_bytes())) {
+                break dir;
+            }
+            assert!(parent.try_wait()?.is_none(), "compiler never signalled startup");
+            if start.elapsed() > Duration::from_secs(12) {
+                return Err(io::Error::other("timed out waiting for compiler"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let job = fs::read_dir(&isolated.0)?.flatten().find(|e| e.path().join("cl.exe").is_file())
+            .ok_or_else(|| io::Error::other("missing compiler workspace"))?;
+        let temp = packages_root().join(job.file_name()).join("AC/Temp");
+        let junction = || fs::symlink_metadata(&temp).is_ok_and(|m|
+            m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0);
+        assert!(junction(), "compiler temp was not redirected");
+        if mode == "cancel" {
+            let cancel = isolated.0.join("cancel");
+            fs::File::create_new(&cancel)?;
+            assert!(parent.wait()?.success(), "cancel did not stop the compiler");
+            fs::remove_file(cancel)?;
+        } else if mode == "timeout" {
+            assert!(parent.wait()?.success(), "timeout did not stop the compiler");
+        } else {
+            // Neither cleanup path may disturb a running job.
+            let live = command().args(["--reap","0"]).status();
+            let sweep = limits.cleanup_bounded();
+            let preserved = junction() && work.join(STAMP).is_file();
+            parent.kill()?;
+            parent.wait()?;
+            assert!(live?.success() && sweep.is_ok() && preserved);
+            // Wait for KILL_ON_JOB_CLOSE to release the compiler's exclusive file.
+            let start = Instant::now();
+            while let Err(e) = fs::File::open(work.join("held")) {
+                if e.raw_os_error() != Some(32) || start.elapsed() > Duration::from_secs(5) {
+                    return Err(e);
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(junction(), "expected abandoned compiler temp junction");
+            if mode == "restart" {
+                // No manual sweep. A fresh CLI check must reclaim both
+                // abandoned roots before the known-answer compile.
+                ci_preflight(&env::var("CALLSCOPE_TEST_VOLUME").unwrap(), &isolated.0)?;
+            } else {
+                assert!(command().args(["--reap","1"]).status()?.success());
+                // Profile cleanup must leave the still-existing destination
+                // untouched. Reclaim bounded storage separately below.
+                assert_eq!(fs::read(work.join(STAMP))?, CONTROL.as_bytes());
+            }
+        }
+        assert!(matches!(fs::symlink_metadata(&temp), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        if mode == "kill" { limits.cleanup_bounded()?; }
+        assert!(fs::read_dir(&isolated.0)?.next().is_none());
+        assert!(fs::read_dir(root)?.next().is_none());
+        Ok(())
+    }
+
+    pub fn bounded_volume_ci() -> io::Result<()> {
+        let (drive, limits) = hosted_volume()?;
         let root = PathBuf::from(format!(r"{drive}\CallScopeScratch"));
         let empty = || -> io::Result<()> {
             assert!(fs::read_dir(&root)?.next().is_none(), "scratch volume not clean");
@@ -341,7 +491,8 @@ mod proof {
         }
         empty()?;
         let tools = vec![("cl.exe", fs::read(program)?)];
-        let access = sandbox::compile(&tools,&["--ci-workspace".into()],"volume-access",&limits)?;
+        let source = format!("volume-access\n{}", packages_root().display());
+        let access = sandbox::compile(&tools,&["--ci-workspace".into()],&source,&limits)?;
         match access {
             Compile::Object(bytes) => assert_eq!(bytes, b"probe"),
             Compile::Error(n) | Compile::Unexpected(n) => {
@@ -350,6 +501,7 @@ mod proof {
             _ => panic!("workspace access control did not finish"),
         }
         println!("bounded_volume_ci cwd, source read, object write and alternate temp policy verified");
+        println!("bounded_volume_ci TEMP TMP _CL_ writes verified");
         empty()?;
         let result = sandbox::compile(&tools, &[], "volume-once\ninside", &limits)?;
         empty()?;
@@ -358,10 +510,24 @@ mod proof {
             Compile::Unsupported => panic!("watchdog or resource limit masked filesystem result"),
             Compile::Error(n) | Compile::Unexpected(n) => panic!("unexpected fixture exit {n}"),
             Compile::Wall => panic!("unexpected wall limit"),
+            Compile::Cancelled => panic!("unexpected cancellation"),
             Compile::Object(_) => panic!("oversized write unexpectedly succeeded"),
         }
         println!("bounded_volume_ci 65 MiB single write outside=success inside=OS 112 cleanup=empty");
-        ci_preflight(&drive)?;
+        let source = format!("volume-once\ntemp\n{}", packages_root().display());
+        let result = sandbox::compile(&tools, &[], &source, &limits)?;
+        assert!(matches!(result, Compile::Unexpected(n) if n == DISK_FULL as u32),
+            "expected OS disk full while writing compiler intermediate");
+        empty()?;
+        println!("bounded_volume_ci _CL_ single write OS 112");
+        interrupted(&root, &limits, "cancel")?;
+        println!("bounded_volume_ci explicit cancellation cleanup verified");
+        interrupted(&root, &limits, "timeout")?;
+        interrupted(&root, &limits, "kill")?;
+        println!("bounded_volume_ci timeout and hard kill cleanup verified");
+        println!("bounded_volume_ci stale link removed without traversal");
+        interrupted(&root, &limits, "restart")?;
+        println!("bounded_volume_ci check after kill reclaimed both workspaces");
         empty()?;
         println!("bounded_volume_ci rejected 2 MiB and compiled x64 COFF at 64 MiB");
         println!("bounded_volume_ci OK");
@@ -453,6 +619,8 @@ mod proof {
         let exe=env::current_exe()?;
         let tools=vec![("cl.exe",fs::read(&exe)?)];
         let checks=Controls {work:Folder::new(&env::temp_dir())?, program:exe, tools};
+        let cancel = Limits { should_stop: || true, ..Limits::default() };
+        assert!(matches!(sandbox::compile(&checks.tools, &[], "stall\n", &cancel)?, Compile::Cancelled));
         screen_controls(&checks)?;
         cleanup_controls(&checks)?;
         let profile=Folder::new(&PathBuf::from(env::var_os("USERPROFILE").unwrap()))?;

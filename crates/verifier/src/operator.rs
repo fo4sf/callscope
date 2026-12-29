@@ -71,7 +71,7 @@ impl Settings {
         Ok(s)
     }
     pub fn limits(&self)->sandbox::Limits {
-        sandbox::Limits{cpu_ms:self.cpu_ms,wall_ms:self.wall_ms,memory_mib:self.memory_mib,scratch_mib:self.scratch_mib,scratch_volume:self.pinned_volume}
+        sandbox::Limits{cpu_ms:self.cpu_ms,wall_ms:self.wall_ms,memory_mib:self.memory_mib,scratch_mib:self.scratch_mib,scratch_volume:self.pinned_volume,should_stop:stop}
     }
 
     pub fn busy(&self)->bool {
@@ -118,8 +118,14 @@ pub fn start(path:&Path)->Result<File>{
             return Err("cannot register verifier stop handler")
         }
     }
-    sandbox::cleanup_abandoned().map_err(|_|"could not reclaim abandoned verifier scratch")?;
     Ok(lock)
+}
+
+// Recover profile links before their target directories. The individual
+// owner locks protect live jobs, including those on a different config.
+pub fn reclaim(limits: &sandbox::Limits) -> Result<()> {
+    sandbox::cleanup_abandoned().map_err(|_|"could not reclaim abandoned verifier scratch")?;
+    limits.cleanup_bounded().map_err(|_|"could not reclaim abandoned bounded scratch")
 }
 
 pub fn approval(path:&Path,pin:&str,token:u64,hash:&str)->PathBuf {

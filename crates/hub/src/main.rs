@@ -5,6 +5,7 @@ mod oauth;
 mod db;
 mod jobs;
 mod quota;
+mod slots;
 mod store;
 
 use axum::http::uri::Authority;

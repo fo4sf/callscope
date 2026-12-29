@@ -37,7 +37,7 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
-fn owner(db:&Connection, member:&str) -> rusqlite::Result<String> {
+pub fn owner(db:&Connection, member:&str) -> rusqlite::Result<String> {
     db.query_row(
         "SELECT coalesce((SELECT 'g:'||github_id FROM hub_accounts WHERE member=?1),'m:'||?1)",
         [member], |r|r.get(0))

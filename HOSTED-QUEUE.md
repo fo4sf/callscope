@@ -114,6 +114,10 @@ Invoke-CallScopeHubAction submit $result
 
 ## Limits and tests
 
+The Hub reads up to eight authenticated request bodies at once, with at most two per account and a ten-second deadline. GitHub start and poll requests share four concurrent sign-in slots, with one per account. Keys linked to the same GitHub ID share these limits. Unlinked members count separately. HTTP 429 can indicate the account has reached its concurrency limit. Wait for an in-flight request to finish before retrying. HTTP 503 can indicate the Hub is busy across accounts.
+
+When automatic checking is enabled, a submission without source returns HTTP 400 and leaves the claim and its expiry unchanged. Attach the source and retry with the same live token. Earlier manual submissions keep their original review rules.
+
 The default limits per account are 120 submissions in a rolling hour, 500 waiting for review (including held work), and 67,108,864 bytes of stored source across all revisions. Revoking a key or returning a task does not erase stored source. The service reports the limit that refused a submission. Use `callscope-hub limits --db project.sqlite3` to inspect defaults. Set one or more of `--hourly`, `--waiting` and `--stored-bytes` to change them. Add `--id MEMBER` for an account override. Unlinked members count separately until linked.
 
 One SQLite database per instance, up to 5,000 functions per project. Function and result IDs use 1–64 ASCII letters, digits, underscores or hyphens. Sizes are 1–16,777,216 bytes. A source attachment is at most 262,144 UTF-8 bytes. Uploads use a bounded JSON request. The board polls every 12 seconds while visible, flags connection loss and disables writes until a fresh read. The queue never starts a model or connects to a local CallScope queue.
