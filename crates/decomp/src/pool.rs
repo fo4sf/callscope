@@ -132,7 +132,7 @@ pub struct DecompiledFunction {
     pub signature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub param_count: Option<usize>,
-    /// Observed block coverage for this RVA. Empty if unavailable or deduplicated.
+    /// Observed block coverage for this entry. Empty when unavailable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub c_ranges: Vec<CRange>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
