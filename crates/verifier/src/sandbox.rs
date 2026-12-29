@@ -180,9 +180,12 @@ impl Sid {
                 return Err(invalid());
             }
         }
-        let dir=fs::File::options().access_mode(WRITE_DAC | FILE_READ_ATTRIBUTES)
+        // SetSecurityInfo needs to read the current ACL as well as write
+        // the protected DACL. Never change ownership or enable privileges.
+        let dir=stage("open package temp", fs::File::options()
+            .access_mode(WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&temp)?;
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&temp))?;
         if dir.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
             || fs::read_dir(&temp)?.next().is_some() {
             return Err(invalid());
@@ -196,7 +199,9 @@ impl Sid {
             let code=SetSecurityInfo(dir.as_raw_handle(),SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,
                 null_mut(),null_mut(),acl,null());
-            if code!=ERROR_SUCCESS {return Err(io::Error::from_raw_os_error(code as i32))}
+            if code!=ERROR_SUCCESS {
+                return stage("protect package temp", Err(io::Error::from_raw_os_error(code as i32)));
+            }
         }
         Ok(dir)
     }
@@ -507,7 +512,7 @@ fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:
         .map(|v| v.compiler_path(tmp, budget.scratch_mib)).transpose())?;
     let compiler_dir = alias.as_ref().map_or(tmp, |(path, _guard)| path.as_path());
     let _profile_temp = if alias.is_some() {
-        Some(stage("package temp restriction", sid.restrict_package_temp())?)
+        Some(sid.restrict_package_temp()?)
     } else { None };
     let cwd=wide(compiler_dir);
     let files = if alias.is_some() {

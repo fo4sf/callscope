@@ -330,6 +330,16 @@ mod proof {
             assert_eq!(fs::metadata(&path)?.len(), SINGLE_WRITE as u64);
             fs::remove_file(path)?;
         }
+        // Distinguish an actual filesystem limit from a watchdog rejection.
+        // The same allocation also has to fail without any job object.
+        {
+            let probe = Folder::new(&root)?;
+            let mut file = fs::File::create_new(probe.0.join("capacity.dat"))?;
+            let err = file.write(&vec![0x5au8; SINGLE_WRITE]).expect_err("unbounded volume");
+            assert_eq!(err.raw_os_error(),Some(DISK_FULL));
+            println!("bounded_volume_ci ordinary storage=success disposable filesystem=OS 112");
+        }
+        empty()?;
         let tools = vec![("cl.exe", fs::read(program)?)];
         let access = sandbox::compile(&tools,&["--ci-workspace".into()],"volume-access",&limits)?;
         match access {
