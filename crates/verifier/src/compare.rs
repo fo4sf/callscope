@@ -201,10 +201,14 @@ fn check(
             Some(primary.nth(auxiliary_count - 1)?.1)
         };
         if section == text.number {
-            // MSVC emits local $LN labels for exception metadata. These are
-            // neither functions nor permitted relocation bindings.
+            // MSVC can mark the exclusive end of a function with a local
+            // $LN<number> label. It contributes no bytes and cannot be a
+            // relocation target. Keep the bounds strict for other labels.
+            let pos = value as usize;
+            let end_label = pos == text.code.len() && label.strip_prefix("$LN")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
             if function && class == 6 && kind == 0 && auxiliary_count == 0
-                && label.starts_with("$LN") && (value as usize) < text.code.len()
+                && label.starts_with("$LN") && (pos < text.code.len() || end_label)
                 && !bindings.contains_key(label)
             {
                 continue;
@@ -334,12 +338,33 @@ mod tests {
         obj[12] = 5;
         let check = |b: &[u8]| compare(b, FN, &[1, 2], 100, &BTreeMap::new());
         assert_eq!(check(&obj), "exact");
-        for (offset, value) in [(0, b'A'), (8, 2), (14, 0x20), (16, 2), (17, 1)] {
+        obj[at + 8] = 2; // exclusive end of a two-byte function
+        assert_eq!(check(&obj), "exact");
+        assert_eq!(compare(&obj, FN, &[1, 3], 100, &BTreeMap::new()), "mismatch");
+        assert_eq!(compare(&obj, FN, &[1], 100, &BTreeMap::new()), "mismatch");
+        for (offset, value) in [(0, b'A'), (3, b'x'), (3, 0), (8, 3), (14, 0x20), (16, 2), (17, 1)] {
             let mut bad = obj.clone();
             bad[at + offset] = value;
             assert_eq!(check(&bad), "unsupported");
         }
         assert_eq!(compare(&obj, FN, &[1, 2], 100, &BTreeMap::from([("$LN1".into(), 5)])), "unsupported");
+    }
+
+    #[test]
+    fn end_label_cannot_bind_a_relocation() {
+        let mut obj = fixture(&[0; 4], &[0]);
+        let at = CODE + 4 + 10 + 4 * 18;
+        let mut label = [0u8; 18];
+        label[..4].copy_from_slice(b"$LN6");
+        label[8] = 4;
+        label[12] = 1;
+        label[16] = 6;
+        obj.splice(at..at, label);
+        obj[12] = 5;
+        let pins = BTreeMap::from([("other".into(), 104)]);
+        assert_eq!(compare(&obj, FN, &[0; 4], 100, &pins), "exact");
+        obj[CODE + 4 + 4] = 4; // relocation now names the local end label
+        assert_eq!(compare(&obj, FN, &[0; 4], 100, &pins), "unsupported");
     }
 
     #[test]
