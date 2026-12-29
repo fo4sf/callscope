@@ -18,6 +18,11 @@ if ([string]::IsNullOrWhiteSpace($env:CALLSCOPE_MSVC_BIN) -or
     -not (Test-Path -LiteralPath (Join-Path $env:CALLSCOPE_MSVC_BIN 'cl.exe') -PathType Leaf)) {
     throw 'Missing CI compiler bundle.'
 }
+# The self-test alone cannot prove where a compiler writes intermediates.
+# Record the actual version and exercise the temp paths independently.
+$cl = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $env:CALLSCOPE_MSVC_BIN 'cl.exe'))
+$version = $cl.FileMajorPart, $cl.FileMinorPart, $cl.FileBuildPart, $cl.FilePrivatePart -join '.'
+Write-Host "Bounded scratch test with cl.exe $version"
 
 $capacity = 64MB
 $runnerTemp = Get-Item -LiteralPath $env:RUNNER_TEMP -Force
@@ -173,8 +178,22 @@ try {
     $env:CALLSCOPE_TEST_VOLUME = $drive
     $log = & cargo test --locked -p callscope-verifier --test sandbox_windows bounded_volume_ci -- --ignored --exact --nocapture 2>&1 |
         ForEach-Object { Write-Host $_; [string]$_ }
-    if ($LASTEXITCODE -ne 0 -or -not ($log -ccontains 'bounded_volume_ci OK')) {
-        throw 'The bounded-volume control did not complete successfully.'
+    if ($LASTEXITCODE -ne 0) { throw "The bounded-volume control failed with exit $LASTEXITCODE." }
+    # A successful write through the working directory alone misses Windows
+    # redirecting the compiler's intermediate files to the package profile.
+    $required = @(
+        'bounded_volume_ci ordinary storage=success disposable filesystem=OS 112'
+        'bounded_volume_ci 65 MiB single write outside=success inside=OS 112 cleanup=empty'
+        'bounded_volume_ci TEMP TMP _CL_ writes verified'
+        'bounded_volume_ci _CL_ single write OS 112'
+        'bounded_volume_ci explicit cancellation cleanup verified'
+        'bounded_volume_ci timeout and hard kill cleanup verified'
+        'bounded_volume_ci stale link removed without traversal'
+        'bounded_volume_ci rejected 2 MiB and compiled x64 COFF at 64 MiB'
+        'bounded_volume_ci OK'
+    )
+    foreach ($marker in $required) {
+        if ($log -cnotcontains $marker) { throw "Missing proof from sandbox_windows: $marker" }
     }
     $entry = Get-Item -LiteralPath $scratch -Force
     if (-not $entry.PSIsContainer -or ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -or

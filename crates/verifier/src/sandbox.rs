@@ -22,6 +22,8 @@ use windows_sys::Win32::{
 #[path = "scratch.rs"]
 mod scratch;
 pub use scratch::{bounded_volume, Volume};
+#[path = "package_temp.rs"]
+mod package_temp;
 
 pub type Tools = Vec<(&'static str,Vec<u8>)>;
 type Result<T> = io::Result<T>;
@@ -33,11 +35,12 @@ pub struct Limits {
     pub memory_mib: usize,
     pub scratch_mib: usize,
     pub scratch_volume: Option<Volume>,
+    pub should_stop: fn() -> bool,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { cpu_ms: 15_000, wall_ms: 90_000, memory_mib: 512, scratch_mib: 64, scratch_volume: None }
+        Self { cpu_ms: 15_000, wall_ms: 90_000, memory_mib: 512, scratch_mib: 64, scratch_volume: None, should_stop: || false }
     }
 }
 
@@ -46,6 +49,7 @@ pub enum Compile {
     Error(u32),
     Unsupported,
     Wall,
+    Cancelled,
     Unexpected(u32),
 }
 
@@ -68,22 +72,28 @@ impl Drop for Handle {
 }
 struct Local(HLOCAL);
 impl Drop for Local {fn drop(&mut self){unsafe{LocalFree(self.0);}}}
-struct Sid(PSID,Vec<u16>);
+struct Sid {
+    raw: PSID,
+    name: Vec<u16>,
+    temp: Option<fs::File>,
+}
 impl Drop for Sid {
     fn drop(&mut self) {
-        unsafe { FreeSid(self.0); }
-        if !self.1.is_empty() {let _=self.cleanup();}
+        if !self.name.is_empty() {let _=self.cleanup();}
+        unsafe { FreeSid(self.raw); }
     }
 }
 
 impl Sid {
     fn cleanup(&mut self) -> Result<()> {
+        // Never allow profile deletion to traverse a remaining junction.
+        self.detach_temp()?;
         // Called once the compiler, process/thread and token handles have closed.
-        let hr = unsafe {DeleteAppContainerProfile(self.1.as_ptr())};
+        let hr = unsafe {DeleteAppContainerProfile(self.name.as_ptr())};
         if hr < 0 {
             return Err(io::Error::other(format!("profile cleanup failed ({hr:#x})")));
         }
-        self.1.clear();
+        self.name.clear();
         Ok(())
     }
     fn new(name:&str)->Result<Self>{
@@ -91,14 +101,14 @@ impl Sid {
         let label=wide(name);
         let hr=unsafe{CreateAppContainerProfile(label.as_ptr(),label.as_ptr(),label.as_ptr(),null(),0,&mut p)};
         if hr<0 || p.is_null() {return Err(io::Error::other(format!("AppContainer profile creation failed ({hr:#x})")))}
-        Ok(Self(p,label))
+        Ok(Self { raw:p, name:label, temp:None })
     }
     fn directory_security(&self,writable:bool)->Result<Local>{
         // The SID is OS-generated. Everything allocated by the conversion APIs
         // remains alive for CreateDirectoryW and is released by Local.
         unsafe {
             let mut p=null_mut();
-            check(ConvertSidToStringSidW(self.0,&mut p))?;
+            check(ConvertSidToStringSidW(self.raw,&mut p))?;
             let _p=Local(p.cast());
             let mut len=0;
             while *p.add(len)!=0 {len+=1;}
@@ -140,72 +150,6 @@ fn owner_sid()->Result<String>{
 const COMPILER: &str = "CallScope.Verifier.";
 const SCREEN: &str = "CallScope.Screen.";
 const BOUNDED: &str = "CallScope.Scratch.";
-
-// Windows replaces the supplied TMP/TEMP with the new package's AC/Temp
-// during AppContainer startup. In bounded mode that second directory must
-// not be writable by the package. Restrict only the freshly created profile,
-// by handle, and keep it open without delete sharing until the child exits.
-impl Sid {
-    fn restrict_package_temp(&self) -> Result<fs::File> {
-        use windows_sys::Win32::System::Com::CoTaskMemFree;
-        use std::os::windows::ffi::OsStringExt;
-        let invalid = || io::Error::other("unexpected compiler profile directory");
-        let name = String::from_utf16(&self.1[..self.1.len()-1]).map_err(|_|invalid())?;
-        if !name.starts_with(COMPILER) {return Err(invalid())}
-        // SAFETY: the SID belongs to this newly created, unique profile. Copy
-        // the returned NUL-terminated directory before releasing the OS buffer.
-        let ac = unsafe {
-            let mut s = null_mut();
-            check(ConvertSidToStringSidW(self.0, &mut s))?;
-            let _s = Local(s.cast());
-            let mut path = null_mut();
-            if GetAppContainerFolderPath(s, &mut path) < 0 || path.is_null() {
-                return Err(invalid());
-            }
-            let mut n=0;
-            while *path.add(n)!=0 {n+=1;}
-            let dir=std::ffi::OsString::from_wide(std::slice::from_raw_parts(path,n));
-            CoTaskMemFree(path.cast());
-            PathBuf::from(dir)
-        };
-        let profile=ac.parent().ok_or_else(invalid)?;
-        if !ac.is_absolute() || !ac.ends_with("AC") ||
-            !profile.file_name().is_some_and(|p|p.eq_ignore_ascii_case(&name)) {
-            return Err(invalid());
-        }
-        let temp=ac.join("Temp");
-        for path in [profile, &ac, &temp] {
-            let meta=fs::symlink_metadata(path)?;
-            if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(invalid());
-            }
-        }
-        // SetSecurityInfo needs to read the current ACL as well as write
-        // the protected DACL. Never change ownership or enable privileges.
-        let dir=stage("open package temp", fs::File::options()
-            .access_mode(WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&temp))?;
-        if dir.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            || fs::read_dir(&temp)?.next().is_some() {
-            return Err(invalid());
-        }
-        let desc=self.directory_security(false)?;
-        // SAFETY: the handle and descriptor remain valid until the ACL is set.
-        unsafe {
-            let (mut present,mut defaulted,mut acl)=(0,0,null_mut());
-            check(GetSecurityDescriptorDacl(desc.0,&mut present,&mut acl,&mut defaulted))?;
-            if present==0 || acl.is_null() {return Err(invalid())}
-            let code=SetSecurityInfo(dir.as_raw_handle(),SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,
-                null_mut(),null_mut(),acl,null());
-            if code!=ERROR_SUCCESS {
-                return stage("protect package temp", Err(io::Error::from_raw_os_error(code as i32)));
-            }
-        }
-        Ok(dir)
-    }
-}
 
 // The marker outlives a hard kill. Its exclusive handle prevents another
 // checker starting up at the same time from removing a live job.
@@ -294,6 +238,7 @@ fn cleanup_in(temp: &Path, bounded: bool) -> Result<usize> {
         }
         if name.starts_with(COMPILER) {
             // The kill may have occurred before profile creation or just after deletion.
+            package_temp::detach_abandoned(name)?;
             let hr=unsafe{DeleteAppContainerProfile(wide(name).as_ptr())};
             if hr<0 && !matches!(hr as u32,0x80070002|0x80070003|0x80070490) {
                 return Err(io::Error::other(format!("stale profile cleanup failed ({hr:#x})")));
@@ -360,6 +305,7 @@ enum Exit {
     Code(u32),
     Resource,
     Wall,
+    Cancelled,
 }
 
 fn job_port(job: HANDLE) -> Result<Handle> {
@@ -436,18 +382,19 @@ fn exhausted(job: HANDLE, port: HANDLE, cpu_ticks: i64, write_limit:u64, delay:u
     }
 }
 
-fn run_bounded(process:&Child, port:&Handle, cpu_ticks:i64, wall_ms:u64, scratch:&Path, write_limit:u64) -> Result<Exit> {
+fn run_bounded(process:&Child, port:&Handle, cpu_ticks:i64, budget:&Limits, scratch:&Path, write_limit:u64) -> Result<Exit> {
     let start=std::time::Instant::now();
-    let budget=std::time::Duration::from_millis(wall_ms);
+    let wall=std::time::Duration::from_millis(budget.wall_ms);
     loop {
-        let delay=budget.saturating_sub(start.elapsed()).as_millis().min(if write_limit < 8<<20 {4} else {25}) as u32;
+        if (budget.should_stop)() {return Ok(Exit::Cancelled)}
+        let delay=wall.saturating_sub(start.elapsed()).as_millis().min(if write_limit < 8<<20 {4} else {25}) as u32;
         if stage("job accounting",exhausted(process.1,port.0,cpu_ticks,write_limit,delay))?
             || stage("scratch accounting",oversized(scratch,write_limit))? {
             return Ok(Exit::Resource);
         }
         let status=unsafe {WaitForSingleObject(process.0, 0)};
         match status {
-            WAIT_TIMEOUT if start.elapsed() >= budget => return Ok(Exit::Wall),
+            WAIT_TIMEOUT if start.elapsed() >= wall => return Ok(Exit::Wall),
             WAIT_TIMEOUT => continue,
             WAIT_OBJECT_0 => {
                 let mut code=0;
@@ -496,7 +443,7 @@ fn probe_diagnostic(root:&Path) -> Option<String> {
     Some(id)
 }
 
-fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:bool)->Result<Exit>{
+fn launch(sid:&mut Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:bool)->Result<Exit>{
     let cpu_ticks=i64::try_from(budget.cpu_ms).ok()
         .and_then(|n|n.checked_mul(10_000)).filter(|&n|n>0)
         .ok_or_else(||io::Error::other("invalid CPU budget"))?;
@@ -511,9 +458,10 @@ fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:
     let alias = stage("verified compiler directory", budget.scratch_volume
         .map(|v| v.compiler_path(tmp, budget.scratch_mib)).transpose())?;
     let compiler_dir = alias.as_ref().map_or(tmp, |(path, _guard)| path.as_path());
-    let _profile_temp = if alias.is_some() {
-        Some(sid.restrict_package_temp()?)
-    } else { None };
+    if alias.is_some() {
+        // Use the volume GUID, independent of the compiler's DOS drive letter.
+        stage("redirect compiler temp",sid.redirect_temp(tmp))?;
+    }
     let cwd=wide(compiler_dir);
     let files = if alias.is_some() {
         // Resolve both I/O paths explicitly on the verified volume.
@@ -543,7 +491,7 @@ fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:
         limits.JobMemoryLimit=job_bytes;
         stage("job limits",check(SetInformationJobObject(job.0,JobObjectExtendedLimitInformation,
             std::ptr::from_ref(&limits).cast(),size_of_val(&limits) as u32)))?;
-        let caps=SECURITY_CAPABILITIES{AppContainerSid:sid.0,..Default::default()};
+        let caps=SECURITY_CAPABILITIES{AppContainerSid:sid.raw,..Default::default()};
         let capture=if diagnose {Some(stage("probe log", ProbeLog::new(root))?)}else{None};
         let mut attrs=stage("startup attributes",Attributes::new(if diagnose {3}else{2}))?;
         stage("compiler capabilities",attrs.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,&caps))?;
@@ -577,7 +525,7 @@ fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:
             stage("compiler directory recheck", volume.compiler_path(tmp, budget.scratch_mib))?;
         }
         if ResumeThread(thread.0)!=1 {return stage("compiler resume",Err(io::Error::last_os_error()))}
-        run_bounded(&process,&port,cpu_ticks,budget.wall_ms,tmp,write_limit)
+        run_bounded(&process,&port,cpu_ticks,budget,tmp,write_limit)
     }
 }
 
@@ -761,7 +709,10 @@ fn compile_inner(tools:&Tools,flags:&[String],source:&str,limits:&Limits,diagnos
     stage("resource directory",fs::create_dir(root.join("1033")))?;
     for (name,data) in tools {stage("compiler staging",fs::write(root.join(name),data))?;}
     stage("source staging",fs::write(work.join("candidate.cpp"),source))?;
-    let exit=launch(&sid,&root,&work,flags,limits,diagnose)?;
+    let exit=launch(&mut sid,&root,&work,flags,limits,diagnose);
+    // launch owns the child and the kill-on-close job. Both have closed.
+    stage("detach compiler temp",sid.detach_temp())?;
+    let exit=exit?;
     if diagnose && !matches!(exit,Exit::Code(0)) {
         if let Some(code)=probe_diagnostic(&root) {
             eprintln!("compiler probe diagnostic {code}");
@@ -773,6 +724,7 @@ fn compile_inner(tools:&Tools,flags:&[String],source:&str,limits:&Limits,diagnos
         Exit::Code(code) => Compile::Unexpected(code),
         Exit::Resource => Compile::Unsupported,
         Exit::Wall => Compile::Wall,
+        Exit::Cancelled => Compile::Cancelled,
     };
     // Surface cleanup failures on the normal path. Drop also covers early exits.
     if let (Some(mut dir), Some(marker)) = (work_guard.take(), external) {

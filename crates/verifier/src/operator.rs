@@ -71,7 +71,7 @@ impl Settings {
         Ok(s)
     }
     pub fn limits(&self)->sandbox::Limits {
-        sandbox::Limits{cpu_ms:self.cpu_ms,wall_ms:self.wall_ms,memory_mib:self.memory_mib,scratch_mib:self.scratch_mib,scratch_volume:self.pinned_volume}
+        sandbox::Limits{cpu_ms:self.cpu_ms,wall_ms:self.wall_ms,memory_mib:self.memory_mib,scratch_mib:self.scratch_mib,scratch_volume:self.pinned_volume,should_stop:stop}
     }
 
     pub fn busy(&self)->bool {

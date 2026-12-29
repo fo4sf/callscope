@@ -157,6 +157,7 @@ fn self_test(tools:&sandbox::Tools, policy:sandbox::Limits) -> Result<()> {
     let limits = sandbox::Limits {
         scratch_volume: policy.scratch_volume,
         scratch_mib: policy.scratch_mib,
+        should_stop: policy.should_stop,
         ..sandbox::Limits::default()
     };
     let flags = ["/O2".into(),"/GS-".into(),"/MD".into()];
@@ -203,6 +204,7 @@ fn outcome(b:&Bundle,j:&Job,settings:&operator::Settings) -> &'static str {
             Ok(Compile::Error(_)) if attempt==0 => return "compile_error",
             Ok(Compile::Error(_) | Compile::Unsupported) => return "unsupported",
             Ok(Compile::Wall) => return "handback",
+            Ok(Compile::Cancelled) => return "paused",
             Ok(Compile::Unexpected(code)) => {
                 eprintln!("unexpected compiler exit {code:#x}, repeating preflight");
                 return if self_test(&b.tools,settings.limits()).is_ok() {"unsupported"} else {"worker_error"};
