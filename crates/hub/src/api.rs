@@ -1,5 +1,5 @@
 //! Authenticated mutations only. Visitor and member responses are never cacheable.
-use crate::{accounts, db, jobs, oauth, quota, slots::{Busy, Permit, Slots}, store};
+use crate::{accounts, db, jobs, join, oauth, quota, slots::{Busy, Permit, Slots}, store};
 use axum::{
     body::{Bytes, to_bytes},
     extract::{Path, Request, State},
@@ -23,6 +23,7 @@ struct Server {
     db: Mutex<Connection>,
     oauth: oauth::Devices,
     signins: Arc<Slots>,
+    joins: Option<Arc<Slots>>,
     capacity: Arc<Semaphore>,
     auth_db: Mutex<Connection>,
     lookups: Arc<Semaphore>,
@@ -36,11 +37,16 @@ struct Server {
 }
 type Shared = Arc<Server>;
 
-pub fn app(db: Connection, auth_db: Connection, oauth: oauth::Devices, project: String, host: String, origin: String, lease: i64) -> Router {
+/// How this board is served. `open` lets visitors join with their GitHub account.
+pub struct Site { pub project: String, pub host: String, pub origin: String, pub lease: i64, pub open: bool }
+
+pub fn app(db: Connection, auth_db: Connection, oauth: oauth::Devices, site: Site) -> Router {
+    let Site { project, host, origin, lease, open } = site;
     let state = Arc::new(Server {
         db: Mutex::new(db),
         oauth,
         signins: Slots::new(4, 1),
+        joins: open.then(||Slots::new(4, 1)),
         auth_db: Mutex::new(auth_db),
         lookups: Arc::new(Semaphore::new(4)),
         uploads: Slots::new(8, 2),
@@ -55,6 +61,11 @@ pub fn app(db: Connection, auth_db: Connection, oauth: oauth::Devices, project: 
         .route("/work/",get(||async { Html(include_str!("../web/index.html")) }))
         .route("/work/app.js",get(||async {
             ([(header::CONTENT_TYPE,"text/javascript; charset=utf-8")],include_str!("../web/app.js"))
+        }))
+        .route("/work/agent.txt",get(|State(state):State<Shared>| async move {
+            if state.joins.is_none() {return StatusCode::NOT_FOUND.into_response();}
+            ([(header::CONTENT_TYPE,"text/plain; charset=utf-8")],
+             include_str!("../web/agent.txt").replace("{BASE}",&format!("{}/work/api/",state.origin))).into_response()
         }))
         .route("/work/style.css",get(||async {
             ([(header::CONTENT_TYPE,"text/css; charset=utf-8")],include_str!("../web/style.css"))
@@ -194,6 +205,7 @@ async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Byt
             return Ok(result);
         }
         let mut value = store::board(&mut db,me.is_some(),now)?;
+        if state.joins.is_some() {value["join"]=json!(true);}
         let Some(viewer)=me else {return Ok(Json(value));};
         let profile=accounts::profile(&db,&viewer.id)?;
         let review=viewer.role!="agent" && !profile.is_null();
@@ -206,19 +218,31 @@ async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Byt
             let rows=select.query_map([&viewer.id],|r|r.get::<_,String>(0)).map_err(|_|DATABASE)?;
             rows.collect::<rusqlite::Result<std::collections::HashSet<_>>>().map_err(|_|DATABASE)?
         } else {std::collections::HashSet::new()};
+        let agents=join::agents(&db,&viewer.id,now).map_err(|_|DATABASE)?;
+        let mut account:std::collections::HashSet<String>=agents.as_array().into_iter().flatten()
+            .filter_map(|a|a["id"].as_str().map(str::to_owned)).collect();
+        account.insert(viewer.id.clone());
+        let briefed=db.prepare("SELECT task FROM hub_briefs").map_err(|_|DATABASE)?
+            .query_map([],|r|r.get::<_,String>(0)).map_err(|_|DATABASE)?
+            .collect::<rusqlite::Result<std::collections::HashSet<_>>>().map_err(|_|DATABASE)?;
         for row in value["tasks"].as_array_mut().ok_or(DATABASE)? {
             let author=row["owner"].as_str();
             let allowed=author.is_some_and(|id|independent.contains(id));
-            if !review && author!=Some(&viewer.id) {
+            let yours=author.is_some_and(|id|account.contains(id));
+            let brief=(yours || review && author.is_some()) && row["id"].as_str().is_some_and(|id|briefed.contains(id));
+            if !review && !yours {
                 for key in ["reference","source_sha256","verification","model"] {
                     row[key]=Value::Null;
                 }
             }
             if review {row["independent"]=json!(allowed);}
+            row["yours"]=json!(yours);
+            row["brief"]=json!(brief);
         }
         let (held,limit)=quota::claims(&db,&viewer.id,now).map_err(|_|DATABASE)?;
         value["claims"]=json!({"held":held,"limit":limit});
         value["account"]=profile;
+        value["agents"]=agents;
         value["returns"]=store::returns(&db,&viewer.id,review,None)?;
         value["project"] = json!(state.project);
         value["now"] = json!(now);
@@ -247,6 +271,7 @@ async fn board(State(state):State<Shared>, headers:HeaderMap) -> Output {
 }
 
 async fn change(State(state):State<Shared>, Path(op):Path<String>, request:Request) -> Output {
+    if matches!(op.as_str(),"join-start"|"join-poll") {return enter(state,&op,request).await;}
     let headers=request.headers();
     let hash = auth(headers)?.ok_or(LOGIN)?;
     let owner=preflight(state.clone(),hash,verification_action(&op)).await?;
@@ -256,7 +281,7 @@ async fn change(State(state):State<Shared>, Path(op):Path<String>, request:Reque
         return Err(Failure(StatusCode::UNSUPPORTED_MEDIA_TYPE,"Send application/json."));
     }
     let limit=match op.as_str() {
-        "import"|"submit" => 2*1024*1024,
+        "import"|"submit"|"briefs" => 2*1024*1024,
         "return" => 16*1024,
         "verify-next" => 128*1024,
         _ => 1024,
@@ -312,6 +337,16 @@ struct Feedback { id:String, token:i64, reason:String }
 #[serde(deny_unknown_fields)]
 struct Submission { id:String, token:i64, reference:String, source:Option<String>, model:String }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JoinPoll { flow:String, name:Option<String>, #[serde(default)] browser:bool, visible:Option<bool> }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Brief { id:String, brief:String, starter:String }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Briefs { briefs:Vec<Brief> }
+
 fn parse<T:DeserializeOwned>(body:&[u8]) -> Result<T,Failure> {
     if body.iter().find(|b| !b.is_ascii_whitespace())!=Some(&b'{') {return Err(INVALID);}
     serde_json::from_slice(body).map_err(|_|INVALID)
@@ -339,6 +374,46 @@ async fn signin(state:Shared, hash:[u8;32], op:&str, body:&[u8], permit:Arc<Perm
         tx.commit().map_err(|_|DATABASE)?;
         state.generation.fetch_add(1,Ordering::Release);
         Ok(Json(json!({"pending":false,"login":login,"visible":poll.visible})))
+    }).await.map_err(|_|DATABASE)?
+}
+
+// The only mutations open to visitors. GitHub proves the account. Until then the
+// random flow value is the sole credential, and nothing is written.
+async fn enter(state:Shared, op:&str, request:Request) -> Output {
+    let slots=state.joins.clone().ok_or(Failure(StatusCode::NOT_FOUND,"This board needs an invitation."))?;
+    if auth(request.headers())?.is_some() {return Err(Failure(StatusCode::BAD_REQUEST,"You already have a key."));}
+    let json=request.headers().get(header::CONTENT_TYPE).and_then(|v|v.to_str().ok())
+        .and_then(|v|v.split(';').next()).is_some_and(|v|v.trim().eq_ignore_ascii_case("application/json"));
+    if !json {return Err(Failure(StatusCode::UNSUPPORTED_MEDIA_TYPE,"Send application/json."));}
+    let permit=slots.acquire(None)?;
+    let body=timeout(Duration::from_secs(5),to_bytes(request.into_body(),1024)).await
+        .map_err(|_|Failure(StatusCode::REQUEST_TIMEOUT,"Upload timed out."))?.map_err(|_|INVALID)?;
+    let failed=|message|Failure(StatusCode::BAD_REQUEST,message);
+    if op=="join-start" {
+        parse::<Empty>(&body)?;
+        let nonce=db::new_key().map_err(|_|DATABASE)?[4..52].to_owned();
+        let mut reply=state.oauth.start(&format!("join:{nonce}"),&permit).await.map_err(failed)?;
+        reply["flow"]=json!(format!("{nonce}{}",reply["flow"].as_str().ok_or(DATABASE)?));
+        return Ok(Json(reply));
+    }
+    let poll:JoinPoll=parse(&body)?;
+    if poll.flow.len()!=96 || !poll.flow.bytes().all(|b|b.is_ascii_hexdigit()) {return Err(INVALID);}
+    // Refuse a bad name before spending the one-time approval on it.
+    if poll.name.as_deref().is_some_and(|n|!db::agent_id(n) || n.len()>24 || n=="web") {
+        return Err(failed("Use an agent name of 1-24 lowercase letters, digits, - or _."));
+    }
+    let (nonce,flow)=poll.flow.split_at(48);
+    let Some((id,login))=state.oauth.poll(&format!("join:{nonce}"),flow,&permit).await.map_err(failed)? else {
+        return Ok(Json(json!({"pending":true})));
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit=permit;
+        let mut db=state.db.lock().map_err(|_|DATABASE)?;
+        let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_|DATABASE)?;
+        let (member,key)=join::redeem(&tx,poll.name.as_deref(),poll.browser,id,&login,poll.visible,clock()?)?;
+        tx.commit().map_err(|_|DATABASE)?;
+        state.generation.fetch_add(1,Ordering::Release);
+        Ok(Json(json!({"pending":false,"id":member,"key":key,"login":login})))
     }).await.map_err(|_|DATABASE)?
 }
 
@@ -400,6 +475,25 @@ fn apply(db:&mut Connection, me:db::Member, now:i64, lease:i64, op:&str, body:&[
         "source" => {
             let input:Lease = parse(body)?;
             return Ok(Json(store::source(db,&me.id,review,&input.id,input.token)?));
+        }
+        "brief" => {
+            let input:Lease=parse(body)?;
+            return Ok(Json(join::brief(db,&me.id,review,&input.id,input.token,now)?));
+        }
+        "briefs" => {
+            if me.role!="admin" {return Err(DENIED);}
+            let rows:Vec<_>=parse::<Briefs>(body)?.briefs.into_iter().map(|b|(b.id,b.brief,b.starter)).collect();
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_|DATABASE)?;
+            let saved=join::set_briefs(&tx,&rows)?;
+            tx.commit().map_err(|_|DATABASE)?;
+            return Ok(Json(json!({"saved":saved})));
+        }
+        "remove-agent" => {
+            let target:Id=parse(body)?;
+            let tx=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_|DATABASE)?;
+            join::remove(&tx,&me.id,&target.id,now)?;
+            tx.commit().map_err(|_|DATABASE)?;
+            return Ok(Json(json!({"removed":target.id})));
         }
         "return-history" => {
             let input:Lease=parse(body)?;

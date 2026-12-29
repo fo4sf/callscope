@@ -111,6 +111,8 @@ impl Devices {
         let interval=Duration::from_secs(c.interval);
         let mut flows=self.flows.lock().map_err(|_|ERROR)?;
         flows.retain(|_,v|v.expires>now);
+        // Visitors joining without a key cannot crowd out members linking an account.
+        if identity.starts_with("join:") && flows.keys().filter(|k|k.starts_with("join:")).count()>=192 {return Err(BUSY)}
         if flows.len()>=256 && !flows.contains_key(identity){return Err(BUSY)}
         flows.insert(identity.to_owned(),Pending{flow:flow.clone(),code:c.device_code,
             expires:now+Duration::from_secs(c.expires_in),next:now+interval,interval});

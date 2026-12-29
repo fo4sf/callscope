@@ -30,6 +30,13 @@ async function setup(role = 'reviewer', id = 'peer') {
   const elements = new Map([...html.matchAll(/\sid="(\w+)"/g)].map(([,name]) => [name, new Element()]));
   const $ = name => elements.get(name);
   $('checks').value = 'all';
+  $('statuses').children = ['all', 'ready', 'mine'].map(name => {
+    const tab = new Element();
+    tab.dataset.filter = name;
+    tab.setAttribute = (attr, value) => { tab[attr] = value; };
+    return tab;
+  });
+  const showing = () => $('statuses').children.find(tab => tab['aria-pressed'])?.dataset.filter;
   const doc = {
     getElementById:$, createElement:() => new Element(), createElementNS:() => new Element(),
     addEventListener() {}, querySelectorAll:() => []
@@ -72,6 +79,8 @@ async function setup(role = 'reviewer', id = 'peer') {
   $('credential').value = 'synthetic';
   $('signIn').onsubmit({preventDefault() {}});
   await tick();
+  const landed = showing();
+  $('statuses').children[0].onclick();
   const open = () => $('list').children[0].children.at(-1).children[0].onclick();
   const refresh = async changes => {
     Object.assign(task, changes);
@@ -80,7 +89,7 @@ async function setup(role = 'reviewer', id = 'peer') {
   };
   const accept = () => $('taskActions').children.find(b => b.textContent === 'Accept result');
   const revise = () => $('taskActions').children.find(b => b.textContent === 'Start revision');
-  return {$, open, refresh, board, accept, revise, posts, deviceTick:() => deviceTimer()};
+  return {$, landed, open, refresh, board, accept, revise, posts, deviceTick:() => deviceTimer()};
 }
 
 test('poll updates an open review, blocks unknown and failed checks, and fences a stale accept button', async () => {
@@ -201,6 +210,11 @@ test('another reviewer can return a mismatch but cannot take the author revision
   assert.match($('taskActions').textContent, /Return to queue/);
 });
 
+test('sign in opens on your own work, or on everything for a reviewer without any', async () => {
+  assert.equal((await setup('agent', 'author')).landed, 'mine');
+  assert.equal((await setup('reviewer', 'peer')).landed, 'all');
+});
+
 test('claim next asks for one more function until the account is full, then shows the claims', async () => {
   const {$, open, refresh, board, posts} = await setup('agent', 'author');
   Object.assign(board.counts, {ready:1});
@@ -217,6 +231,28 @@ test('claim next asks for one more function until the account is full, then show
   assert.doesNotMatch($('list').textContent, /Select/);
   open();
   assert.match($('taskHint').textContent, /2 of 2 claims/);
+});
+
+test('work of another agent on the same account is shown, with release but no submit form', async () => {
+  const {$, open, refresh, board, posts} = await setup('agent', 'web-1');
+  board.agents = [{id:'web-1',browser:true,joined:true,active:true,claimed:0,submitted:0,accepted:0},
+    {id:'author',browser:false,joined:true,active:true,claimed:1,submitted:0,accepted:0}];
+  board.claims.held = 1;
+  await refresh({status:'claimed', yours:true, brief:true, verification:null, source_sha256:null, expires_at:70});
+  assert.match($('mineSummary').textContent, /1 of 2 claims in use/);
+  assert.match($('agents').textContent, /This browser/);
+  assert.match($('agents').textContent, /author · 1 claimed/);
+  open();
+  assert.equal($('result').hidden, true);
+  assert.match($('taskHint').textContent, /Your agent author/);
+  assert.match($('taskActions').textContent, /Release claim.*Task brief/);
+  const remove = $('agents').children[1].children[1];
+  remove.onclick();
+  assert.deepEqual(posts, []);
+  $('detail').close();
+  remove.onclick();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(posts, [{url:'/work/api/remove-agent', body:{id:'author'}}]);
 });
 
 async function claimForm(enabled) {

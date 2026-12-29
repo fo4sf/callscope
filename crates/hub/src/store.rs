@@ -103,6 +103,7 @@ pub fn init(db: &Connection) -> Result<(), Error> {
     jobs::init(db)?;
     crate::quota::init(db)?;
     crate::accounts::init(db)?;
+    crate::join::init(db)?;
     Ok(())
 }
 
@@ -387,7 +388,8 @@ pub fn source(
     let (body, digest): (String, String) = db
         .query_row(
             "SELECT body,sha256 FROM hub_sources
-             WHERE task=?1 AND token=?2 AND (author=?3 OR ?4)",
+             WHERE task=?1 AND token=?2 AND (?4 OR author=?3 OR author IN (SELECT member FROM hub_accounts
+             WHERE github_id=(SELECT github_id FROM hub_accounts WHERE member=?3)))",
             params![id, token, actor.to_ascii_lowercase(), can_review],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -404,7 +406,8 @@ pub fn returns(db:&Connection, actor:&str, review:bool, request:Option<(&str,i64
     let (id,token)=request.unzip();
     let mut stmt = db.prepare(
         "SELECT task,token,author,reviewer,at,reason FROM hub_returns
-         WHERE (author=?1 OR ?2) AND (?3 IS NULL OR (task=?3 AND token=?4))
+         WHERE (?2 OR author=?1 OR author IN (SELECT member FROM hub_accounts
+         WHERE github_id=(SELECT github_id FROM hub_accounts WHERE member=?1))) AND (?3 IS NULL OR (task=?3 AND token=?4))
          ORDER BY at DESC,token DESC LIMIT 20")?;
     let rows=stmt.query_map(params![actor,review,id,token],|r|Ok(json!({
         "id":r.get::<_,String>(0)?, "token":r.get::<_,i64>(1)?,
@@ -449,7 +452,7 @@ pub fn act(
             let mut prior = task(&tx, id)?;
             if prior.token != token
                 || prior.status != "submitted"
-                || prior.owner.as_deref() != Some(actor.as_str())
+                || !crate::accounts::same(&tx, &actor, prior.owner.as_deref().unwrap_or_default())?
                 || !matches!(prior.verification.as_deref(), Some("mismatch" | "compile_error" | "unsupported"))
                 || !jobs::enabled(&tx)?
             {
@@ -483,7 +486,9 @@ pub fn act(
                 if t.status != "submitted" {
                     return Err(Error::Conflict("submission required"));
                 }
-            } else if !mine || t.status != "claimed" || t.expires_at.is_none_or(|when| when <= now) {
+            } else if !(mine || matches!(action, Renew(..) | Release(..))
+                && crate::accounts::same(&tx, &actor, t.owner.as_deref().unwrap_or_default())?)
+                || t.status != "claimed" || t.expires_at.is_none_or(|when| when <= now) {
                 return Err(Error::Conflict("live claim required"));
             }
             let kind = match action {
@@ -548,6 +553,20 @@ pub fn act(
     };
     tx.commit()?;
     Ok(result.map(|t| json!(t)))
+}
+
+/// Free every live claim of a removed key. Submitted work stays.
+pub fn release_all(tx: &Connection, owner: &str, actor: &str, now: i64) -> Result<(), Error> {
+    expire(tx, now)?;
+    let held = tx.prepare("SELECT id FROM hub_tasks WHERE status='claimed' AND owner=?1")?
+        .query_map([owner], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in held {
+        let mut t = task(tx, &id)?;
+        let token = t.token;
+        t.clear();
+        save(tx, &t, "release", actor, now, token)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

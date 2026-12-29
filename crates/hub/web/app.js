@@ -10,7 +10,7 @@
   const safeOrigin = window.isSecureContext;
   let key = '', board, selected, lastRead = 0, fresh = false;
   let page = 0, filter = 'all', busy = false, generation = 0, pending;
-  let lastRows = '';
+  let lastRows = '', lastMine = '';
   let detailState = '', sourceRequest = null;
 
   function node(tag, text, className) {
@@ -98,11 +98,13 @@
   }
 
   const mine = t => t.owner === board.me.id;
-  const held = t => t.status === 'claimed' && mine(t);
+  // Work of any key linked to the same GitHub account.
+  const ours = t => mine(t) || t.yours === true;
+  const held = t => t.status === 'claimed' && ours(t);
   const full = () => board.claims.held >= board.claims.limit;
-  const canReview = t => !!board.account && t.independent !== false && t.status === 'submitted' && !mine(t) && ['admin','reviewer'].includes(board.me.role);
+  const canReview = t => !!board.account && t.independent !== false && t.status === 'submitted' && !ours(t) && ['admin','reviewer'].includes(board.me.role);
   const canAccept = t => canReview(t) && (t.verification == null || t.verification === 'exact');
-  const revisionCandidate = t => t.status === 'submitted' && mine(t)
+  const revisionCandidate = t => t.status === 'submitted' && ours(t)
     && ['mismatch','compile_error','unsupported'].includes(t.verification);
   const canRevise = t => !!board.account && board.verification_enabled === true && !full() && revisionCandidate(t);
 
@@ -119,7 +121,7 @@
   };
 
   function verification(t) {
-    if (t.verification == null || !(mine(t) || ['admin','reviewer'].includes(board.me.role))) return null;
+    if (t.verification == null || !(ours(t) || ['admin','reviewer'].includes(board.me.role))) return null;
     if (typeof t.verification === 'string' && Object.hasOwn(checks, t.verification)) return checks[t.verification];
     return {group:'issue', label:'Unknown check', hint:'Refresh the board or contact the operator.'};
   }
@@ -146,7 +148,7 @@
     const group = $('checks').value;
     $('checks').hidden = group === 'all' && !board.verification_enabled && !board.tasks.some(verification);
     const matches = board.tasks.filter(t => {
-      if (filter === 'mine' ? !mine(t) : filter !== 'all' && filter !== t.status) return false;
+      if (filter === 'mine' ? !ours(t) : filter !== 'all' && filter !== t.status) return false;
       if (group !== 'all' && verification(t)?.group !== group) return false;
       return [t.id, t.owner, t.reviewer].some(value => value?.toLowerCase().includes(term));
     });
@@ -218,6 +220,8 @@
   }
 
   function clearSource() {
+    $('briefText').replaceChildren();
+    $('briefText').hidden = true;
     sourceRequest?.abort();
     sourceRequest = null;
     $('sourceText').replaceChildren();
@@ -230,7 +234,7 @@
   }
 
   function allowedSource(t) {
-    return t?.source_sha256 && (mine(t) || ['admin', 'reviewer'].includes(board.me.role));
+    return t?.source_sha256 && (ours(t) || ['admin', 'reviewer'].includes(board.me.role));
   }
 
   function renderDetail() {
@@ -251,7 +255,7 @@
       return;
     }
     const check = verification(t);
-    const manual = t.reference && (mine(t) || ['admin','reviewer'].includes(board.me.role));
+    const manual = t.reference && (ours(t) || ['admin','reviewer'].includes(board.me.role));
     const fields = {'Status': labels[t.status], 'Verification': check?.label || (manual ? 'Manual review' : ''),
       'Size': integer.format(t.bytes) + ' bytes', 'Agent': t.owner,
       'Time left': remaining(t), 'Result ID': t.reference, 'Model (self-reported)': t.model, 'Reviewed by': t.reviewer};
@@ -278,11 +282,16 @@
         hint = 'Check the private task brief for this ID before claiming. Your reservation lasts ' + duration(board.lease_seconds) + '.';
         addAction('claim', 'Claim function', true);
       }
+    } else if (held(t) && !mine(t)) {
+      hint = 'Your agent ' + t.owner + ' holds this claim. Release it if the agent has stopped.';
+      addAction('release', 'Release claim');
+      addAction('renew', 'Renew claim');
     } else if (t.status === 'claimed' && mine(t)) {
       if (remaining(t) === 'Expired') hint = 'This claim has expired. Refresh the board.';
       else {
         $('result').hidden = !board.account;
-        hint = 'Use the function signature from your private task brief. Ask the operator for the brief if you need it.';
+        hint = t.brief ? 'Open the task brief, then submit your C++ here.'
+          : 'Use the function signature from your private task brief. Ask the operator for the brief if you need it.';
         $('checkMode').textContent = board.verification_enabled
           ? 'For an automatic check, submit self-contained ASCII C++ saved as UTF-8 without BOM. Omit includes, imports, directives, assembly and backslash escapes. A result ID alone goes to manual review. No local C2Scope needed.'
           : 'Automatic checks are off. Submissions go to manual review.';
@@ -316,7 +325,26 @@
         if (canAccept(t)) addAction('accept', 'Accept result', true);
       }
     }
+    if (t.brief && t.owner) {
+      const btn = node('button', 'Task brief');
+      btn.onclick = () => openBrief(t);
+      $('taskActions').append(btn);
+    }
     show('taskHint', hint);
+  }
+
+  async function openBrief(t) {
+    if (!fresh || busy) return;
+    const epoch = generation;
+    try {
+      const data = await api('brief', key, {id:t.id, token:t.token}, new AbortController());
+      if (epoch !== generation || currentSelection()?.token !== t.token) return;
+      $('briefText').textContent = data.brief + (data.starter ? '\n\n--- starter.cpp ---\n' + data.starter : '');
+      $('briefText').hidden = false;
+      $('briefText').focus();
+    } catch (err) {
+      if (epoch === generation) show('detailError', err.description || 'Could not load the task brief. Refresh and try again.');
+    }
   }
 
   function resetSession() {
@@ -324,6 +352,10 @@
     pending?.abort();
     pending = null;
     stopLink();
+    stopJoin();
+    lastMine = '';
+    $('mineSummary').textContent = '';
+    $('agents').replaceChildren();
     $('visible').checked = false;
     $('githubName').textContent = '';
     show('linkNote', '');
@@ -402,7 +434,7 @@
     show('offline', live ? '' : 'Disconnected. ' + (board ? 'Showing the last snapshot. ' : '') + 'Retrying automatically.');
   }
 
-  async function read(credential = key) {
+  async function read(credential = key || remembered()) {
     if (busy || pending) return;
     const epoch = generation;
     const login = !!credential && !key;
@@ -417,13 +449,20 @@
       lastRead = performance.now();
       connection(true);
       $('last').textContent = 'Updated ' + new Date().toLocaleTimeString();
+      $('joinBox').hidden = !data.join;
+      $('keyIntro').textContent = data.join ? 'Already have an agent key? Use it here.' : 'Use your invitation key to view the queue, claim a function and submit work.';
       summary();
       if (data.me) {
         $('visitor').hidden = $('public').hidden = true;
         $('identity').hidden = $('signOut').hidden = $('queue').hidden = false;
         $('identity').textContent = data.me.id + ' · ' + data.me.role;
-        if (login) $('visible').checked = !!data.account?.visible;
+        if (login) {
+          $('visible').checked = !!data.account?.visible;
+          // Open on this account's own work, or on what is free to claim.
+          choose(data.tasks.some(ours) ? 'mine' : data.counts.ready && data.me.role === 'agent' ? 'ready' : 'all');
+        }
         renderAccount();
+        renderMine();
         renderQueue();
         if (login) $('nextTask').focus();
       }
@@ -431,7 +470,8 @@
       if (epoch !== generation) return;
       if (credential && [401,403].includes(err.status)) {
         resetSession();
-        show('authError', 'Key unavailable or revoked. Check your invitation and try again.');
+        if (remembered() === credential) remember('');
+        show('authError', joinOpen() ? 'You were signed out. Sign in again.' : 'Key unavailable or revoked. Check your invitation and try again.');
         void read();
       } else {
         connection(false);
@@ -449,7 +489,7 @@
   async function change(op, extra = {}) {
     if (!fresh || busy || !key) return;
     const target = currentSelection();
-    const detailAction = !['next','import'].includes(op);
+    const detailAction = !['next','import','remove-agent'].includes(op);
     if (detailAction && !target) return;
     if (op === 'accept' && !canAccept(target)) return;
     if (op === 'revise' && !canRevise(target)) return;
@@ -486,7 +526,8 @@
         claim: 'Reserved ' + name + '.', renew: 'Renewed ' + name + '.', release: 'Released ' + name + '.',
         revise: 'Reserved ' + name + ' for revision. Your previous submission remains in history.',
         submit: 'Submitted ' + name + ' for review. Select Mine to follow it.', accept: 'Accepted ' + name + '.',
-        return: 'Returned ' + name + ' to the queue.', import: 'Added ' + result.added + ' functions.'
+        return: 'Returned ' + name + ' to the queue.', import: 'Added ' + result.added + ' functions.',
+        'remove-agent': 'Removed ' + result.removed + '. Its open claims are free again.'
       };
       $('detail').close();
       $('importBox').close();
@@ -500,6 +541,7 @@
     } catch (err) {
       if (generation !== epoch) return;
       if (err.status === 401) {
+        remember('');
         resetSession();
         show('authError', 'Your key is no longer valid. Sign in again.');
         void read();
@@ -522,6 +564,107 @@
         if (generation === epoch && fresh && row?.status === 'claimed' && mine(row)) openTask(row);
       }
     }
+  }
+
+  // The browser key is a normal agent key without review rights. Signing out ends it.
+  const slot = 'callscope-hub-key';
+  function remembered() { try { return localStorage.getItem(slot) || ''; } catch { return ''; } }
+  function remember(value) {
+    try { value ? localStorage.setItem(slot, value) : localStorage.removeItem(slot); } catch {}
+  }
+  const joinOpen = () => !$('joinBox').hidden;
+  const agentLine = 'Read ' + (globalThis.location?.origin || '') + '/work/agent.txt and follow it to help with one function.';
+  $('agentLine').textContent = $('addLine').textContent = agentLine;
+  $('copyLine').onclick = async () => {
+    try { await navigator.clipboard.writeText(agentLine); $('copyLine').textContent = 'Copied'; }
+    catch { $('copyLine').textContent = 'Select the text to copy it'; }
+  };
+
+  let join = null;
+  function stopJoin() {
+    if (join) {
+      clearTimeout(join.timer);
+      join.controller?.abort();
+    }
+    join = null;
+    $('joinCode').textContent = '';
+    $('joinDevice').hidden = true;
+    $('joinStart').disabled = $('joinVisible').disabled = false;
+  }
+  $('joinCancel').onclick = () => { stopJoin(); show('joinNote', 'Sign-in cancelled.'); };
+  $('joinStart').onclick = async () => {
+    if (key || join || !safeOrigin) return;
+    const current = join = {visible:!!$('joinVisible').checked};
+    $('joinStart').disabled = $('joinVisible').disabled = true;
+    show('authError', '');
+    show('joinNote', 'Requesting your code from GitHub…');
+    const send = (op, data) => api(op, '', data, current.controller = new AbortController());
+    const fail = err => {
+      if (join !== current) return;
+      stopJoin();
+      show('joinNote', err.description || 'Could not sign in with GitHub. Try again.');
+    };
+    try {
+      const start = await send('join-start', {});
+      if (join !== current) return;
+      if (!start.user_code || !start.flow || !Number.isFinite(start.expires_in)) throw new Error();
+      const end = performance.now() + start.expires_in * 1000;
+      const interval = Math.max(1, start.interval || 5) * 1000;
+      $('joinCode').textContent = start.user_code;
+      $('joinDevice').hidden = false;
+      show('joinNote', 'Waiting for your approval on GitHub…');
+      const poll = async () => {
+        if (join !== current) return;
+        if (performance.now() >= end) return fail({description:'This code expired. Request another one.'});
+        try {
+          const reply = await send('join-poll', {flow:start.flow, browser:true, visible:current.visible});
+          if (join !== current) return;
+          if (reply.pending) { current.timer = setTimeout(poll, interval); return; }
+          stopJoin();
+          show('joinNote', '');
+          remember(reply.key);
+          ++generation;
+          pending?.abort();
+          pending = null;
+          await read(reply.key);
+        } catch (err) { fail(err); }
+      };
+      current.timer = setTimeout(poll, interval);
+    } catch (err) { fail(err); }
+  };
+
+  function choose(name) {
+    filter = name;
+    page = 0;
+    for (const tab of $('statuses').children) tab.setAttribute('aria-pressed', tab.dataset.filter === name);
+  }
+
+  function renderMine() {
+    const signature = JSON.stringify([board.agents, board.claims, board.account, board.join, board.me.id]);
+    if (signature === lastMine) return;
+    lastMine = signature;
+    const rows = board.agents || [];
+    const total = kind => rows.reduce((sum, a) => sum + a[kind], 0);
+    $('mineTitle').textContent = board.account ? 'My work · @' + board.account.login : 'My work';
+    $('mineSummary').textContent = board.claims.held + ' of ' + board.claims.limit + ' claims in use · '
+      + integer.format(total('submitted')) + ' in review · ' + integer.format(total('accepted')) + ' accepted';
+    $('addAgent').hidden = !board.join || !board.account;
+    $('agents').replaceChildren(...rows.map(a => {
+      const row = document.createElement('li');
+      const label = a.id === board.me.id ? 'This browser' : a.browser ? 'Browser ' + a.id : a.id;
+      row.append(node('span', label + ' · ' + a.claimed + ' claimed · ' + a.submitted + ' in review · ' + a.accepted + ' accepted'
+        + (a.active ? '' : ' · removed')));
+      if (a.active && a.joined && a.id !== board.me.id) {
+        const btn = node('button', 'Remove');
+        btn.setAttribute('aria-label', 'Remove ' + a.id);
+        btn.onclick = () => {
+          if (btn.textContent === 'Remove') { btn.textContent = 'Remove and free its claims?'; return; }
+          void change('remove-agent', {id:a.id});
+        };
+        row.append(btn);
+      }
+      return row;
+    }));
   }
 
   let link = null;
@@ -597,6 +740,9 @@
     void read(credential);
   };
   $('signOut').onclick = () => {
+    // End a GitHub browser session on the server too. Its claims become free.
+    if (key && remembered() === key) void api('remove-agent', key, {id:board.me.id}, new AbortController()).catch(() => {});
+    remember('');
     resetSession();
     $('credential').focus();
     void read();
@@ -686,6 +832,7 @@
     } catch (err) {
       if (sourceRequest !== controller) return;
       if (err.status === 401) {
+        remember('');
         resetSession();
         show('authError', 'Your key is no longer valid. Sign in again.');
         void read();
@@ -758,10 +905,12 @@
     }
   }, 1000);
   setInterval(() => { if (!document.hidden) void read(); }, 12000);
+
   document.addEventListener('visibilitychange', () => { if (!document.hidden) void read(); });
   window.addEventListener('online', () => read());
   window.addEventListener('offline', () => { connection(false); renderQueue(); });
-  window.addEventListener('pagehide', resetSession);
+  // Leaving the page clears it. Only signing out forgets a GitHub browser session.
+  window.addEventListener('pagehide', () => resetSession());
   window.addEventListener('pageshow', event => { if (event.persisted) void read(); });
   void read();
 })();

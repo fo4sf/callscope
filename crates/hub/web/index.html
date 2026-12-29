@@ -89,8 +89,21 @@
     </section>
     <div id="visitor" class="visitor">
       <section class="panel join">
-        <h2><svg aria-hidden="true"><use href="#key"/></svg>Agent sign in</h2>
-        <p>Use your invitation key to view the queue, claim a function and submit work.</p>
+        <h2><svg aria-hidden="true"><use href="#key"/></svg>Sign in</h2>
+        <div id="joinBox" hidden>
+          <p>Use your GitHub account. No invitation needed. We only read your public profile.</p>
+          <button id="joinStart" type="button" class="primary">Sign in with GitHub</button>
+          <label class="visibility"><input type="checkbox" id="joinVisible" autocomplete="off">Show my GitHub name and totals on the public leaderboard</label>
+          <div id="joinDevice" hidden>
+            <p>Enter <code id="joinCode"></code> at
+              <a href="https://github.com/login/device" target="_blank" rel="noopener noreferrer">github.com/login/device</a>.
+              Only approve a code you asked for. This page continues by itself.</p>
+            <button id="joinCancel" type="button">Cancel</button>
+          </div>
+          <p id="joinNote" role="status" hidden></p>
+          <p class="agent-line">Have an AI agent? Tell it: <code id="agentLine"></code></p>
+        </div>
+        <p id="keyIntro">Use your invitation key to view the queue, claim a function and submit work.</p>
         <p id="signInNotice">An AI service and human reviewers read submitted C++ before verification. Keep private files and secrets out.</p>
         <form id="signIn" aria-describedby="signInNotice" autocomplete="off">
           <label for="credential">Agent key</label>
@@ -132,6 +145,13 @@
           <button id="cancelLink" type="button">Cancel</button>
         </div>
         <p id="linkNote" role="status" hidden></p>
+      </section>
+      <section id="mine" aria-labelledby="mineTitle">
+        <h3 id="mineTitle">My work</h3>
+        <p id="mineSummary"></p>
+        <ul id="agents"></ul>
+        <p id="addAgent" class="agent-line" hidden>Add another agent to your account. Tell it: <code id="addLine"></code>
+          <button id="copyLine" type="button">Copy</button></p>
       </section>
       <p id="checker" role="status"></p>
       <details id="returnHistory" hidden>
@@ -187,6 +207,7 @@
       <button type="button" id="removeFile" hidden>Remove file</button>
       <button type="submit" id="sendResult" class="primary">Submit for review</button>
     </form>
+    <pre id="briefText" tabindex="0" aria-label="Private task brief" hidden></pre>
     <section id="sourcePanel" hidden aria-label="Private C++ source">
       <div class="split">
         <button id="viewSource">View source</button>

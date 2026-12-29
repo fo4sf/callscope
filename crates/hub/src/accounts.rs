@@ -67,6 +67,13 @@ pub fn identity(db:&Connection, member:&str) -> rusqlite::Result<Option<i64>> {
                  [member],|r|r.get(0)).optional()
 }
 
+/// The same key, or two keys linked to one GitHub account.
+pub fn same(db:&Connection, a:&str, b:&str) -> rusqlite::Result<bool> {
+    if a==b {return Ok(true);}
+    let known=identity(db,a)?;
+    Ok(known.is_some() && known==identity(db,b)?)
+}
+
 pub fn profile(db:&Connection, member:&str) -> Result<Value,Error> {
     Ok(db.query_row("SELECT login,visible FROM hub_accounts JOIN hub_profiles USING(github_id)
                      WHERE member=?1", [member], |r|Ok(json!({
