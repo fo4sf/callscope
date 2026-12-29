@@ -18,27 +18,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  resolve:
+    name: Pin the existing release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      commit: ${{ steps.pin.outputs.commit }}
+    steps:
+      - name: Validate tag name
+        id: meta
+        env:
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]] || exit 1
+          git check-ref-format "refs/tags/$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+      - name: Pin both builds to the same commit
+        id: pin
+        run: |
+          commit=$(git rev-parse HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_SHA" != "$commit" ]]; then
+            echo "Tag changed after the push" >&2
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   build-windows:
+    needs: resolve
     name: Build & verify Windows x86_64 release binary
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-
-      - name: Resolve release tag
-        id: meta
-        shell: pwsh
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          $tag = if ($env:EVENT_NAME -eq "workflow_dispatch") { $env:INPUT_TAG } else { $env:REF_NAME }
-          if ($tag -notmatch '^v[0-9A-Za-z._-]+$') { throw "Invalid release tag: $tag" }
-          "tag=$tag" >> $env:GITHUB_OUTPUT
+          ref: ${{ needs.resolve.outputs.commit }}
 
       - name: Setup Python 3.12
         uses: actions/setup-python@v5
@@ -69,7 +85,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked --workspace --lib --bins
           cargo test --locked -p decomp --test pool_mock
-          cargo test --locked -p callscope --test live_view_e2e
+          cargo test --locked -p callscope --test live_view_e2e --test map_batches
+          cargo test --locked -p db --test rollback_history --test reused_batch
+          cargo test --locked -p db --test map_sqlite wal_
           cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run Python companion script tests
@@ -82,7 +100,7 @@ jobs:
       - name: Test live-view behavior
         run: node --test scripts/test_live_view.cjs
 
-      - name: Build release binary (static CRT — no VCRUNTIME140.dll dependency)
+      - name: Build release binary (static CRT, no VCRUNTIME140.dll dependency)
         shell: pwsh
         env:
           RUSTFLAGS: -C target-feature=+crt-static
@@ -90,10 +108,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release --locked --target x86_64-pc-windows-msvc --bin callscope
 
-      - name: Smoke test, verify zero VCRUNTIME imports on BOTH executables & package Windows archive
+      - name: Smoke test, verify zero VCRUNTIME imports on BOTH executables
         shell: pwsh
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $exe = "target\x86_64-pc-windows-msvc\release\callscope.exe"
@@ -137,64 +153,33 @@ jobs:
           '
           python -c $check $exe $worker
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dir = "callscope-$($env:TAG)-x86_64-pc-windows-msvc"
-          New-Item -ItemType Directory -Force -Path "$dir\scripts" | Out-Null
-          New-Item -ItemType Directory -Force -Path "$dir\sleigh" | Out-Null
-          Copy-Item $exe "$dir\callscope.exe"
-          Copy-Item $worker "$dir\callscope-decomp.exe"
-          Copy-Item "target\worker-build\sleigh\*" "$dir\sleigh\" -Recurse -Force
-          Copy-Item README.md "$dir\README.md"
-          Copy-Item LICENSE "$dir\LICENSE"
-          Copy-Item scripts\callmap_sqlite.py "$dir\scripts\callmap_sqlite.py"
-          Compress-Archive -Path "$dir\*" -DestinationPath "$dir.zip" -Force
 
-      - name: Unpack the finished Windows archive and use it as a visitor would
+      - name: Verify the extracted Windows archive on a synthetic PE
         shell: pwsh
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $new = Join-Path $env:RUNNER_TEMP "unpacked"
-          Expand-Archive "callscope-$($env:TAG)-x86_64-pc-windows-msvc.zip" -DestinationPath $new
-          Set-Location $new
-          if ((.\callscope.exe --version) -ne "callscope $($env:TAG.TrimStart('v'))") { throw "The archive does not hold version $($env:TAG)" }
-          $r = (.\callscope.exe dump callscope-decomp.exe --all --limit 1 --mode both --json | Out-String | ConvertFrom-Json)
-          if ($r.summary.succeeded -ne 1) { throw "The unpacked archive cannot show a function as assembly and C" }
+          rustc --edition 2021 -C panic=abort -C opt-level=2 -C target-feature=+crt-static fixtures/src/archive_smoke.rs -o target/archive_smoke.dll
+          python -I -B scripts/test_release_archive_cases.py
+          python -I -B scripts/package_release.py --cli target/x86_64-pc-windows-msvc/release/callscope.exe --worker target/worker-build/Release/callscope-decomp.exe --sleigh target/worker-build/sleigh --fixture target/archive_smoke.dll --tag "$env:TAG"
 
       - name: Upload Windows release archive artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-windows
-          path: callscope-*-x86_64-pc-windows-msvc.zip
+          path: dist/callscope-*-x86_64-pc-windows-msvc.zip
           if-no-files-found: error
 
   build-linux:
+    needs: resolve
     name: Build & verify Linux x86_64 release binary
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
-
-      - name: Resolve release tag
-        id: meta
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$REF_NAME"
-          fi
-          case "$TAG" in
-            v*[!0-9A-Za-z._-]*|"" ) echo "Invalid release tag: $TAG" >&2; exit 1 ;;
-            v*) ;;
-            *) echo "Invalid release tag: $TAG" >&2; exit 1 ;;
-          esac
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          ref: ${{ needs.resolve.outputs.commit }}
 
       - name: Install clang, binutils, and cmake for fixtures and native decompiler worker
         run: |
@@ -220,8 +205,8 @@ jobs:
           CALLSCOPE_REQUIRE_NATIVE_DECOMP: "1"
         run: |
           python3 fixtures/build_fixtures.py
-          cargo test --workspace
-          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo clippy --locked --workspace --all-targets -- -D warnings
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
 
       - name: Test live-view behavior
@@ -230,82 +215,62 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --bin callscope
 
-      - name: Smoke test & package Linux archive
-        env:
-          TAG: ${{ steps.meta.outputs.tag }}
+      - name: Smoke test Linux binaries
         run: |
           ./target/release/callscope --version
           ./target/release/callscope info fixtures/build/fixture_v1.dll --json > /dev/null
           ./target/release/callscope dump fixtures/build/fixture_v1.dll entry_alpha --mode c --json > /dev/null
-          DIR="callscope-${TAG}-x86_64-unknown-linux-gnu"
-          mkdir -p "$DIR/scripts" "$DIR/sleigh"
-          cp target/release/callscope "$DIR/callscope"
-          cp target/worker-build/callscope-decomp "$DIR/callscope-decomp"
-          cp -a target/worker-build/sleigh/. "$DIR/sleigh/"
-          cp README.md LICENSE "$DIR/"
-          cp scripts/callmap_sqlite.py "$DIR/scripts/callmap_sqlite.py"
-          tar -czf "${DIR}.tar.gz" "$DIR"
 
-      - name: Unpack the finished Linux archive and use it as a visitor would
+      - name: Verify the extracted Linux archive on a synthetic PE
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
+          TAG: ${{ needs.resolve.outputs.tag }}
         run: |
-          DIR="callscope-${TAG}-x86_64-unknown-linux-gnu"
-          mkdir "$RUNNER_TEMP/unpacked"
-          tar -xzf "${DIR}.tar.gz" -C "$RUNNER_TEMP/unpacked"
-          cp fixtures/build/fixture_v1.dll "$RUNNER_TEMP/unpacked/$DIR/demo.dll"
-          cd "$RUNNER_TEMP/unpacked/$DIR"
-          test "$(./callscope --version)" = "callscope ${TAG#v}"
-          ./callscope dump demo.dll entry_alpha --mode both --json > out.json
-          python3 -c 'import json; assert json.load(open("out.json"))["summary"]["succeeded"] == 1'
+          python3 -I -B scripts/test_release_archive_cases.py
+          python3 -I -B scripts/package_release.py --cli target/release/callscope --worker target/worker-build/callscope-decomp --sleigh target/worker-build/sleigh --fixture fixtures/build/fixture_v1.dll --tag "$TAG"
 
       - name: Upload Linux release archive artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-linux
-          path: callscope-*-x86_64-unknown-linux-gnu.tar.gz
+          path: dist/callscope-*-x86_64-unknown-linux-gnu.tar.gz
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release with binaries & SHA-256 checksums
-    needs: [build-windows, build-linux]
+    needs: [resolve, build-windows, build-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      COMMIT: ${{ needs.resolve.outputs.commit }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          ref: refs/tags/${{ needs.resolve.outputs.tag }}
 
       - name: Download release archives
         uses: actions/download-artifact@v4
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Check and publish only the two archives and their checksums
         working-directory: dist
-        run: |
-          sha256sum callscope-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
-      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$REF_NAME"
-          fi
+          [[ "$(git rev-parse HEAD)" == "$COMMIT" ]] || exit 1
+          windows="callscope-$TAG-x86_64-pc-windows-msvc.zip"
+          linux="callscope-$TAG-x86_64-unknown-linux-gnu.tar.gz"
+          test -s "$windows"
+          test -s "$linux"
+          sha256sum "$windows" "$linux" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" "$windows" "$linux" SHA256SUMS.txt --clobber
           else
-            gh release create "$TAG" dist/* \
-              --title "callscope $TAG" \
-              --generate-notes
+            gh release create "$TAG" "$windows" "$linux" SHA256SUMS.txt \
+              --verify-tag --title "callscope $TAG" --generate-notes
           fi

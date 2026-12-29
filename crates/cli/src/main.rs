@@ -7,6 +7,7 @@ mod commands;
 mod format;
 mod launch;
 mod server;
+mod work;
 
 use std::env;
 use std::io::{self, Write as _};
@@ -100,6 +101,10 @@ fn run(from_explorer: bool) -> Result<ExitCode, CommandError> {
         CliAction::Version => {
             println!("callscope {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
+        }
+        CliAction::Work { global, args } => {
+            let guard = resolve_runtime_guard(&global).map_err(CommandError::Message)?;
+            work::run(&args, &guard)
         }
         CliAction::Run { global, command } => {
             let guard = resolve_runtime_guard(&global).map_err(CommandError::Message)?;

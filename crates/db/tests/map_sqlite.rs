@@ -173,8 +173,8 @@ fn wal_mode_precedence_notes_history_rollback_and_clean_room_export() {
             evidence_ref: "unit-test".to_string(),
             force: false,
         })
-        .expect("same name unchanged");
-    assert_eq!(same.action, "unchanged");
+        .expect("a new batch can reconfirm an existing name");
+    assert_eq!(same.action, "reconfirmed");
 
     // Same-tier different name refused without force, accepted with force.
     let conflict = db
@@ -462,6 +462,24 @@ fn fixture_reloc_carry_over_rules() {
     assert!(s3.skipped_low_score >= 3);
     assert_eq!(s3.carried_over, 0);
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_initialized_wal_does_not_wait_for_an_unrelated_writer() {
+    let dir = temp_dir("wal_open");
+    let path = dir.join("ready.map.sqlite3");
+    drop(MapDb::init(&path, Some("before")).expect("init"));
+    let mut writer = rusqlite::Connection::open(&path).unwrap();
+    let tx = writer.transaction().unwrap();
+    tx.execute("UPDATE map_meta SET value='pending' WHERE key='game_id'", [])
+        .unwrap();
+    let other = MapDb::open_or_create(&path).expect("open without requesting a write lock");
+    assert_eq!(other.meta().unwrap()["game_id"], "before");
+    tx.commit().unwrap();
+    assert_eq!(other.meta().unwrap()["game_id"], "pending");
+    drop(other);
+    drop(writer);
     let _ = fs::remove_dir_all(&dir);
 }
 

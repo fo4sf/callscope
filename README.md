@@ -1,8 +1,10 @@
 # CallScope
 
-Explore a 64-bit Windows executable or DLL, follow a call into its implementation, and track what you have verified. CallScope reads the file locally without launching it. The Rust CLI indexes functions and prints annotated assembly. The optional native Ghidra 12.2 worker adds C output without a Java runtime.
+Explore a Windows x64 executable or DLL on Windows or Linux. CallScope reads the file locally without launching it. Follow a function through its callers, compare annotated assembly with native Ghidra C output, and keep your findings across builds.
 
-[Releases](https://github.com/fo4sf/callscope/releases) · [Build from source](#option-2--build-from-source) · [Testing](TESTING.md) · [License](LICENSE)
+**v0.2.0** · [Release notes](RELEASE-NOTES.md) · [Download a published release](https://github.com/fo4sf/callscope/releases) · [Build from source](#option-2--build-from-source) · [Testing](TESTING.md) · [License](LICENSE)
+
+The v0.2.0 packages include the CLI, the native decompiler and its processor specifications. Keep them together. You can inspect a function and generate a dashboard without installing Java, Python or a compiler. Earlier releases may lack the worker and some commands documented here.
 
 | What you want to do | Where to start |
 | --- | --- |
@@ -15,9 +17,7 @@ The CLI can also unwind Windows minidumps, combine runtime traces with static ca
 
 ### Try one function
 
-> **Using the v0.1.10 download?** It has the call, class, comparison and report commands. `dump`, `map`, `db`, `rosetta`, `view` and `progress` came after it: [build from source](#option-2--build-from-source) or wait for the next release.
-
-With the CLI and native worker available, replace `demo.dll` and `entry_alpha` with a local file and an exported name. Use a separate log for each binary.
+With the CLI and native worker available, replace `demo.dll` and `entry_alpha` with a local file and an exported name. Use a separate log for each binary. In an extracted package, run these commands with `.\callscope.exe` in PowerShell or `./callscope` on Linux.
 
 ```sh
 callscope dump demo.dll entry_alpha --mode both --progress-log progress.jsonl
@@ -25,11 +25,11 @@ callscope progress summary progress.jsonl --json
 callscope view --progress progress.jsonl --snapshot-html progress.html
 ```
 
-Open `progress.html` to inspect the result, or run `callscope view --progress progress.jsonl --open` for live updates. On Windows you can also double-click `callscope.exe` to watch the log next to it, or drop supported files onto the executable. These commands describe the current main branch. Older releases may have fewer options.
+Open `progress.html` to inspect the result, or run `callscope view --progress progress.jsonl --open` for live updates. On Windows you can also double-click `callscope.exe` to watch the log next to it, or drop supported files onto the executable.
 
 **How to read the counts.** A function can have both disassembly and C output. An unchecked function contributes to neither matches nor mismatches. For example, a successful first dump can show `with_disassembly = 1`, `with_c_output = 1` and `match_checked = 0`. Supply compatible checker results through `progress import-c2` or `view --c2-json` to track comparisons. Check the compiler and relocation evidence before recording a byte-exact result.
 
-C output can follow a jump into another function. Compare it with the instruction range when reviewing a wrapper. Keep raw dumps, logs, maps and HTML snapshots local. Use the redacted summary options for sharing.
+A jump can take the decompiler beyond the original assembly range. Check the reported blocks, call sites and warnings before relying on a recovered signature. Keep raw dumps, logs, maps and HTML snapshots local.
 
 ---
 
@@ -37,12 +37,12 @@ C output can follow a jump into another function. Compare it with the instructio
 
 `callscope` is developed and maintained as an **isolated standalone analysis tool**, separated from downstream modding or source repositories:
 
-- **Zero copyrighted binaries in tree:** Offline testing uses only deterministically compiled synthetic Win64 PE32+ DLLs, minidumps, traces, and Address Libraries built from scratch in `fixtures/src/`.
-- **Public container-format interoperability:** `pe64`, `rtti`, and `trace` implement standard Microsoft PE32+ / `.pdata` / `.xdata` / MSVC x64 RTTI / Windows `MDMP` formats, and `addrlib` reads and writes the publicly documented open-source Address Library v2 (`HEADER_V2`) and v5 (`HEADER_V5`) binary layouts.
-- **Zero-address redacted exports (`--safe-summary-md` / `--safe-summary-json` / `map export-jsonl --clean-room`, policy `D-PIP-34`):** `D-PIP-34` is the clean-room redaction policy enforced by `callscope` for shareable reports. Whenever structural findings, RTTI hierarchies, slot shift deltas, hook-safety verdicts, or map claims must be shared in issues, pull requests, or clean-room repositories, `callscope` produces purely symbolic outputs stripped of raw RVAs, virtual addresses (including bare or name-embedded `14xxxxxxx`/`18xxxxxxx`/`7ffxxxxxxxxx` addresses), `0x...` hex offsets, `.exe+0x`/`.dll+0x` expressions, disassembler/hook address-suffixed auto-symbols, byte signatures, x86-64 instruction listings, Ghidra-C pseudocode idioms (`CONCAT*`, `SUB*`, `ZEXT*`, `SEXT*`, `undefined*`, `uVar*`, `param_*`, `local_*`, `in_*`, `unaff_*`, `extraout_*`, pointer-cast derefs), and reverse-engineering tool terms — deterministically verified fail-closed by `export::check_clean_room_leaks`.
-- **Version-portable clean-room maps (`callscope.map.v1`):** Enforces a 3-tier boundary — *Tier A* (local-only retail binaries, `callmap.sqlite.v1` caches, `dump` disassembly/decompiled C), *Tier B* (version-portable WAL SQLite maps holding only names, signatures, confidence tiers `confirmed > carried_over > ai_guess`, clean-room notes, and signal-category provenance — zero game bytes or decompiled code), and *Tier C* (shareable D-PIP-34-gated summaries and `--clean-room` exports).
-- **Symbolic C++17 contract guards (`addrlib-check --cpp-out`):** Generated `constexpr` C++17 contract headers emit only symbolic Address Library IDs, class names, and 0-based vtable slot indices (zero raw RVAs, zero hex literals, zero byte dumps).
-- **Zero-leak cross-tool bridge (`scripts/c2scope_odl_bridge.py suggest-tools`):** Emits symbolic placeholders and verified `odl` vocabulary payloads audited fail-closed before output.
+- **Synthetic test files.** Offline testing uses only deterministically compiled synthetic Win64 PE32+ DLLs, minidumps, traces, and Address Libraries built from scratch in `fixtures/src/`.
+- **Supported formats.** `pe64`, `rtti`, and `trace` implement standard Microsoft PE32+ / `.pdata` / `.xdata` / MSVC x64 RTTI / Windows `MDMP` formats, and `addrlib` reads and writes the publicly documented open-source Address Library v2 (`HEADER_V2`) and v5 (`HEADER_V5`) binary layouts.
+- **Review before sharing.** `--safe-summary-md`, `--safe-summary-json` and `map export-jsonl --clean-room` apply the D-PIP-34 filters for addresses, byte patterns, instructions and recognizable decompiler text. A filter can miss sensitive names, paths and free text. Inspect every field and share only the smallest redacted example needed to reproduce the issue.
+- **Version-portable clean-room maps (`callscope.map.v1`):** Enforces a 3-tier boundary — *Tier A* (local-only retail binaries, `callmap.sqlite.v1` caches, `dump` disassembly/decompiled C), *Tier B* (version-portable WAL SQLite maps holding only names, signatures, confidence tiers `confirmed > carried_over > ai_guess`, clean-room notes, and signal-category provenance — zero game bytes or decompiled code), and *Tier C* (filtered summaries and `--clean-room` exports).
+- **Symbolic C++17 contract guards (`addrlib-check --cpp-out`).** Generated `constexpr` C++17 contract headers emit only symbolic Address Library IDs, class names, and 0-based vtable slot indices (zero raw RVAs, zero hex literals, zero byte dumps).
+- **Filtered cross-tool bridge (`scripts/c2scope_odl_bridge.py suggest-tools`):** Emits symbolic placeholders and verified `odl` vocabulary payloads audited fail-closed before output.
 
 ---
 
@@ -71,7 +71,7 @@ flowchart LR
     GR --> DEC
     RTTI --> DEC
     DEC --> WRK["worker/\ncallscope-decomp (C++)\npinned Ghidra 12.2, zero Java"]
-    EXP --> CLI["cli\nStandalone callscope binary\n(26 subcommands)"]
+    EXP --> CLI["cli\nStandalone callscope binary\n(27 subcommands)"]
     DB --> CLI
     DEC --> CLI
     EXP --> PY1["scripts/callmap_sqlite.py\nLegacy SQLite helper"]
@@ -91,8 +91,8 @@ flowchart LR
 | **`db`** | `crates/db` | Pure-Rust bundled SQLite (`rusqlite`) backing `callmap.sqlite.v1` direct cache ingest/queries (`export --sqlite` + `db`, no Python required) and version-portable WAL `callscope.map.v1` maps (confidence tiers `confirmed > carried_over > ai_guess`, claim/anchor audit history, atomic batch rollback, `reloc --carry-over`, `rosetta --seed-map`, and D-PIP-34-checked `--clean-room` JSONL export), plus append-only `callscope.progress.v1` JSONL ledgers and `c2scope` result importers. |
 | **`decomp`** | `crates/decomp` | Labeled Intel-syntax `iced-x86` disassembly (`dump --mode asm`) with cold-chunk/import/vcall/string/vtable/`--map` overlays, plus multi-process native decompiler pool (`dump --mode c\|both`) with per-function timeouts, worker recycling, crash recovery, child-inclusive `MemoryGuard`, same-entry deduplication, lazy RTTI C type generation, and callee discovery filtering. |
 | **`worker/`** | `worker/` | Optional standalone native C++ `callscope-decomp` worker compiled from pinned `Ghidra_12.2_build` (`8ca9077040cc43cd790babcfccf19475622a3e9a`; Apache-2.0 + bundled zlib only, zero Java/Python/GPL) with a native `sleigh_compiler` generating `sleigh/x86-64.sla`. Links MSVC `/MT` static CRT on Windows (`KERNEL32.dll` only — no `VCRUNTIME140.dll` or `MSVCP140.dll`). |
-| **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all **26 subcommands** (`sysinfo`, `info`..`export`, `scan-contracts`, `update-check`, `db`, `map`, `dump`, `rosetta`, `rosetta-eval`, `papyrus`, `progress`, `view`) with hardware-aware adaptive memory scaling (`--max-ram`, `--low-ram`, `--threads`), plain-English summaries, terminal tables, `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
-| **`scripts/`** | `scripts/` | 100% Python 3.12 stdlib companion tools: `c2scope_odl_bridge.py` (`c2builds` & `odl/pdb_reader` symbol converters + zero-leak `c2scope`/`odl` diagnostic router), `callmap_sqlite.py` (legacy SQLite cache kept for compatibility/parity alongside the built-in Rust `export --sqlite` + `callscope db`), and `test_scripts.py` (`unittest` suite). |
+| **`cli`** | `crates/cli` | Zero-extra-dependency standalone `callscope` CLI binary exposing all **27 subcommands** (`sysinfo`, `info`..`export`, `scan-contracts`, `update-check`, `db`, `map`, `work`, `dump`, `rosetta`, `rosetta-eval`, `papyrus`, `progress`, `view`) with hardware-aware adaptive memory scaling (`--max-ram`, `--low-ram`, `--threads`), plain-English summaries, terminal tables, `--json` output, unified target resolution (RVA, VA, `id:<N>`, symbol/export/import/`Class::method`), and fail-closed non-zero exit codes. |
+| **`scripts/`** | `scripts/` | 100% Python 3.12 stdlib companion tools: `c2scope_odl_bridge.py` (`c2builds` & `odl/pdb_reader` symbol converters + filtered `c2scope`/`odl` diagnostic router), `callmap_sqlite.py` (legacy SQLite cache kept for compatibility/parity alongside the built-in Rust `export --sqlite` + `callscope db`), and `test_scripts.py` (`unittest` suite). |
 
 ---
 
@@ -106,33 +106,46 @@ flowchart LR
 ```text
 Point yourself at https://github.com/fo4sf/callscope and read TESTING.md first.
 
-- If testing or benchmarking: run the matching mode(s) in TESTING.md (Mode A source/fixtures, Mode B release binary, Mode C plugin scanner), verify the Current Release Focus Areas, and post a clean-room report using the template on Issue #1 or Discussions.
-- If contributing fixes or optimizations: fork https://github.com/fo4sf/callscope, create a feature branch off `main`, do NOT bump `Cargo.toml` version, keep everything strictly clean-room (no game binaries, crash dumps, exported reports, raw hex addresses/RVAs, byte patterns, or local paths), run `cargo test --workspace` (or `cargo test --workspace --lib --bins`, `cargo test -p decomp --test pool_mock`, and `cargo test -p callscope --test live_view_e2e` on Windows without clang/ld), `cargo clippy --workspace --all-targets -- -D warnings`, and `python -m unittest discover -s scripts -v`, push your branch to your fork, AND open the pull request against `fo4sf/callscope:main` with `gh pr create --repo fo4sf/callscope --base main --head <your-user>:<branch> --fill`. Do NOT stop after pushing to your fork — verify the PR is open and report the PR URL (or the exact compare link if `gh` cannot create it), a concise summary, clean-room before/after timings & peak RAM (if applicable), and exact verification results.
+- If testing or benchmarking: run the matching mode(s) in TESTING.md (Mode A source/fixtures, Mode B release binary, Mode C plugin scanner), verify the Current Release Focus Areas, and, if authorized, post a clean-room report using the template on Issue #1 or Discussions.
+- If authorized to contribute fixes or optimizations: fork https://github.com/fo4sf/callscope, create a feature branch off `main`, do NOT bump `Cargo.toml` version, keep everything strictly clean-room (no game binaries, crash dumps, exported reports, raw hex addresses/RVAs, byte patterns, or local paths), run `cargo test --workspace` (or `cargo test --workspace --lib --bins`, `cargo test -p decomp --test pool_mock`, and `cargo test -p callscope --test live_view_e2e` on Windows without clang/ld), `cargo clippy --workspace --all-targets -- -D warnings`, and `python -m unittest discover -s scripts -v`, push your branch to your fork, AND open the pull request against `fo4sf/callscope:main` with `gh pr create --repo fo4sf/callscope --base main --head <your-user>:<branch> --fill`. Do NOT stop after pushing to your fork — verify the PR is open and report the PR URL (or the exact compare link if `gh` cannot create it), a concise summary, clean-room before/after timings & peak RAM (if applicable), and exact verification results.
 ```
 
 ### Option 1 — Download Pre-Built Binary (Recommended for Testing)
 
-Pre-built Windows (`callscope.exe` — statically linked against the MSVC CRT so no Visual C++ Redistributable is required) and Linux (`callscope`) release binaries plus `SHA256SUMS.txt` are built automatically by GitHub Actions and attached to [GitHub Releases](https://github.com/fo4sf/callscope/releases/latest) (no Rust or Visual Studio installation required). Starting after `v0.1.10`, release archives also bundle the native C++ decompiler worker (`callscope-decomp[.exe]`, also statically linked with MSVC `/MT` on Windows — `KERNEL32.dll` only) and `sleigh/`:
+Use the archive for the computer **running** CallScope. The input on either platform is a Windows x64 PE. Get the archive and `SHA256SUMS.txt` from the **same** [release](https://github.com/fo4sf/callscope/releases) or candidate build. Run these commands in a clean download directory with only those two files. Stop if the checksum or version differs. The examples use the v0.2.0 filenames.
 
-**Windows (PowerShell):**
+**Windows PowerShell**
+
 ```powershell
-# Download callscope-<tag>-x86_64-pc-windows-msvc.zip and SHA256SUMS.txt from Releases
-Get-FileHash .\callscope-*-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-Expand-Archive .\callscope-*-x86_64-pc-windows-msvc.zip -DestinationPath .\callscope
-.\callscope\callscope.exe --version
-.\callscope\callscope.exe sysinfo
-.\callscope\callscope.exe info "C:\Path\To\Target.exe"
+$name = 'callscope-v0.2.0-x86_64-pc-windows-msvc'
+$file = "$name.zip"
+$hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+$hits = @(Get-Content .\SHA256SUMS.txt | Where-Object { $_ -match "^$hash\s+\*?$([regex]::Escape($file))$" })
+if ($hits.Count -ne 1) { throw 'Missing or mismatched SHA-256' }
+Expand-Archive -LiteralPath $file -DestinationPath .\unpacked
+Set-Location ".\unpacked\$name"
+.\callscope.exe --version
+.\callscope-decomp.exe --version
+.\callscope.exe sysinfo
 ```
 
-**Linux:**
+**Linux x86-64**
+
 ```bash
-sha256sum -c SHA256SUMS.txt --ignore-missing
-tar -xzf callscope-*-x86_64-unknown-linux-gnu.tar.gz
-./callscope-*-x86_64-unknown-linux-gnu/callscope --version
-./callscope-*-x86_64-unknown-linux-gnu/callscope sysinfo
+name=callscope-v0.2.0-x86_64-unknown-linux-gnu
+sha256sum -c SHA256SUMS.txt --ignore-missing &&
+tar -xzf "$name.tar.gz" &&
+cd "$name" &&
+./callscope --version &&
+./callscope-decomp --version &&
+./callscope sysinfo
 ```
 
-**Submit test results (humans & AI agents):** Follow [`TESTING.md`](TESTING.md) and post timings, peak RAM, errors, or `--safe-summary-md` output on **[Issue #1 (Real-Binary Test Results)](https://github.com/fo4sf/callscope/issues/1)** or in **[GitHub Discussions](https://github.com/fo4sf/callscope/discussions)** (please do not attach proprietary binaries, `.dmp` dumps, or raw hex addresses).
+Use `.\callscope.exe` in PowerShell or `./callscope` on Linux in place of `callscope` in the examples. For a first test, put your own `demo.dll` in the extracted folder and follow [Try one function](#try-one-function). The [archive test](TESTING.md#archive-verification) also works with the project's synthetic fixture. The optional legacy `scripts/callmap_sqlite.py` helper requires Python. The native `db` commands work without it.
+
+**If C output is missing**, run `dump` with `--mode asm` first. If assembly works, compare both version strings, check for `sleigh/x86-64.sla` and the other bundled files, and retry with the worker from the same archive. Remove stale `CALLSCOPE_DECOMP_BIN` and `CALLSCOPE_SLEIGH_DIR` overrides from the test shell. For a source build, `--worker` and `--sleigh-dir` select explicit paths. Inspect per-function status and warnings even when the CLI exits successfully.
+
+Report reproducible problems using [the test guide](TESTING.md). Review any proposed public text locally before posting to [Issue #1](https://github.com/fo4sf/callscope/issues/1) or [Discussions](https://github.com/fo4sf/callscope/discussions).
 
 ### Option 2 — Build from Source
 
@@ -198,7 +211,7 @@ Target arguments (`<target>`, `<from>`, `<to>`, `--root`, `--func`, `--hook-targ
 
 ---
 
-## Complete 26-Subcommand CLI Reference
+## Complete 27-Subcommand CLI Reference
 
 ### 0. `sysinfo` — Hardware RAM, Disk Storage, CPU Threads & Active Limits
 ```bash
@@ -394,6 +407,10 @@ callscope db stats --db out/fixture_v1.sqlite3
 callscope db search entry_alpha --db out/fixture_v1.sqlite3 --limit 10
 ```
 
+### Coordinate work on one machine
+
+Use [the local work queue](AGENT-WORK.md) when several people or agents share an analysis. Give everyone one local queue path, a distinct agent ID and a common task key for each build and function. `callscope work claim` reserves a task for a limited time. Workers submit evidence references and a different agent can accept the result or return it for revision. Use separate output directories per assignment. Review is cooperative and byte comparison remains a separate check.
+
 ### 19. `map` — Version-Portable Clean-Room Annotation Map (`callscope.map.v1`)
 Flags: `--map <game.map.sqlite3>` (WAL mode, confidence tiers `confirmed > carried_over > ai_guess`, audit history, atomic batch rollback)
 
@@ -406,9 +423,41 @@ Actions:
 - `list [--pe <pe>] [--min-confidence <c>] [--limit N]` — List active named entities
 - `show (<pe> <target> | --entity <id>)` — Show claim, anchors, notes, and history
 - `history [--entity <id>] [--batch <id>] [--limit N]` — Inspect claim audit history
-- `rollback --batch <id> [--agent <id>]` — Atomically roll back one batch
+- `rollback --batch <id> [--agent <id>] [--legacy-replay <fresh.map.sqlite3> [--confirm-legacy-order]]` — Atomically roll back one batch
 - `export-symbols <pe> [--min-confidence <c>]` — Export `{ "0x...": "name" }` JSON overlay
 - `export-jsonl [--clean-room]` — Export deterministic JSONL (`--clean-room` strips anchors/RVAs/build hashes and refuses D-PIP-34 leaks including Ghidra-C idioms)
+
+Each invocation of `map set-name`, `map import-symbols`, `map note`, `reloc --carry-over` or `rosetta --seed-map` now generates a fresh batch ID unless you supply `--batch`. Save the reported ID for rollback. For scripts, read `batch_id` in the corresponding JSON result, carry or seed summary. A dry run reserves no ID. Existing batches keep their old names.
+
+Use an explicit batch ID to group changes you intend to undo together or retry a command. `--agent` identifies the person recording an action. A rollback selects the whole batch, including other agents' actions under that ID. A stale confirmation after an intervening rename can cause the entire request to fail. Inspect the current value before retrying with a fresh ID.
+
+A new batch that explicitly confirms an already confirmed name records its own evidence. Look for `reconfirmed` in the import summary or the result of `set-name`. An immediate repeat in the same batch adds no evidence. Always assign a fresh batch after intervening edits, including edits from another build. Rolling back an unknown batch reports an error. Retrying a completed rollback is a no-op.
+
+A shared name or signature can have an anchor in more than one build. Its effective confidence on a build is the lower of the shared claim and that build's anchor. A normal carry of a confirmed name gives the new build `carried_over` (20). It can follow subsequent edits to the shared claim and stays out of a `confirmed` (30) export until verified there. An `ai_guess` (10) is provisional. Check the import summary for skipped writes, even with `--force`.
+
+If the confidence guard blocks an entire import, a small receipt records the batch and skipped count. There is no name or anchor edit to undo. The CLI reports a successful no-op with `skipped_import=true` in JSON. A dry run leaves no receipt. An older writer may have recorded nothing for the skipped batch.
+
+A confirmation on build B can make a later rename on A visible at the confirmed tier on B. Undo the rename before lowering B's confidence. The same rule applies when both changes have the same timestamp. If the rename happened first, undo B's later confirmation first.
+
+**Recovery limits.** Legacy writers could omit an entire confirmation. If a single batch both carried an anchor and changed the remaining confirmed name without recording the destination, preserve the map and use a trusted backup or independently reconstruct a new one. A fresh replay applies today's confidence checks. For example, an older forced downgrade from `Q@confirmed` to `D@ai_guess` can be skipped during replay, leaving `Q@confirmed`. Inspect the skipped counts and compare exports at all three tiers before using any recovered map.
+
+Back up an existing map before editing it. Use a consistent SQLite backup or close all writers before copying the database and any WAL sidecars. Keep writers on the same version. An old program can leave some confirmations unrecorded.
+
+SQLite allows one writer at a time. Opening an initialized map skips an unnecessary metadata write. Writable connections use a 30-second busy timeout. If the database remains locked, let the other writer finish and inspect the batch history before retrying.
+
+If an undo would overwrite a later confirmation or orphan a claim, it can fail without changing the map. Inspect `map show` and `map history`, then undo dependent changes in reverse order. Some older maps omit the originating build for an import. If you see `ambiguous legacy history`, even the order of confirmations may be unknowable. Preserve the original map and restore a trusted backup or replay the verified imports in order into a fresh map.
+
+Older writers could retire the original name out of order while leaving a confirmed carry on another build. A later `set-name` or `import-symbols` could then reactivate the claim without recording its build. Undo can refuse both the earlier confirmation and the reactivation. Keep the original, restore a trusted backup or reconstruct the map from verified inputs. The replay option below cannot repair this history.
+
+For one specific legacy case, use `--legacy-replay` with a **separate, freshly reconstructed map**. This covers one entity on two builds with four distinct batches for creation, carry, confirmation and a confirmed replacement. The final two operations can occur in either order. The batch being undone must affect a single entity and retract no active notes. Active notes on that entity must match in both maps.
+
+Work on a disposable copy of the original. Use independent records of the original commands and their actual order, preserving input hashes, batch IDs, agents and evidence. Request the last operation first. The CLI checks histories, live values and active notes. It refuses malformed clocks and timestamps that contradict the proposed order within either map.
+
+**If the last two operations share a timestamp in the original history, rollback refuses by default.** A fast replay can also have tied timestamps, but its timing proves nothing about the original order. Two different command sequences can leave identical legacy records. Never infer the order from timestamps or try alternatives until one works.
+
+Only after independently checking the exact inputs and order against a trustworthy record, add `--confirm-legacy-order` to that one `--legacy-replay` command. The switch tells CallScope you verified the order. It cannot authenticate your evidence or override contradictory clocks, missing notes or incompatible histories. An incorrect confirmation can remove a valid name. Do not set the switch as an automation default. Compare exports at all three confidence levels and keep the original. If evidence is missing or incompatible, restore a trusted backup.
+
+Some older single-build maps contain a forced downgrade followed by a second promotion. Undo the newest batch first. CallScope checks for one target and matching records of both changes. A single-build map cannot use the two-build replay option.
 
 ```bash
 callscope map init --map out/game.map.sqlite3 --game fixture
@@ -444,7 +493,7 @@ callscope dump fixtures/build/fixture_v1.dll --all --mode c --workers 2 --discov
 
 With `--mode c --json`, inspect `functions[].c_code`. With `--mode both --json`, use `functions[].decomp.c_code`. A `--symbols` overlay can name functions and globals. A name alone does not establish a global's width or a function's signature.
 
-- `c_ranges` lists the retained basic blocks as half-open RVA intervals `[start_rva, end_rva)`. A tail jump can take the decompiler outside the assembly chunk. Older workers and deduplicated copies may omit ranges. Check `deduped_from_rva` for the analyzed function.
+- `c_ranges` lists the retained basic blocks as half-open RVA intervals `[start_rva, end_rva)`. A tail jump can take the decompiler outside the assembly chunk. Requests resolving to the same primary entry can share work. Identical bytes at distinct entries are analyzed separately. Older workers and reused results may omit ranges. Check `deduped_from_rva` for the analyzed function.
 - `warnings` includes Ghidra warning comments such as overlapping globals. Check both the diagnostics and the call sites. A repeatable inferred call can still drop an argument that passes through a register unchanged.
 - When using the worker protocol directly, explicit prototypes and function declarations can affect later calls on the same worker. Compare signature experiments in fresh workers with the same declarations.
 
@@ -665,9 +714,9 @@ python3 scripts/c2scope_odl_bridge.py from-c2build c2scope/tools/c2builds/19.29.
 python3 scripts/c2scope_odl_bridge.py from-odl-pdb pdb_symbols.json \
   --out odl_symbols.json [--include-globals]
 
-# Emit a strictly zero-leak diagnostic summary + tailored c2scope CLI commands
+# Emit a filtered diagnostic summary + tailored c2scope CLI commands
 # (calleesum.py, inlinefind.py, ehinfo64.py, xdata.py, neartriage.py, ncolsim.py)
-# + zero-leak ODL `find_fix` query payload (fail-closed verified against D-PIP-34 & ODL guards)
+# + filtered ODL `find_fix` query payload (fail-closed verified against D-PIP-34 & ODL guards)
 python3 scripts/c2scope_odl_bridge.py suggest-tools out/fixture_v1.callmap.json \
   --func hook_chained_cold --toolchain x64/msvc-19.29 [--json]
 ```

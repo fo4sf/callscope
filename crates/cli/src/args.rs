@@ -35,6 +35,10 @@ pub struct GlobalOpts {
 pub enum CliAction {
     Help(Option<String>),
     Version,
+    Work {
+        global: GlobalOpts,
+        args: Vec<String>,
+    },
     Run {
         global: GlobalOpts,
         command: Box<Command>,
@@ -373,6 +377,8 @@ pub enum MapArgs {
         map: PathBuf,
         batch: String,
         agent: String,
+        legacy_replay: Option<PathBuf>,
+        confirm_legacy_order: bool,
     },
     ExportSymbols {
         map: PathBuf,
@@ -716,6 +722,22 @@ where
             }
             scan_idx += 1;
         }
+    }
+
+    if subcmd == "work" {
+        let mut args = Vec::new();
+        while let Some(arg) = cur.next() {
+            let (flag, inline) = split_flag(&arg);
+            if !try_parse_global_flag(flag, inline, &mut cur, &mut global)? {
+                args.push(arg);
+            }
+        }
+        if global.out.is_some() || global.map.is_some() || global.addrlib.is_some()
+            || !global.symbols.is_empty() || global.include_unreferenced
+        {
+            return Err("work requires a separate --queue file and prints to stdout".into());
+        }
+        return Ok(CliAction::Work { global, args });
     }
 
     let command = match subcmd.as_str() {
@@ -1945,6 +1967,32 @@ fn parse_i64_pos(s: &str, label: &str) -> Result<i64, String> {
         .map_err(|_| format!("invalid integer `{s}` for `{label}`"))
 }
 
+/// A command is an independent undo unit unless the caller explicitly groups
+/// it. The suffix is opaque, carries no build address and conveys no ordering.
+pub(crate) fn fresh_batch(prefix: &str) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    let seed = (std::process::id(), std::time::SystemTime::now(), serial);
+    let nonce = RandomState::new().hash_one(seed);
+    format_batch(prefix, nonce, serial)
+}
+
+fn format_batch(prefix: &str, nonce: u64, serial: u64) -> String {
+    // Hex or decimal noise can look like a Win64 VA to the export guard.
+    // Keep all 64 bits per field using an alphabet outside the hex range.
+    let mut id = String::from(prefix);
+    for value in [nonce, serial] {
+        id.push('-');
+        for byte in value.to_be_bytes() {
+            id.push(char::from(b'g' + (byte >> 4)));
+            id.push(char::from(b'g' + (byte & 15)));
+        }
+    }
+    id
+}
+
 fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, String> {
     // Allow global flags such as `--map <path>` either before or after `<action>`.
     let mut action: Option<String> = None;
@@ -1974,6 +2022,8 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
     let mut agent = "cli".to_string();
     let mut batch: Option<String> = None;
     let mut evidence: Option<String> = None;
+    let mut legacy_replay = None;
+    let mut confirm_legacy_order = false;
     let mut force = false;
     let mut dry_run = false;
     let mut entity: Option<i64> = None;
@@ -1993,6 +2043,18 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
                 continue;
             }
             match flag {
+                "--legacy-replay" if action == "rollback" => {
+                    if legacy_replay.is_some() {
+                        return Err("supply only one `--legacy-replay` map".into());
+                    }
+                    legacy_replay = Some(PathBuf::from(cur.take_value("--legacy-replay", inline)?));
+                }
+                "--confirm-legacy-order" if action == "rollback" => {
+                    if inline.is_some() || confirm_legacy_order {
+                        return Err("supply `--confirm-legacy-order` once without a value".into());
+                    }
+                    confirm_legacy_order = true;
+                }
                 "--game" if action == "init" => {
                     game = Some(cur.take_value("--game", inline)?);
                 }
@@ -2117,7 +2179,7 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
                 signature,
                 confidence,
                 agent,
-                batch: batch.unwrap_or_else(|| "manual".to_string()),
+                batch: batch.unwrap_or_else(|| fresh_batch("manual")),
                 evidence: evidence.unwrap_or_else(|| "manual".to_string()),
                 label,
                 force,
@@ -2138,7 +2200,7 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
                 kind,
                 confidence,
                 agent,
-                batch: batch.unwrap_or_else(|| "import-symbols".to_string()),
+                batch: batch.unwrap_or_else(|| fresh_batch("import-symbols")),
                 evidence: evidence.unwrap_or_else(|| "symbol-import".to_string()),
                 label,
                 force,
@@ -2161,7 +2223,7 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
                     kind,
                     confidence,
                     agent,
-                    batch: batch.unwrap_or_else(|| "manual".to_string()),
+                    batch: batch.unwrap_or_else(|| fresh_batch("note")),
                     evidence: note_evidence,
                     label,
                 }
@@ -2182,7 +2244,7 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
                     kind,
                     confidence,
                     agent,
-                    batch: batch.unwrap_or_else(|| "manual".to_string()),
+                    batch: batch.unwrap_or_else(|| fresh_batch("note")),
                     evidence: note_evidence,
                     label,
                 }
@@ -2234,6 +2296,9 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
         }
         "rollback" => {
             require_no_extra_positionals("map rollback", &pos, 1)?;
+            if confirm_legacy_order && legacy_replay.is_none() {
+                return Err("`--confirm-legacy-order` requires `--legacy-replay`".into());
+            }
             let batch_id = batch
                 .or_else(|| pos.into_iter().next())
                 .ok_or_else(|| {
@@ -2244,6 +2309,8 @@ fn parse_map(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Command, St
                 map: map_path,
                 batch: batch_id,
                 agent,
+                legacy_replay,
+                confirm_legacy_order,
             }
         }
         "export-symbols" => {
@@ -3032,6 +3099,7 @@ fn parse_progress(cur: &mut ArgCursor, global: &mut GlobalOpts) -> Result<Comman
 /// Render top-level or per-subcommand usage help text.
 pub fn format_help(subcommand: Option<&str>) -> String {
     match subcommand {
+        Some("work") => crate::work::HELP.to_string(),
         Some("sysinfo") => "\
 callscope sysinfo [--max-ram <budget>] [--max-disk <budget>] [--max-storage <budget>] [--threads <N|auto>] [--low-ram] [--json]
 
@@ -3208,7 +3276,12 @@ Actions:
                                                      List active named entities
   show (<pe> <target> | --entity <id>)               Show claim, anchors, notes, and history
   history [--entity <id>] [--batch <id>] [--limit N] Inspect claim audit history
-  rollback --batch <id> [--agent <id>]               Atomically roll back one batch
+  Writes generate a fresh batch ID unless you supply --batch. Save the ID for rollback.
+  rollback --batch <id> [--agent <id>] [--legacy-replay <map> [--confirm-legacy-order]]
+                                                    Undo one batch. Supply a fresh map replayed
+                                                    from trusted ordered inputs only for ambiguous legacy edits.
+                                                    When the last two legacy operations tie, work on a copy
+                                                    and confirm only after independently verifying the order.
   export-symbols <pe> [--min-confidence <c>]         Export { \"0x...\": \"name\" } JSON overlay
   export-jsonl [--clean-room]                        Export deterministic JSONL (leak-checked with --clean-room)"
             .to_string(),
@@ -3270,7 +3343,7 @@ Options:
   --seed-min-margin <0..=1>    Optional extra min margin floor for seeding (default: 0.0)
   --target-label <label>       Build label for target PE when seeding
   --agent <id>                 Attribution agent ID (default: callscope-rosetta)
-  --batch <id>                 Attribution batch ID (default: rosetta-seed)"
+  --batch <id>                 Attribution batch ID (default: fresh ID for each seed)"
             .to_string(),
         Some("rosetta-eval") => "\
 callscope rosetta-eval --pairs <file> (--report <rosetta.json> | <source_pe> <target_pe> [options]) [--json] [--out <file>]
@@ -3414,6 +3487,7 @@ SUBCOMMANDS:
   export         Export SQLite cache, callmap.v1 JSON, HTML, DOT, Mermaid, and safe summaries
   db             Ingest and query callmap.sqlite.v1 SQLite caches directly (no Python)
   map            Manage version-portable clean-room annotation maps (callscope.map.v1)
+  work           Coordinate local agent leases, handoffs and review in a separate queue
   dump           Labeled Intel disassembly and/or native Ghidra 12.2 C decompilation (--progress-log)
   progress       Append, import c2scope JSON, and summarize callscope.progress.v1 JSONL ledgers
   view           Live loopback HTTP+SSE interactive mapping & decomp progress view (or --snapshot-html)
@@ -3427,6 +3501,28 @@ Run `callscope <subcommand> --help` for subcommand details.",
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_batches_cannot_resemble_exported_addresses() {
+        let leaks = |id: &str| {
+            export::check_clean_room_leaks(&serde_json::json!({"batch_id": id}).to_string())
+        };
+        let nonce = 0x15d5_fd01_8af4_0414;
+        assert!(leaks("rosetta-seed-15d5fd018af40414-0")
+            .iter()
+            .any(|issue| issue.contains("win64_va")));
+        let mut ids = std::collections::HashSet::new();
+        for prefix in ["rosetta-seed", "manual", "note", "reloc", "import-symbols"] {
+            for value in [nonce, 0x140001250, 0x7ff001234567, 0, u64::MAX] {
+                for serial in [0, 1, 140001250, u64::MAX] {
+                    let id = format_batch(prefix, value, serial);
+                    assert!(id.starts_with(&format!("{prefix}-")));
+                    assert!(leaks(&id).is_empty(), "{id}");
+                    assert!(ids.insert(id));
+                }
+            }
+        }
+    }
 
     #[test]
     fn parses_global_flags_before_and_after_subcommand() {
@@ -4034,7 +4130,7 @@ mod tests {
                     assert_eq!(kind, "function");
                     assert_eq!(confidence, "ai_guess");
                     assert_eq!(agent, "cli");
-                    assert_eq!(batch, "import-symbols");
+                    assert!(batch.starts_with("import-symbols-"));
                     assert_eq!(evidence, "symbol-import");
                     assert_eq!(label, None);
                     assert!(!force);
@@ -4045,7 +4141,7 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
 
-        // `set-name` retains default evidence "manual" and batch "manual".
+        // Evidence is still "manual", but unrelated edits get distinct IDs.
         match parse_args([
             "map",
             "set-name",
@@ -4061,7 +4157,7 @@ mod tests {
                 Command::Map(MapArgs::SetName {
                     batch, evidence, ..
                 }) => {
-                    assert_eq!(batch, "manual");
+                    assert!(batch.starts_with("manual-"));
                     assert_eq!(evidence, "manual");
                 }
                 other => panic!("unexpected command: {other:?}"),
@@ -4204,5 +4300,27 @@ mod tests {
             help.contains("import-symbols <pe> <file>"),
             "map --help missing import-symbols:\n{help}"
         );
+    }
+
+    #[test]
+    fn map_rollback_requires_explicit_confirmation_and_replay_together() {
+        let base = ["map", "rollback", "--map", "copy.db", "--batch", "rename"];
+        let parse = |extra: &[&str]| parse_args(base.into_iter().chain(extra.iter().copied()));
+        for (args, expected) in [
+            (vec!["--legacy-replay", "fresh.db"], false),
+            (vec!["--confirm-legacy-order", "--legacy-replay", "fresh.db"], true),
+        ] {
+            let CliAction::Run { command, .. } = parse(&args).unwrap() else { panic!() };
+            let Command::Map(MapArgs::Rollback { confirm_legacy_order, legacy_replay, .. }) =
+                *command else { panic!() };
+            assert_eq!(confirm_legacy_order, expected);
+            assert_eq!(legacy_replay, Some(PathBuf::from("fresh.db")));
+        }
+        assert!(parse(&["--confirm-legacy-order"]).is_err());
+        assert!(parse(&["--legacy-replay", "fresh.db", "--confirm-legacy-order=false"]).is_err());
+        assert!(parse(&["--legacy-replay", "a", "--legacy-replay", "b"]).is_err());
+        assert!(parse(&["--legacy-replay", "a", "--confirm-legacy-order", "--confirm-legacy-order"]).is_err());
+        assert!(parse_args(["map", "history", "--map", "a", "--confirm-legacy-order"]).is_err());
+        assert!(format_help(Some("map")).contains("--confirm-legacy-order"));
     }
 }

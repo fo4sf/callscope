@@ -62,8 +62,10 @@ fn load_fixture_analysis(name: &str) -> (Pe64, CallGraph, RttiIndex, pe64::Symbo
 
 fn run_python_ingest(bundle_path: &Path, db_path: &Path) {
     let script = workspace_root().join("scripts").join("callmap_sqlite.py");
-    let out = Command::new("python3")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
+    let python = std::env::var_os("CALLSCOPE_TEST_PYTHON")
+        .unwrap_or_else(|| if cfg!(windows) { "python" } else { "python3" }.into());
+    let out = Command::new(python)
+        .args(["-I", "-B"])
         .arg(&script)
         .arg("ingest")
         .arg(bundle_path)

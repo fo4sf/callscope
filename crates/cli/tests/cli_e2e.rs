@@ -3246,7 +3246,8 @@ fn milestone_2b_rosetta_and_seed_map() {
         "expected >=1 seeded match, got: {}",
         rosetta_j["seed"]
     );
-    assert_eq!(rosetta_j["seed"]["batch_id"].as_str(), Some("rosetta-seed"));
+    assert!(rosetta_j["seed"]["batch_id"]
+        .as_str().is_some_and(|id| id.starts_with("rosetta-seed-")));
 
     // 3. Verify target map contains ai_guess anchors.
     let tgt_list = assert_json_ok(
