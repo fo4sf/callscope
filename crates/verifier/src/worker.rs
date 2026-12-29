@@ -136,6 +136,17 @@ fn load(path: &Path) -> Result<Bundle> {
         hash.update(Sha256::digest(&data));
         tools.push((name,data));
     }
+    // Newer back ends import the disassembler at startup. Some older
+    // toolchains ship it beside c2 without importing it. Preserve those
+    // bundles and their existing pins. Never stage arbitrary import names.
+    if tools.iter().any(|(name,bytes)| *name=="c2.dll" &&
+        bytes.split(|b|*b==0).any(|field|field.eq_ignore_ascii_case(b"msvcdis140.dll"))) {
+        let name="msvcdis140.dll";
+        let data=fs::read(dir.join(name)).map_err(|_|"missing compiler backend dependency msvcdis140.dll")?;
+        hash.update(name.as_bytes());
+        hash.update(Sha256::digest(&data));
+        tools.push((name,data));
+    }
     Ok(Bundle {origin:c.origin,project:c.project,tools,targets,pin:format!("{:x}",hash.finalize())})
 }
 
