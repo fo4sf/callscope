@@ -19,7 +19,7 @@
 | worker_error | A worker fault occurred. The operator should check the host and a reviewer can return the job. |
 | No result | Manual review, a private status hidden from this viewer, or a task that has no submission. |
 
-**Limits.** At most 256 KiB of source. Use plain ASCII without BOM, includes, preprocessor directives, assembly, modules, backslashes or compiler pragmas. Time, date and timestamp macros are refused. The verifier hands a job back if only the wall-clock backstop fires. Unexpected compiler exits trigger an independent self-test before the checker continues. Conservative checks may also reject those tokens in comments or identifiers. Use an AMD64 MSVC `/Gy` function with its own COMDAT code section and a unique external symbol. When several functions share an object, the verifier selects only the configured symbol. Sibling code is never substituted or credited. Local MSVC metadata labels can coexist with the selected function. The worker uses compile-only mode with `/X` and an operator allowlist of code generation flags. The Rust comparator resolves ordinary AMD64 REL32 references using the private binding map. It declines unknown and overlapping relocations, TLS fixups, ambiguous symbols and unsupported objects. There is no private checker fallback. The comparison covers code bytes only. It makes no guarantee about behavior, data sections, unwind records, a linked program or authorship.
+**Limits.** At most 256 KiB of source. Use plain ASCII without BOM, includes, preprocessor directives, assembly, modules, backslashes or compiler pragmas. Time, date and timestamp macros are refused. The verifier hands a job back if only the wall-clock backstop fires. Unexpected compiler exits trigger an independent self-test before the checker continues. Conservative checks may also reject those tokens in comments or identifiers. Use an AMD64 MSVC `/Gy` function with its own COMDAT code section and a unique external symbol. When several functions share an object, the verifier selects only the configured symbol. Sibling code is never substituted or credited. Local MSVC metadata labels can coexist with the selected function. The worker uses compile-only mode with `/X` and an operator allowlist of code generation flags. The Rust comparator resolves AMD64 REL32 references, including REL32_1 to REL32_5 before an immediate, using the private binding map. It declines unknown and overlapping relocations, TLS fixups, ambiguous symbols and unsupported objects. There is no private checker fallback. The comparison covers code bytes only. It makes no guarantee about behavior, data sections, unwind records, a linked program or authorship.
 
 ## Operator setup
 
@@ -65,13 +65,29 @@ if ($LASTEXITCODE) { throw 'Cannot pin verifier inputs' }
 if ($LASTEXITCODE) { throw 'Isolated compiler preflight failed' }
 ```
 
-Review the inputs before approving the pin. It binds the raw config, referenced spans and staged compiler files. The OS, system DLLs and verifier executable require separate operator provenance. Pinning is a consistency check, not remote attestation. Changing the config including whitespace, compiler or target data requires a new board. Keep a copy of the approved pin separately from the config.
+Review the inputs before approving the pin. It binds the raw config, referenced spans and staged compiler files. The OS, system DLLs and verifier executable require separate operator provenance. Pinning is a consistency check, not remote attestation. Changing the config including whitespace, compiler or target data requires a new board, except when you only [add functions](#add-functions-to-a-running-board). Keep a copy of the approved pin separately from the config.
 
 On the Hub host, supply the approved pin to the operator CLI. Protect stdout. Enabling prints a new verifier key once. Transfer it privately to the verifier service identity only.
 
 ```sh
 callscope-hub enable-verification --db project.sqlite3 --pin "$APPROVED_PIN"
 ```
+
+### Add functions to a running board
+
+Keep the old config file. Write a second one with every old function unchanged and the new ones added, then compare them on the checker PC:
+
+```powershell
+& .\callscope-verifier.exe extends .\old.private.json .\new.private.json
+```
+
+This loads both configs. It fails unless the board, project and compiler files are the same and every old function has the same symbol, flags, bindings, position and target bytes. On success it prints both pins. Stop the checker and the Hub, back up the database, then replace the pin on the Hub host before importing the new functions:
+
+```sh
+callscope-hub extend-verification --db project.sqlite3 --from "$OLD_PIN" --pin "$NEW_PIN"
+```
+
+The Hub never sees the configs, so it relies on you having run `extends`. Claims, submissions, history, accepted work and the worker key stay. Exact results that nobody has accepted yet, and checks in progress, are queued again under the new pin. A checker with the old pin is refused. The board records each earlier pin and never takes one back. Then start the checker with the new config. Copy its settings file under the new name. Local approvals of held work belong to the old pin, so review and release that work again.
 
 ### Local settings and screening
 

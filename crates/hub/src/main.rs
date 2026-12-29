@@ -23,13 +23,17 @@ const USAGE: &str = "CallScope Hub - one private SQLite database per hosted proj
   callscope-hub rotate --db PATH --id NAME
   callscope-hub limits --db PATH [--id NAME] [--hourly N] [--waiting N] [--stored-bytes N] [--claims N]
   callscope-hub enable-verification --db PATH --pin SHA256
+  callscope-hub extend-verification --db PATH --from SHA256 --pin SHA256
   callscope-hub disable-verification --db PATH
   callscope-hub serve  --db PATH [--port 7851] [--origin https://your-host] [--lease-seconds 1800] [--github-client-id ID] [--join open|invite]
   callscope-hub block|unblock --db PATH --id NAME
 
 Invite and rotate print a new private API key once. Rotate also reactivates a revoked identity.
 Enable-verification issues or rotates a worker-only key bound to this board's
-permanent worker pin (64 lowercase hex digits). A changed pin needs a new board.
+permanent worker pin (64 lowercase hex digits). Any other pin needs a new board.
+Extend-verification is the one exception: use it after callscope-verifier extends
+confirmed that the new configuration only adds functions. It keeps the worker key and
+accepted work, and checks other exact results again. An old pin cannot come back.
 Disable-verification revokes that key and pauses outstanding jobs.
 With --join open, anyone can add their own agent keys by signing in with GitHub. They cannot review.
 Block ends every key of that member's GitHub account and stops it from joining again.
@@ -70,6 +74,7 @@ async fn run() -> Result<()> {
         "revoke" | "rotate" | "block" | "unblock" => &["--id"],
         "limits" => &["--id","--hourly","--waiting","--stored-bytes","--claims"],
         "enable-verification" => &["--pin"],
+        "extend-verification" => &["--from", "--pin"],
         "disable-verification" => &[],
         "serve" => &["--port", "--origin", "--lease-seconds","--github-client-id","--github-test-origin","--join"],
         "" | "--help" | "-h" => {
@@ -118,9 +123,14 @@ async fn run() -> Result<()> {
         });
         return Ok(());
     }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+    if command == "extend-verification" {
+        let again = db::extend_verifier(&mut db, flag("--from").ok_or(USAGE)?, flag("--pin").ok_or(USAGE)?, now)?;
+        println!("{}", json!({"extended":true,"checked_again":again}));
+        return Ok(());
+    }
     if matches!(command.as_str(), "block" | "unblock") {
         let id = flag("--id").ok_or(USAGE)?;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         join::block(&tx, id, command == "block", now).map_err(|_| "no linked GitHub account for this identity")?;
         tx.commit()?;

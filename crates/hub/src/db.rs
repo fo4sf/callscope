@@ -103,8 +103,24 @@ pub fn new_key() -> Op<String> {
     Ok(raw)
 }
 
+fn valid_pin(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Returns how many waiting results will be checked again.
+pub fn extend_verifier(db: &mut Connection, from: &str, pin: &str, now: i64) -> Op<usize> {
+    if !valid_pin(from) || !valid_pin(pin) {
+        return Err("verification pin must contain 64 lowercase hexadecimal digits".into());
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let again = jobs::extend(&tx, from, pin, now)?
+        .ok_or("--from must be this board's current pin and --pin one it has never used")?;
+    tx.commit()?;
+    Ok(again)
+}
+
 pub fn configure_verifier(db: &mut Connection, pin: Option<&str>) -> Op<Option<String>> {
-    if pin.is_some_and(|s| s.len() != 64 || !s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))) {
+    if pin.is_some_and(|s| !valid_pin(s)) {
         return Err("verification pin must contain 64 lowercase hexadecimal digits".into());
     }
     let key = pin.is_some().then(new_key).transpose()?;

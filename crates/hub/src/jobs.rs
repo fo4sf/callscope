@@ -16,13 +16,18 @@ pub fn init(db: &Connection) -> rusqlite::Result<()> {
             key_hash BLOB CHECK(key_hash IS NULL OR (length(key_hash)=32 AND pin IS NOT NULL)),
             pin TEXT CHECK(pin IS NULL OR (length(pin)=64 AND pin NOT GLOB '*[^0-9a-f]*'))
         ) STRICT;
-        INSERT INTO hub_verifier VALUES(1, NULL, NULL);
-        CREATE TRIGGER hub_protect_pin BEFORE UPDATE OF pin ON hub_verifier
-        WHEN OLD.pin IS NOT NULL AND NEW.pin IS NOT OLD.pin
-        BEGIN SELECT RAISE(ABORT, 'immutable verifier pin'); END;
-        "
+        INSERT INTO hub_verifier VALUES(1, NULL, NULL);"
     )?;
+    protect_pin(db)?;
     create_checks(db)
+}
+
+fn protect_pin(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TRIGGER hub_protect_pin BEFORE UPDATE OF pin ON hub_verifier
+         WHEN OLD.pin IS NOT NULL AND NEW.pin IS NOT OLD.pin
+         BEGIN SELECT RAISE(ABORT, 'immutable verifier pin'); END;"
+    )
 }
 
 fn create_checks(db: &Connection) -> rusqlite::Result<()> {
@@ -89,6 +94,32 @@ pub fn configure(tx: &Transaction<'_>, key: Option<&[u8]>, pin: Option<&str>) ->
                       attempts=max(attempts-1,0) WHERE state='running';
                       UPDATE hub_checker SET last_contact=NULL,paused=0 WHERE id=1;")?;
     Ok(true)
+}
+
+/// Replace the pin after the operator compared both private manifests with
+/// `callscope-verifier extends`. Accepted work keeps its result. Everything
+/// else that was exact or in progress is checked again under the new pin.
+/// Each pin a board has used is kept with the time of its replacement.
+pub fn extend(tx: &Transaction<'_>, from: &str, pin: &str, now: i64) -> rusqlite::Result<Option<usize>> {
+    let current: Option<String> = tx.query_row("SELECT pin FROM hub_verifier WHERE id=1", [], |r| r.get(0))?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS hub_previous_pins (
+                          pin TEXT PRIMARY KEY, replaced_at INTEGER NOT NULL) STRICT;")?;
+    let reused = tx.query_row("SELECT EXISTS(SELECT 1 FROM hub_previous_pins WHERE pin=?1)", [pin], |r| r.get::<_,bool>(0))?;
+    if current.as_deref() != Some(from) || pin == from || reused {
+        return Ok(None);
+    }
+    tx.execute("INSERT INTO hub_previous_pins VALUES(?1,?2)", params![from,now])?;
+    tx.execute_batch("DROP TRIGGER hub_protect_pin;")?;
+    tx.execute("UPDATE hub_verifier SET pin=?1 WHERE id=1", [pin])?;
+    protect_pin(tx)?;
+    let again = tx.execute(
+        "UPDATE hub_checks SET attempts=CASE WHEN state='running' THEN max(attempts-1,0) ELSE 0 END,
+                state='queued',lease=NULL,deadline=NULL
+         WHERE state='running' OR (state='exact' AND EXISTS(
+             SELECT 1 FROM hub_tasks t WHERE t.token=hub_checks.token AND t.status='submitted'))", [],
+    )?;
+    tx.execute("UPDATE hub_checker SET last_contact=NULL,paused=0 WHERE id=1", [])?;
+    Ok(Some(again))
 }
 
 pub fn enabled(db: &Connection) -> rusqlite::Result<bool> {
@@ -368,6 +399,43 @@ mod tests {
         assert!(db.execute("UPDATE hub_verifier SET pin=NULL", []).is_err());
         db::configure_verifier(&mut db, Some(PIN)).unwrap();
         assert_eq!(status(&mut db, 10), "exact");
+    }
+
+    #[test]
+    fn extended_pin_keeps_accepted_work_and_checks_the_rest_again() {
+        let mut db = board();
+        let new = "e".repeat(64);
+        let key = db::configure_verifier(&mut db, Some(PIN)).unwrap().unwrap();
+        let digest: [u8;32] = Sha256::digest(key).into();
+        store::import(&mut db, &[("fn2".into(), 5), ("fn3".into(), 5), ("fn4".into(), 5)], 1).unwrap();
+        let mut tokens = Vec::new();
+        for id in ["fn1", "fn2", "fn3", "fn4"] {
+            let task = store::act(&mut db, "alice", false, Claim(id), 2, 30).unwrap().unwrap();
+            let token = task["token"].as_i64().unwrap();
+            store::act(&mut db, "alice", false, Submit(id, token, "result", Some(CPP), "none"), 3, 30).unwrap();
+            tokens.push(token);
+        }
+        for outcome in ["exact", "exact", "mismatch"] {
+            let job = acquire(&mut db, 4);
+            complete(&mut db, report(&job, outcome), 5).unwrap();
+        }
+        store::act(&mut db, "peer", true, Accept("fn1", tokens[0]), 6, 30).unwrap();
+        let running = acquire(&mut db, 7);
+        for (from, pin) in [(new.as_str(), new.as_str()), (new.as_str(), PIN), (PIN, PIN), (PIN, "bad")] {
+            assert!(db::extend_verifier(&mut db, from, pin, 8).is_err());
+        }
+        assert_eq!(db::extend_verifier(&mut db, PIN, &new, 8).unwrap(), 2);
+        let states: Vec<String> = tokens.iter().map(|t| db.query_row(
+            "SELECT state FROM hub_checks WHERE token=?1", [t], |r| r.get(0)).unwrap()).collect();
+        assert_eq!(states, ["exact", "queued", "mismatch", "queued"]);
+        assert!(authorized(&db, &digest).unwrap());
+        assert!(matches!(complete(&mut db, report(&running, "exact"), 9), Err(Error::WrongPin)));
+        assert!(store::act(&mut db, "peer", true, Accept("fn2", tokens[1]), 9, 30).is_err());
+        assert!(db.execute("UPDATE hub_verifier SET pin=?1", [PIN]).is_err());
+        assert!(db::extend_verifier(&mut db, &new, PIN, 9).is_err());
+        assert!(db::configure_verifier(&mut db, Some(PIN)).is_err());
+        let tx = db.transaction().unwrap();
+        assert_eq!(next(&tx, "demo", &new, 9, None).unwrap()["job"]["id"], "fn2");
     }
 
     #[test]
