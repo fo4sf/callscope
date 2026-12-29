@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 type Result<T> = std::result::Result<T, &'static str>;
-const USAGE: &str = "callscope-verifier pin CONFIG | check CONFIG PIN | once CONFIG PIN | run CONFIG PIN | drain CONFIG PIN | release CONFIG PIN TOKEN SHA256
+const USAGE: &str = "callscope-verifier pin CONFIG | extends OLD NEW | check CONFIG PIN | once CONFIG PIN | run CONFIG PIN | drain CONFIG PIN | release CONFIG PIN TOKEN SHA256
 Use CONFIG.settings.json for local screening and pause policy. Keep CALLSCOPE_VERIFIER_KEY private.";
 const CONFIG_ERROR: &str = "invalid private verifier configuration";
 const PROTOCOL_ERROR: &str = "untrusted verification response rejected";
@@ -30,7 +30,7 @@ struct Config {
     functions: Vec<Function>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Function {
     id: String,
@@ -153,6 +153,21 @@ fn load(path: &Path) -> Result<Bundle> {
     Ok(Bundle {origin:c.origin,project:c.project,tools,targets,pin:format!("{:x}",hash.finalize())})
 }
 
+/// Every old function must be unchanged, down to its target bytes, and the
+/// board, project and compiler must be the same. Returns how many were added.
+fn extends(old: &Bundle, new: &Bundle) -> Result<usize> {
+    if old.origin != new.origin || old.project != new.project || old.tools != new.tools {
+        return Err("the board, project or compiler differs");
+    }
+    if old.targets.iter().any(|(id, target)| new.targets.get(id) != Some(target)) {
+        return Err("a function of the old configuration is missing or changed");
+    }
+    match new.targets.len() - old.targets.len() {
+        0 => Err("the new configuration adds no function"),
+        added => Ok(added),
+    }
+}
+
 fn self_test(tools:&sandbox::Tools, policy:sandbox::Limits) -> Result<()> {
     let limits = sandbox::Limits {
         scratch_volume: policy.scratch_volume,
@@ -222,6 +237,12 @@ pub fn run() -> Result<()> {
     if matches!(args.as_slice(),[cmd] if cmd=="--help" || cmd=="-h") {
         println!("{USAGE}");return Ok(());
     }
+    if let Some([old, new]) = args.strip_prefix(&["extends".to_string()]) {
+        let (old, new) = (load(Path::new(old))?, load(Path::new(new))?);
+        let added = extends(&old, &new)?;
+        println!("{}", json!({"from":old.pin,"pin":new.pin,"added":added,"functions":new.targets.len()}));
+        return Ok(());
+    }
     let (pin_only,cmd,path,pin)=match args.as_slice() {
         [op,path] if op=="pin" => (true,op,path,""),
         [op,path,pin] if matches!(op.as_str(),"check"|"once"|"run"|"drain") => (false,op,path,pin.as_str()),
@@ -261,6 +282,31 @@ mod tests {
             assert!(!self_contained(bad));
         }
         for bad in ["/I.", "/link","@a","/Foalt.obj","/O2 /I.", "/MD\""] {assert!(!allowed(bad))}
+    }
+    #[test]
+    fn an_extension_only_adds_functions() {
+        let bundle = |sizes: &[(&str, usize, u8)]| Bundle {
+            origin: "https://example.test".into(), project: "demo".into(), tools: vec![("cl.exe", vec![1])],
+            targets: sizes.iter().map(|&(id, bytes, fill)| (id.to_string(), (Function {
+                id: id.into(), symbol: id.into(), offset: 0, bytes, address: 0, flags: vec!["/O2".into()],
+                bindings: BTreeMap::new(),
+            }, vec![fill; bytes]))).collect(),
+            pin: String::new(),
+        };
+        let old = bundle(&[("a", 4, 1), ("b", 5, 1)]);
+        assert_eq!(extends(&old, &bundle(&[("a", 4, 1), ("b", 5, 1), ("c", 6, 1), ("d", 7, 1)])), Ok(2));
+        for wrong in [&[("a", 4, 1), ("b", 5, 1)][..], &[("a", 4, 1), ("c", 5, 1), ("d", 5, 1)],
+                      &[("a", 4, 1), ("b", 6, 1), ("c", 5, 1)], &[("a", 4, 1), ("b", 5, 2), ("c", 5, 1)], &[("a", 4, 1)]] {
+            assert!(extends(&old, &bundle(wrong)).is_err());
+        }
+        let mut other = bundle(&[("a", 4, 1), ("b", 5, 1), ("c", 6, 1)]);
+        other.targets.get_mut("a").unwrap().0.bindings.insert("x".into(), 1);
+        assert!(extends(&old, &other).is_err());
+        for change in [|b: &mut Bundle| b.tools[0].1.push(2), |b: &mut Bundle| b.project.push('x'), |b: &mut Bundle| b.origin.push('x')] {
+            let mut other = bundle(&[("a", 4, 1), ("b", 5, 1), ("c", 6, 1)]);
+            change(&mut other);
+            assert!(extends(&old, &other).is_err());
+        }
     }
     #[test]
     fn job_cannot_change_identity_or_private_settings() {

@@ -257,16 +257,24 @@ fn check(
     address.checked_add(text.code.len() as u64)?;
     let mut same = text.code.len() == expected.len();
     let mut cursor = 0;
+    let mut instruction_end = 0;
     for entry in text.relocations.as_chunks::<10>().0 {
         let offset = dword(entry, 0) as usize;
         let index = dword(entry, 4) as usize;
-        if word(entry, 8) != 4 || offset < cursor {
-            return None; // only ordered, non-overlapping IMAGE_REL_AMD64_REL32
+        // IMAGE_REL_AMD64_REL32, or REL32_1 to REL32_5 when an immediate of
+        // that many bytes ends the instruction. Ordered and never overlapping.
+        let trailing = usize::from(word(entry, 8)).checked_sub(4).filter(|n| *n <= 5)?;
+        if offset < instruction_end {
+            return None;
         }
         let end = offset.checked_add(4)?;
+        instruction_end = end.checked_add(trailing)?;
+        if instruction_end > text.code.len() {
+            return None;
+        }
         let addend = i32::from_le_bytes(text.code.get(offset..end)?.try_into().ok()?);
         let destination = externals.get(&index)?.checked_add_signed(i64::from(addend))?;
-        let after = address.checked_add(end as u64)?;
+        let after = address.checked_add(instruction_end as u64)?;
         let delta = i32::try_from(i128::from(destination) - i128::from(after)).ok()?;
         same &= expected.get(cursor..offset) == Some(&text.code[cursor..offset])
             && expected.get(offset..end) == Some(&delta.to_le_bytes()[..]);
@@ -429,6 +437,41 @@ mod tests {
     }
 
     #[test]
+    fn trailing_immediates_move_the_relative_base_and_stay_compared() {
+        // compare dword ptr [other+8], immediate, for each immediate length
+        for trailing in 0..=5u8 {
+            let mut code = vec![0x81, 8, 0, 0, 0];
+            code.extend((0..trailing).map(|n| 0x70 + n));
+            let mut obj = fixture(&code, &[1]);
+            obj[CODE + code.len() + 8] = 4 + trailing;
+            let mut want = code.clone();
+            want[1..5].copy_from_slice(&(300 + 8 - (100 + 5 + i32::from(trailing))).to_le_bytes());
+            let pinned = BTreeMap::from([("other".into(), 300)]);
+            let verdict = |obj: &[u8], want: &[u8]| compare(obj, FN, want, 100, &pinned);
+            assert_eq!(verdict(&obj, &want), "exact");
+            for at in 0..want.len() {
+                let mut wrong = want.clone();
+                wrong[at] ^= 1;
+                assert_eq!(verdict(&obj, &wrong), "mismatch", "byte {at}");
+            }
+            // The same bytes under a different type, or without room for the immediate.
+            let mut other = obj.clone();
+            other[CODE + code.len() + 8] = if trailing == 0 { 5 } else { 3 + trailing };
+            assert_eq!(verdict(&other, &want), if trailing == 0 { "unsupported" } else { "mismatch" });
+            for kind in [3, 10, 11] {
+                other[CODE + code.len() + 8] = kind;
+                assert_eq!(verdict(&other, &want), "unsupported");
+            }
+        }
+        // A second reference may not start inside the first one's immediate.
+        let code = [0x81, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut obj = fixture(&code, &[1, 6]);
+        assert_eq!(compare(&obj, FN, &code, 100, &BTreeMap::from([("other".into(), 105)])), "mismatch");
+        obj[CODE + code.len() + 8] = 6;
+        assert_eq!(compare(&obj, FN, &code, 100, &BTreeMap::from([("other".into(), 105)])), "unsupported");
+    }
+
+    #[test]
     fn reject_ambiguous_symbols_and_malformed_layouts() {
         let data = [1, 2, 3];
         let obj = fixture(&data, &[]);
@@ -465,7 +508,7 @@ mod tests {
         let reloc = CODE + code.len();
         for (at, byte) in [
             (44, CODE as u8), (52, 2), (reloc + 4, 1), (reloc + 4, 3), (reloc + 4, 4),
-            (reloc + 8, 0), (reloc + 8, 5), (reloc + 8, 0x0b), (reloc + 10 + 52, 105),
+            (reloc + 8, 0), (reloc + 8, 3), (reloc + 8, 0x0a), (reloc + 8, 0x0b), (reloc + 10 + 52, 105),
         ] {
             let mut altered = obj.clone();
             altered[at] = byte;

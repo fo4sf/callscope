@@ -220,6 +220,39 @@ test("verification requires source at submission, fences rotated keys and skips 
   assert.equal(await take(resumed), null);
 });
 
+test("adding functions replaces the pin once, keeps claims and accepted work and checks the rest again", async t => {
+  const { api, admin, worker, peer, cli } = await fixture(t);
+  const verifier = JSON.parse(cli("enable-verification", "--pin", pin)).key;
+  await api("import", admin, { functions: [first, second] });
+  const sent = [];
+  for (let i = 0; i < 2; i++) {
+    const { id, token } = (await api("next", worker, {})).task;
+    await api("submit", worker, { id, token, reference: "fixture", source: `int source${i}(){return ${i};}` });
+    const { job } = await api("verify-next", verifier, { pin });
+    await api("verify-finish", verifier, { pin, id, token, source_sha256: job.source_sha256, lease: job.lease, outcome: "exact" });
+    sent.push({ id, token });
+  }
+  await api("accept", peer, sent[0]);
+  for (const [from, to] of [[otherPin, pin], [pin, pin], [otherPin, otherPin], [pin, "x"]]) {
+    assert.throws(() => cli("extend-verification", "--from", from, "--pin", to));
+  }
+  assert.throws(() => cli("extend-verification", "--pin", otherPin));
+  assert.deepEqual(JSON.parse(cli("extend-verification", "--from", pin, "--pin", otherPin)), { extended: true, checked_again: 1 });
+  assert.throws(() => cli("extend-verification", "--from", otherPin, "--pin", pin));
+  await api("import", admin, { functions: [["added-later", 9]] });
+  const view = await api("board", worker);
+  const state = id => { const row = view.tasks.find(r => r.id === id); return [row.status, row.verification]; };
+  assert.deepEqual(state(sent[0].id), ["accepted", "exact"]);
+  assert.deepEqual(state(sent[1].id), ["submitted", "queued"]);
+  assert.deepEqual(state("added-later"), ["ready", null]);
+  await api("accept", peer, sent[1], 409);
+  await api("verify-next", verifier, { pin }, 403);
+  const { job } = await api("verify-next", verifier, { pin: otherPin });
+  assert.equal(job.id, sent[1].id);
+  await api("verify-finish", verifier, { pin: otherPin, ...sent[1], source_sha256: job.source_sha256, lease: job.lease, outcome: "exact" });
+  await api("accept", peer, sent[1]);
+});
+
 test("worker-only leases bind exact source and gate independent review without public result leakage", async t => {
   const { api, admin, worker, peer, cli, restart } = await fixture(t);
   const verifier = JSON.parse(cli("enable-verification", "--pin", pin)).key;
