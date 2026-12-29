@@ -93,7 +93,7 @@ impl Sid {
         if hr<0 || p.is_null() {return Err(io::Error::other(format!("AppContainer profile creation failed ({hr:#x})")))}
         Ok(Self(p,label))
     }
-    fn directory(&self,path:&Path,writable:bool)->Result<()>{
+    fn directory_security(&self,writable:bool)->Result<Local>{
         // The SID is OS-generated. Everything allocated by the conversion APIs
         // remains alive for CreateDirectoryW and is released by Local.
         unsafe {
@@ -109,9 +109,14 @@ impl Sid {
             let sd=wide(format!("D:P(A;OICI;FA;;;{owner})(A;OICI;FA;;;SY)(A;OICI;{rights};;;{sid}){label}"));
             let mut desc=null_mut();
             check(ConvertStringSecurityDescriptorToSecurityDescriptorW(sd.as_ptr(),1,&mut desc,null_mut()))?;
-            let _desc=Local(desc);
+            Ok(Local(desc))
+        }
+    }
+    fn directory(&self,path:&Path,writable:bool)->Result<()>{
+        let desc=self.directory_security(writable)?;
+        unsafe {
             let sa=SECURITY_ATTRIBUTES{nLength:size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor:desc,bInheritHandle:0};
+                lpSecurityDescriptor:desc.0,bInheritHandle:0};
             check(CreateDirectoryW(wide(path).as_ptr(),&sa))
         }
     }
@@ -135,6 +140,67 @@ fn owner_sid()->Result<String>{
 const COMPILER: &str = "CallScope.Verifier.";
 const SCREEN: &str = "CallScope.Screen.";
 const BOUNDED: &str = "CallScope.Scratch.";
+
+// Windows replaces the supplied TMP/TEMP with the new package's AC/Temp
+// during AppContainer startup. In bounded mode that second directory must
+// not be writable by the package. Restrict only the freshly created profile,
+// by handle, and keep it open without delete sharing until the child exits.
+impl Sid {
+    fn restrict_package_temp(&self) -> Result<fs::File> {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use std::os::windows::ffi::OsStringExt;
+        let invalid = || io::Error::other("unexpected compiler profile directory");
+        let name = String::from_utf16(&self.1[..self.1.len()-1]).map_err(|_|invalid())?;
+        if !name.starts_with(COMPILER) {return Err(invalid())}
+        // SAFETY: the SID belongs to this newly created, unique profile. Copy
+        // the returned NUL-terminated directory before releasing the OS buffer.
+        let ac = unsafe {
+            let mut s = null_mut();
+            check(ConvertSidToStringSidW(self.0, &mut s))?;
+            let _s = Local(s.cast());
+            let mut path = null_mut();
+            if GetAppContainerFolderPath(s, &mut path) < 0 || path.is_null() {
+                return Err(invalid());
+            }
+            let mut n=0;
+            while *path.add(n)!=0 {n+=1;}
+            let dir=std::ffi::OsString::from_wide(std::slice::from_raw_parts(path,n));
+            CoTaskMemFree(path.cast());
+            PathBuf::from(dir)
+        };
+        let profile=ac.parent().ok_or_else(invalid)?;
+        if !ac.is_absolute() || !ac.ends_with("AC") ||
+            !profile.file_name().is_some_and(|p|p.eq_ignore_ascii_case(&name)) {
+            return Err(invalid());
+        }
+        let temp=ac.join("Temp");
+        for path in [profile, &ac, &temp] {
+            let meta=fs::symlink_metadata(path)?;
+            if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(invalid());
+            }
+        }
+        let dir=fs::File::options().access_mode(WRITE_DAC | FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&temp)?;
+        if dir.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || fs::read_dir(&temp)?.next().is_some() {
+            return Err(invalid());
+        }
+        let desc=self.directory_security(false)?;
+        // SAFETY: the handle and descriptor remain valid until the ACL is set.
+        unsafe {
+            let (mut present,mut defaulted,mut acl)=(0,0,null_mut());
+            check(GetSecurityDescriptorDacl(desc.0,&mut present,&mut acl,&mut defaulted))?;
+            if present==0 || acl.is_null() {return Err(invalid())}
+            let code=SetSecurityInfo(dir.as_raw_handle(),SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION|PROTECTED_DACL_SECURITY_INFORMATION,
+                null_mut(),null_mut(),acl,null());
+            if code!=ERROR_SUCCESS {return Err(io::Error::from_raw_os_error(code as i32))}
+        }
+        Ok(dir)
+    }
+}
 
 // The marker outlives a hard kill. Its exclusive handle prevents another
 // checker starting up at the same time from removing a live job.
@@ -440,6 +506,9 @@ fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:
     let alias = stage("verified compiler directory", budget.scratch_volume
         .map(|v| v.compiler_path(tmp, budget.scratch_mib)).transpose())?;
     let compiler_dir = alias.as_ref().map_or(tmp, |(path, _guard)| path.as_path());
+    let _profile_temp = if alias.is_some() {
+        Some(stage("package temp restriction", sid.restrict_package_temp())?)
+    } else { None };
     let cwd=wide(compiler_dir);
     let files = if alias.is_some() {
         // Resolve both I/O paths explicitly on the verified volume.

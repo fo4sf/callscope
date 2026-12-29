@@ -98,13 +98,25 @@ mod proof {
             let status = |stage, error: io::Error| -> ! {
                 std::process::exit(stage * 10000 + error.raw_os_error().unwrap_or(9999));
             };
-            let file = tmp.join("candidate.cpp");
+            let file = PathBuf::from(env::args().next_back().unwrap());
+            let folder = file.parent().unwrap();
             let contents = fs::read(&file).unwrap_or_else(|e| status(1,e));
             assert_eq!(contents, b"volume-access");
-            let output = tmp.join(LEAF);
+            let output = folder.join(LEAF);
             fs::write(&output, b"probe").unwrap_or_else(|e| status(2,e));
             let cwd = env::current_dir().unwrap_or_else(|e| status(3,e));
-            if cwd != tmp {std::process::exit(40000)}
+            if cwd != folder {std::process::exit(40000)}
+            // Windows may replace the requested TEMP/TMP during startup.
+            // If it did, prove the package cannot write to the alternate path.
+            for path in [tmp,env::temp_dir(), PathBuf::from(env::var_os("TEMP").unwrap())] {
+                if path == folder {continue}
+                if !path.ends_with("AC/Temp") {std::process::exit(60000)}
+                match fs::File::create_new(path.join("bounded-probe.tmp")) {
+                    Err(e) if e.raw_os_error()==Some(5) => {}
+                    Err(e) => status(7,e),
+                    Ok(_) => std::process::exit(80000),
+                }
+            }
             let relative = fs::read("candidate.cpp").unwrap_or_else(|e| status(5,e));
             assert_eq!(relative, contents);
             return Ok(());
@@ -327,7 +339,7 @@ mod proof {
             }
             _ => panic!("workspace access control did not finish"),
         }
-        println!("bounded_volume_ci cwd, source read and object write verified");
+        println!("bounded_volume_ci cwd, source read, object write and alternate temp policy verified");
         empty()?;
         let result = sandbox::compile(&tools, &[], "volume-once\ninside", &limits)?;
         empty()?;
