@@ -212,6 +212,9 @@ mod tests {
                 }
             };
             drop(server);
+            // Winsock can carry nonblocking mode over from the listener.
+            // Wait for the headers even when accept wins the race with send.
+            socket.set_nonblocking(false).unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut reader = BufReader::new(&socket);
             let headers: Vec<_> = reader.by_ref().lines().map(|s| s.unwrap())
