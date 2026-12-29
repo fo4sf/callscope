@@ -1,0 +1,4 @@
+# Embedded resources must have the same bytes across local checkouts.
+# Independent replay includes the verification adapter digest.
+crates/cli/src/work/c2_adapter.py text eol=lf
+crates/cli/src/work/board.html text eol=lf

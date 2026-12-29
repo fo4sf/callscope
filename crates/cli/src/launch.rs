@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 const DEFAULT_PORT: u16 = 7842;
 /// The log that is shown when no files were dropped; it lies next to the program.
 const DEFAULT_LOG: &str = "progress.jsonl";
+const DEFAULT_QUEUE: &str = "team.work.sqlite3";
 
 /// Whether this process was started from Explorer and so has a console window of its own.
 pub fn started_from_explorer() -> bool {
@@ -33,7 +34,7 @@ fn own_console() -> bool {
     false
 }
 
-/// The `view` command line for a double-click (`args` is empty) or for dropped files.
+/// The viewer or team board for a double-click or for dropped files.
 /// `None` means that `args` is a normal command line.
 pub fn page_command(args: &[String], exe_dir: &Path) -> Result<Option<Vec<String>>, String> {
     page_command_on_port(args, exe_dir, DEFAULT_PORT)
@@ -46,6 +47,10 @@ fn page_command_on_port(
 ) -> Result<Option<Vec<String>>, String> {
     let mut cmd = vec!["view".to_string(), "--open".to_string()];
     if args.is_empty() {
+        let queue = exe_dir.join(DEFAULT_QUEUE);
+        if queue.is_file() && is_queue(&queue)? {
+            return Ok(Some(board_command(queue.display().to_string())));
+        }
         cmd.push("--progress".to_string());
         cmd.push(exe_dir.join(DEFAULT_LOG).display().to_string());
     } else {
@@ -53,6 +58,12 @@ fn page_command_on_port(
             return Ok(None);
         }
         for arg in args {
+            if is_queue(Path::new(arg))? {
+                if args.len() != 1 {
+                    return Err("Drop one work queue by itself to open the team board.".into());
+                }
+                return Ok(Some(board_command(arg.clone())));
+            }
             let flag = view_flag(Path::new(arg))?;
             if cmd.iter().any(|c| c == flag) {
                 return Err(format!(
@@ -71,6 +82,21 @@ fn page_command_on_port(
     cmd.push("--port".to_string());
     cmd.push(port.to_string());
     Ok(Some(cmd))
+}
+
+fn is_queue(path: &Path) -> Result<bool, String> {
+    let mut header = [0u8; 72];
+    match File::open(path).and_then(|mut f| f.read_exact(&mut header)) {
+        Ok(()) => Ok(db::work::queue_header(&header)),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(format!("cannot read `{}`: {e}", path.display())),
+    }
+}
+
+fn board_command(queue: String) -> Vec<String> {
+    // Port zero binds an available loopback port even on a second double-click.
+    vec!["work".into(), "board".into(), "--queue".into(), queue,
+         "--port".into(), "0".into(), "--open".into()]
 }
 
 /// Which `view` option a file belongs to, from its content first and its name second.
@@ -133,6 +159,31 @@ mod tests {
         assert_eq!(cmd[..4], ["view", "--open", "--progress", log.as_str()]);
         crate::args::parse_args(cmd).expect("the command must be valid");
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn explorer_prefers_a_work_queue_and_drop_uses_content() {
+        let d = dir("queue");
+        let path = d.join(DEFAULT_QUEUE);
+        let log = d.join(DEFAULT_LOG);
+        fs::write(&log, b"").unwrap();
+        fs::write(&path, [0u8; 100]).unwrap();
+        assert_eq!(page_command(&[], &d).unwrap().unwrap()[0], "view");
+        fs::remove_file(&path).unwrap();
+        db::work::execute(&path, Some("demo"), Some("lead"),
+            db::work::Action::Add { brief: "Review" }, None).unwrap();
+        let before = fs::read(&path).unwrap();
+        let cmd = page_command(&[], &d).unwrap().unwrap();
+        assert_eq!(cmd, ["work", "board", "--queue", path.to_str().unwrap(), "--port", "0", "--open"]);
+        assert!(matches!(crate::args::parse_args(cmd).unwrap(), crate::args::CliAction::Work { .. }));
+        assert_eq!(before, fs::read(&path).unwrap());
+        let renamed = d.join("my queue.data");
+        fs::rename(path, &renamed).unwrap();
+        let drop = renamed.display().to_string();
+        assert_eq!(page_command(std::slice::from_ref(&drop), &d).unwrap().unwrap(), board_command(drop.clone()));
+        assert!(page_command(&[log.display().to_string(), drop], &d).is_err());
+        assert_eq!(page_command(&[], &d).unwrap().unwrap()[0], "view");
+        fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

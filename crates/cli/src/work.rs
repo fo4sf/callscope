@@ -10,26 +10,49 @@ use pe64::MemoryGuard;
 use serde_json::json;
 
 use crate::commands::CommandError;
+mod board;
+mod discover;
+mod verify;
 
 pub const HELP: &str = "\
 callscope work <operation> --queue <queue.sqlite3> [--json]
 
 Use a dedicated local SQLite file on one computer. Each write requires
 --agent <id>. Agent identities are cooperative and case-insensitive.
-Use symbolic task IDs and private evidence references. No files are uploaded
-or inspected. Acceptance records another agent's review, never a byte match.
+Use symbolic task IDs and private evidence references. Keep the queue private.
+Only verification of trusted local source compiles code. No fixture is run.
+
+  discover PE --agent ID [--min-size N] [--max-size N] [--named-only]
+              [--checkable-only] [--offset N] [--limit N | --all] [--dry-run] [--force-packed]
+  upgrade --agent ID                                Upgrade a v1 or v2 backup copy to v3
+  next    --agent ID --goal accepted|exact|exact_bytes --target N [--lease-seconds N]
+          Resume your existing lease or claim eligible work in one transaction.
+          Process claimed or resume. Back off on waiting. Stop on reached or exhausted.
+          Only accepted, independently replayed results count toward exact goals.
+  board   [--open] [--port N] [--seconds N]         Read-only local web board
+  snapshot [--task K] [--offset N] [--limit N] [--status S] [--search Q]
+  checks --task K                                   Last 100 verification receipts
+  verify  --agent ID --task K --token T --pe FILE --source FILE.cpp
+          --checker PATH/x64check.py --python PATH --compiler PATH/cl.exe
+          [--flags /O2,/GS-,/MT]                     Check a claimed function
+  replay  Same options as verify, as a reviewer      Read-only unless --record is supplied
+          [--record]                                Record a pending review for acceptance
 
   add     --task K --note BRIEF                      Create or seed a task
   claim   [--task K] [--lease-seconds N]             Claim a key or oldest available
   renew   --task K --token T [--lease-seconds N]     Reset lease from now
   release --task K --token T [--note TEXT]           Relinquish a lease
-  submit  --task K --token T --evidence REF [--note TEXT]
-  accept  --task K --token T [--note TEXT]           Independent review
+  submit  --task K --token T --evidence REF [--source FILE.cpp] [--note TEXT]
+  accept  --task K --token T [--source FILE.cpp] [--note TEXT]
   return  --task K --token T --note REASON           Requeue for another pass
   list    [--task K]                                 Inspect current assignments
   history [--task K]                                 Inspect ordered activity
 
-Only add can create a new file. Reusing a task key requires the same brief.
+Use work board --queue FILE --open to open a browser on this computer.
+On Windows, double-click beside team.work.sqlite3 or drop a queue onto the EXE.
+Only add and discover can create a new file. Reusing a key requires the same brief.
+Exact claims require the matching --source on submit and accept.
+The accepting reviewer must record the latest successful replay for exact credit.
 IDs use ASCII letters, digits, dash, dot, colon and underscore (1..128).
 Leases default to 3600 seconds (1..86400). Tokens are assignment IDs, not
 passwords. Use the current claim token for review, too. Results are JSON on
@@ -39,8 +62,7 @@ fn invalid(message: &str) -> DbError {
     DbError::Message(message.to_owned())
 }
 
-fn request(args: &[String], guard: &MemoryGuard) -> Result<Reply, DbError> {
-    let (op, rest) = args.split_first().ok_or_else(|| invalid("missing work operation"))?;
+fn flags(rest: &[String]) -> Result<BTreeMap<&str, &str>, DbError> {
     let mut flags = BTreeMap::new();
     let mut iter = rest.iter().map(String::as_str);
     while let Some(arg) = iter.next() {
@@ -53,11 +75,39 @@ fn request(args: &[String], guard: &MemoryGuard) -> Result<Reply, DbError> {
             return Err(invalid("blank or repeated work option"));
         }
     }
+    Ok(flags)
+}
+
+fn request(args: &[String], guard: &MemoryGuard) -> Result<serde_json::Value, DbError> {
+    let (op, rest) = args.split_first().ok_or_else(|| invalid("missing work operation"))?;
+    match op.as_str() {
+        "discover" => return discover::run(rest,guard),
+        "board" | "snapshot" => return board::run(rest,guard,op=="board"),
+        "verify" | "replay" => return verify::run(rest, guard, op == "replay"),
+        _ => {}
+    }
+    let mut flags=flags(rest)?;
     let queue = flags.remove("--queue").ok_or_else(|| invalid("--queue is required"))?;
     let task = flags.remove("--task");
+    if op=="upgrade" {
+        let agent = flags.remove("--agent").ok_or_else(|| invalid("missing --agent"))?;
+        if task.is_some() || !flags.is_empty() || !export::check_clean_room_leaks(agent).is_empty() {
+            return Err(invalid("upgrade expects a queue copy and a symbolic agent ID"));
+        }
+        return work::upgrade_queue(Path::new(queue),agent,guard);
+    }
+    if op=="checks" {
+        if !flags.is_empty() {return Err(invalid("unexpected checks option"));}
+        return work::checks(Path::new(queue),task.ok_or_else(||invalid("missing --task"))?,guard);
+    }
+    let digest = if matches!(op.as_str(),"submit" | "accept") {
+        flags.remove("--source").map(|s| {
+            std::fs::read(s).map(|b|pe64::sha256_hex(&b)).map_err(|_|invalid("cannot read --source"))
+        }).transpose()?
+    } else { None };
     let agent = flags.remove("--agent");
     let note = flags.remove("--note");
-    for value in [task, agent, note, flags.get("--evidence").copied()].into_iter().flatten() {
+    for value in [task.filter(|s| !work::Function::is_key(s)), agent, note, flags.get("--evidence").copied()].into_iter().flatten() {
         if value.len() > 1024 || !export::check_clean_room_leaks(value).is_empty() {
             return Err(invalid("use short symbolic IDs, notes and evidence references without raw binary details"));
         }
@@ -72,6 +122,17 @@ fn request(args: &[String], guard: &MemoryGuard) -> Result<Reply, DbError> {
     };
     if note.is_some() && !matches!(op.as_str(), "add" | "release" | "submit" | "return" | "accept") {
         return Err(invalid("unexpected --note"));
+    }
+    if op == "next" {
+        let agent = agent.ok_or_else(|| invalid("next requires --agent"))?;
+        let goal = flags.remove("--goal").ok_or_else(|| invalid("next requires --goal"))?;
+        let target = flags.remove("--target").and_then(|s| s.parse::<i64>().ok())
+            .ok_or_else(|| invalid("next requires an integer --target"))?;
+        let lease = seconds(flags.remove("--lease-seconds"))?;
+        if task.is_some() || !flags.is_empty() {
+            return Err(invalid("next selects the task. Use --agent, --goal, --target and optional --lease-seconds"));
+        }
+        return work::next_task(Path::new(queue), agent, goal, target, lease, guard);
     }
     let action = match op.as_str() {
         "list" => Action::List,
@@ -98,16 +159,18 @@ fn request(args: &[String], guard: &MemoryGuard) -> Result<Reply, DbError> {
     if !flags.is_empty() {
         return Err(invalid("unexpected work option, see 'callscope work --help'"));
     }
-    work::execute(Path::new(queue), task, agent, action, Some(guard))
+    let reply: Reply = work::execute_with_source(Path::new(queue), task, agent, action, Some(guard), digest.as_deref())?;
+    Ok(json!(reply))
 }
 
 pub fn run(args: &[String], guard: &MemoryGuard) -> Result<ExitCode, CommandError> {
     let (body, exit) = match request(args, guard) {
-        Ok(reply) => {
-            let mut body = json!(reply);
-            body["ok"] = json!(true);
-            body["schema"] = json!("callscope.work.v1");
-            (body, ExitCode::SUCCESS)
+        Ok(mut body) => {
+            let success = !matches!(body["op"].as_str(), Some("verify" | "replay"))
+                || body["status"] == "exact";
+            body["ok"] = json!(success);
+            if body["schema"].is_null() { body["schema"] = json!("callscope.work.v1"); }
+            (body, if success { ExitCode::SUCCESS } else { ExitCode::FAILURE })
         }
         Err(err) => {
             let exit = if matches!(err, DbError::MemoryLimit(_)) { ExitCode::from(3) } else { ExitCode::FAILURE };

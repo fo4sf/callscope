@@ -1,0 +1,963 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CallScope · Team board</title>
+<style>
+:root {
+  color-scheme:dark;
+  --bg:#090e15; --panel:#101721; --raised:#151f2c; --line:#263140;
+  --ink:#edf3fb; --dim:#9aaabe; --muted:#8192aa;
+  --accent:#57ded0; --blue:#80b5ff; --amber:#ffc079; --violet:#c2a1ff; --green:#83dda5;
+  --mono:"Cascadia Mono","SFMono-Regular",Consolas,monospace;
+}
+* {box-sizing:border-box}
+body {margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 "Segoe UI",system-ui,sans-serif; font-variant-numeric:tabular-nums}
+button,input,select {font:inherit; color:inherit}
+button {cursor:pointer; background:none; border:none; padding:0}
+button:disabled {cursor:default; opacity:.48}
+:focus-visible {outline:2px solid var(--accent); outline-offset:2px}
+input,select,.control {border:1px solid #303d4d; border-radius:8px; background:var(--bg); min-width:0; padding:8px 11px}
+input::placeholder {color:var(--muted)}
+input:focus,select:focus,.control:focus-within {outline:0; border-color:var(--accent)}
+.control {display:flex; align-items:center; gap:9px; color:var(--dim); padding:0 10px}
+.control input {background:none; border:0; padding:8px 0; width:100%; color:var(--ink)}
+h1,h2,h3,p,dl,dd {margin:0}
+h1 {font-size:29px; letter-spacing:-.035em; line-height:1.2}
+h2 {font-size:16px; letter-spacing:-.012em; font-weight:600}
+h3 {font-size:14px}
+small,.caption {font-size:12px; color:var(--dim)}
+.mono,code {font-family:var(--mono); font-size:13px}
+.clip {overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:block; min-width:0}
+.flex,.between {display:flex; align-items:center; gap:10px; min-width:0}
+.between {justify-content:space-between}
+.icon {display:inline-flex; align-items:center; justify-content:center; flex:none}
+.icon svg {width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round}
+.frame {max-width:1580px; width:94%; margin:auto}
+header {background:#0e151f; border-bottom:1px solid var(--line)}
+header .frame {min-height:68px}
+.brand {font-size:21px; font-weight:650; letter-spacing:-.045em; gap:9px}
+.brand svg {width:33px; height:33px; color:var(--accent)}
+.section {font-size:14px; font-weight:500; letter-spacing:0; margin-left:9px; padding-left:19px; border-left:1px solid #354354; color:var(--dim)}
+#live {font-size:13px; gap:8px; color:var(--dim)}
+#live::before,.pill::before {content:""; display:inline-block; background:currentColor; height:6px; width:6px; border-radius:50%}
+#live.online {color:var(--green)}
+#updated {font-size:12px; color:var(--dim)}
+#live.online::before {box-shadow:0 0 0 4px #83dda512}
+.square {width:33px; height:33px; border-radius:7px; color:var(--dim)}
+.square:not(:disabled):hover, .event:hover {background:var(--raised); color:white}
+.identity {width:172px; font-size:13px; margin-left:4px}
+.intro {padding:28px 0 24px; gap:24px}
+.intro>div {min-width:0}
+#queue {margin-top:7px; font-family:var(--mono)}
+.progress {width:clamp(270px,28%,385px); flex:none; font-size:13px}
+.progress strong {color:var(--accent)}
+#goalEdit,#goalClear {color:var(--accent); font-size:12px; white-space:nowrap; text-decoration:underline; text-underline-offset:3px}
+#goalStatus {color:var(--accent)}
+#goalEditor {margin-bottom:16px; padding:14px 18px; flex-wrap:wrap; font-size:13px}
+#goalEditor .flex {flex-wrap:wrap}
+#goalEditor button {padding:8px}
+#goalApply {background:var(--accent); color:#082522; border-radius:7px; font-weight:600}
+#goalTarget {width:115px}
+#goalRun {margin-bottom:16px; padding:12px 16px; font-size:13px}
+#goalRun>div {min-width:0}
+#goalCommand {margin-top:5px; padding:6px 9px; white-space:pre; overflow-x:auto}
+#goalCopy {flex:none; font-size:13px}
+#goalCopied {color:var(--accent)}
+#watch {margin-bottom:18px}
+#watch .heading {padding-block:11px; flex-wrap:wrap; gap:5px 16px}
+#watchers {display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,275px),1fr)); max-height:210px; overflow:auto; scrollbar-color:#344355 transparent}
+#watchers button {min-width:0; text-align:left; padding:10px 18px; border-top:1px solid var(--line); box-shadow:inset -1px 0 var(--line)}
+#watchers button:is(:focus-visible,:hover) {background:var(--raised); outline-offset:-3px}
+#watchers .mono {margin:4px 0 2px; color:#cae2ff}
+#watchers .caption {white-space:nowrap; flex:none}
+#watchers b {font-weight:600}
+#watchers .icon {color:var(--muted)}
+#watchers .between {gap:6px}
+#watchers .counts {font-size:12px; color:var(--tone)}
+progress {appearance:none; border:none; border-radius:4px; overflow:hidden; background:var(--line); height:6px; display:block; width:100%; margin:8px 0}
+progress::-webkit-progress-bar {background:var(--line)}
+progress::-webkit-progress-value {background:var(--accent)}
+progress::-moz-progress-bar {background:var(--accent)}
+.panel {background:var(--panel); border:1px solid var(--line); border-radius:13px; overflow:hidden}
+#filters {display:grid; grid-template-columns:repeat(7,1fr); margin-bottom:20px}
+.filter {text-align:left; position:relative; padding:16px 12% 12px; border-right:1px solid var(--line)}
+.filter:last-child {border:none}
+.filter[aria-pressed=true] {background:#162530; box-shadow:inset 0 -3px var(--tone)}
+.filter:hover {background:#182432}
+.filter:focus-visible {outline-offset:-3px}
+.filter .flex {color:#bbc8d9; font-size:13px; font-weight:500; gap:7px}
+.filter .icon,.filter[aria-pressed=true] .flex,.check {color:var(--tone)}
+.filter b {display:block; font-size:clamp(20px,2vw,28px); font-weight:600; letter-spacing:-.04em; margin-top:4px; overflow-wrap:anywhere}
+.workspace {display:grid; grid-template-columns:minmax(0,1fr) clamp(298px,24%,360px); gap:20px; align-items:start; margin-bottom:30px}
+aside {display:grid; gap:18px; min-width:0}
+.heading {padding:16px 19px}
+.counter,kbd {font:12px/1.5 var(--mono); color:#b9c8dd; border-radius:5px; padding:1px 6px; background:#233043}
+kbd {background:none; border:1px solid var(--line); color:var(--dim)}
+.search {width:min(58%,320px); font-size:13px}
+.scroller {overflow:auto; max-height:max(450px,calc(100vh - 430px)); scrollbar-color:#344355 transparent}
+table {border-collapse:collapse; table-layout:fixed; width:100%; font-size:13px; text-align:left}
+th {position:sticky; top:0; z-index:1; padding:10px 8px; font-size:12px; color:var(--dim); background:#151e2a; font-weight:500}
+td {padding:12px 8px; border-bottom:1px solid #202a38}
+td:first-child,th:first-child {padding-left:19px}
+td:last-child,th:last-child {padding-right:19px}
+tbody tr:last-child td {border-bottom:none}
+.num {text-align:right}
+#rows tr {cursor:pointer}
+#rows tr:hover,#rows tr:focus-within {background:#182432}
+#rows button {width:100%; text-align:left; font-weight:600}
+#rows button:hover {color:var(--accent)}
+#rows small {margin-top:3px}
+.size {width:10%}
+.status {width:116px}
+.agent {width:16%}
+.lease {width:84px}
+.result {width:100px}
+.arrow {width:38px; color:var(--muted)}
+.arrow .icon {vertical-align:middle}
+.pill {display:inline-flex; align-items:center; gap:7px; color:var(--tone); background:color-mix(in srgb,var(--tone) 10%,transparent); padding:4px 9px; font-size:12px; font-weight:500; border-radius:20px}
+.check {font-size:12px; gap:5px}
+.check svg {width:15px; height:15px}
+.pager {border-top:1px solid var(--line); padding:10px 16px 10px 19px}
+.pager {flex-wrap:wrap}
+.pager button {border:1px solid var(--line)}
+#page {width:76px; padding:5px 6px; font-size:13px; text-align:right}
+#pageCount {white-space:nowrap}
+#scores button {text-align:left; max-width:100%}
+#scores button:hover {color:var(--accent); text-decoration:underline}
+#leaders th:not(:first-child) {width:17%; padding-inline:2px}
+#leaders th:last-child {width:24%; padding-right:16px}
+#leaders td:first-child {padding-inline:13px 4px}
+#leaders td .flex {gap:6px}
+#leaders td {padding-block:10px; overflow-wrap:anywhere}
+#leaders td.num {padding-left:1px; padding-right:3px}
+#leaders td:last-child {padding-right:16px; color:var(--accent)}
+.ranking,#feed {overflow:auto; scrollbar-color:#344355 transparent}
+.ranking {max-height:256px}
+#feed {max-height:420px}
+.rank {color:var(--muted); font:12px var(--mono)}
+.event {width:100%; display:grid; grid-template-columns:30px minmax(0,1fr) auto; text-align:left; gap:10px; padding:11px 18px; font-size:13px; border-top:1px solid #202a38}
+.event .icon {width:30px; height:30px; border-radius:50%; background:color-mix(in srgb,var(--tone) 10%,transparent); color:var(--tone)}
+.event .mono {margin-top:2px; font-size:12px}
+.event small {color:var(--dim)}
+.empty {padding:32px 20px; text-align:center; color:var(--dim); font-size:13px}
+#empty {padding:72px 16px}
+#clear {color:var(--accent); margin-top:12px}
+.warn {color:var(--amber); font-size:13px}
+#warning {margin-top:16px}
+dialog {background:var(--panel); color:inherit; border:0; border-left:1px solid var(--line); margin:0 0 0 auto; height:100%; width:min(520px,100%); max-width:100%; max-height:100%; padding:0; overflow-wrap:anywhere}
+dialog::backdrop {background:#0009}
+body:has(dialog[open]) {overflow:hidden}
+dialog>div,dialog section {padding:20px 23px; border-bottom:1px solid var(--line)}
+dialog .heading {position:sticky; top:0; z-index:2; background:var(--panel); padding:13px 23px}
+#details h2 {font-size:20px; margin:12px 0 6px}
+#details p {color:#bfcede; font-size:13px; margin-top:7px}
+dl {display:grid; grid-template-columns:100px 1fr; gap:9px; font-size:13px; margin-top:16px}
+dt {color:var(--dim)}
+dd {min-width:0}
+#builder {display:grid; gap:12px}
+#builder label {display:grid; gap:4px; font-size:12px; color:var(--dim)}
+#builder input,#builder select {font-size:13px; color:var(--ink); width:100%}
+#builder .flex>* {flex:1; min-width:0}
+#fields {display:grid; gap:8px}
+code {display:block; background:var(--bg); color:#c3dadf; padding:13px; border-radius:8px; white-space:pre-wrap; user-select:all}
+#copy,#goalCopy {background:var(--accent); color:#072320; border-radius:7px; font-weight:600; padding:9px 14px}
+#copy:hover,#goalCopy:enabled:hover {background:#8bf3e6}
+#history .event {cursor:auto; padding-inline:0}
+#history .event:hover {background:none}
+[hidden] {display:none!important}
+@media(max-width:1230px) {
+  .filter {padding-inline:10%}
+  .lease {display:none}
+  .workspace {gap:15px}
+  .size {width:12%}
+}
+@media(max-width:1060px) {
+  .workspace {grid-template-columns:1fr}
+  aside {grid-template-columns:1fr 1fr; align-items:start}
+  .lease {display:table-cell}
+  .filter {padding-inline:9%}
+  .filter .flex {gap:5px; font-size:12px}
+}
+@media(max-width:810px) {
+  .size,.lease,.section {display:none}
+  #filters {grid-template-columns:repeat(3,1fr)}
+  .filter {padding:10px 12px; border-bottom:1px solid var(--line)}
+  .filter:first-child {grid-column:1/-1; display:flex; align-items:center; justify-content:space-between}
+  .filter b {margin-top:0}
+  .identity {width:140px}
+  aside {grid-template-columns:1fr}
+  .intro {padding-block:20px}
+  .scroller {max-height:72vh}
+}
+@media(max-width:600px) {
+  .intro {align-items:stretch; flex-direction:column; gap:17px}
+  #watch .heading,#watchers button,#goalEditor {padding-inline:12px}
+  #watchers {max-height:188px}
+  #goalEditor select {width:100%}
+  #goalRun {align-items:stretch; flex-direction:column; padding:12px}
+  .progress {width:100%}
+  header .frame {flex-wrap:wrap; padding-block:12px; gap:9px}
+  header .tools {display:contents}
+  #live {margin-left:auto}
+  #updated {display:none}
+  .pager {justify-content:center}
+  .identity {width:100%; margin-left:0}
+  .agent,.result,kbd,#filtered {display:none}
+  .status {width:110px}
+  .arrow {width:26px; padding-left:0}
+  .heading {padding:12px}
+  th:first-child,td:first-child {padding-left:12px}
+  .filter {padding-inline:8px}
+  .search {width:75%}
+  #filters {margin-bottom:14px}
+  .brand {font-size:19px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="frame between">
+    <div class="brand flex">
+      <svg viewBox="0 0 36 36" fill="none" stroke="currentColor" stroke-width="3" aria-hidden="true">
+        <path d="M31 11A15 15 0 1 0 31 25M26 14A9 9 0 1 0 26 22M18 18H35"/>
+        <circle cx="18" cy="18" r="4" fill="currentColor" stroke="none"/>
+      </svg>
+      CallScope<span class="section">Team board</span>
+    </div>
+    <div class="tools flex">
+      <span class="flex" id="live" role="status">Connecting</span>
+      <time id="updated" title="Last successful refresh"></time>
+      <button id="refresh" class="square" data-icon="refresh" aria-label="Refresh queue" title="Refresh queue"></button>
+      <label class="control identity"><span data-icon="user"></span><input id="agent" aria-label="Your agent ID" placeholder="Your agent ID" maxlength="128" autocomplete="off" spellcheck="false"></label>
+    </div>
+  </div>
+</header>
+<main class="frame">
+  <p class="warn" id="warning" role="alert" hidden>Connection lost. Showing the last snapshot while CallScope retries.</p>
+  <p class="warn" id="versionNotice" hidden></p>
+  <div class="between intro">
+    <div>
+      <h1>Work queue</h1>
+      <div class="flex caption" id="queue"><span data-icon="database"></span><span class="clip" id="file">Local queue</span></div>
+    </div>
+    <div class="progress">
+      <div class="between"><b id="goalLabel">Accepted exact bytes</b><strong id="percent">—</strong></div>
+      <progress max="1" value="0" id="coverage" aria-label="Accepted exact bytes"></progress>
+      <div class="between"><p class="caption" id="bytes">Waiting for queue totals</p>
+        <button id="goalEdit" aria-controls="goalEditor" aria-expanded="false">Set goal</button></div>
+      <p class="caption" id="goalStatus" hidden></p>
+      <p class="warn" id="historical" hidden></p>
+    </div>
+  </div>
+  <form id="goalEditor" class="panel between" hidden>
+    <div><h2>Goal for this tab</h2>
+      <p class="caption">Track queue totals and prepare a PowerShell command. Agents run it separately.</p></div>
+    <div class="flex">
+      <select id="goalMetric" aria-label="Goal metric">
+        <option value="exact_bytes">Accepted exact bytes</option>
+        <option value="exact">Accepted exact functions</option>
+        <option value="accepted">All accepted tasks</option>
+      </select>
+      <input type="number" id="goalTarget" min="1" step="1" max="9007199254740991" aria-label="Target total" required placeholder="Target">
+      <button id="goalApply" type="submit">Apply</button>
+      <button id="goalCancel" type="button">Cancel</button>
+      <button id="goalClear" type="button" hidden>Clear goal</button>
+    </div>
+  </form>
+  <section id="goalRun" class="panel between" hidden aria-label="Next assignment">
+    <div>
+      <strong>Next assignment</strong>
+      <span id="goalHint" class="caption"></span>
+      <span id="goalCopied" class="caption" role="status"></span>
+      <code id="goalCommand" tabindex="0" hidden></code>
+    </div>
+    <button id="goalCopy" type="button" disabled>Copy agent command</button>
+  </section>
+  <nav id="filters" class="panel" aria-label="Filter by task status"></nav>
+  <section class="panel" id="watch" aria-label="Agent assignments">
+    <div class="heading between"><h2>Agent assignments</h2><p class="caption" id="watchTotals">Waiting for assignments</p></div>
+    <div id="watchers"></div>
+  </section>
+  <div class="workspace">
+    <section class="panel" aria-label="Task list">
+      <div class="heading between">
+        <div class="flex"><h2>Tasks</h2><span id="filtered" class="counter">—</span></div>
+        <label class="control search"><span data-icon="search"></span><input type="search" id="search" placeholder="Search tasks" aria-label="Search tasks" autocomplete="off" spellcheck="false"><kbd>/</kbd></label>
+      </div>
+      <div class="scroller" id="scroller">
+        <table aria-label="Tasks in queue">
+          <thead><tr><th>Task</th><th class="size num">Bytes</th><th class="status">Status</th><th class="agent">Agent</th><th class="lease">Lease left</th><th class="result">Checker</th><th class="arrow"></th></tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+        <div class="empty" id="empty"><p id="message">Loading tasks…</p><button id="clear" hidden>Clear filters</button></div>
+      </div>
+      <div class="between pager">
+        <span id="range" class="caption" aria-live="polite"></span>
+        <div class="flex">
+          <button id="prev" class="square" data-icon="left" aria-label="Previous page" disabled></button>
+          <label class="flex caption">Page <input id="page" type="number" aria-label="Go to page" min="1" step="1" inputmode="numeric" disabled><span id="pageCount"></span></label>
+          <button id="next" class="square" data-icon="right" aria-label="Next page" disabled></button>
+        </div>
+      </div>
+    </section>
+    <aside>
+      <section class="panel">
+        <div class="heading"><h2>Leaderboard</h2><p class="caption">Ranked by accepted exact bytes</p></div>
+        <div class="ranking">
+          <table id="leaders" aria-label="Agent leaderboard"><thead><tr><th>Agent</th><th class="num">Accepted</th><th class="num">Exact</th><th class="num">Bytes</th></tr></thead><tbody id="scores"></tbody></table>
+        </div>
+        <p class="empty" id="noScores" hidden>No agent activity yet</p>
+      </section>
+      <section class="panel">
+        <div class="heading"><h2>Recent activity</h2></div>
+        <div id="feed"></div>
+      </section>
+    </aside>
+  </div>
+</main>
+<dialog id="drawer" aria-labelledby="drawerTitle">
+  <div class="between heading"><h2 id="drawerTitle">Task details</h2><span id="taskFresh" class="caption"></span><button id="close" class="square" data-icon="close" aria-label="Close task details" autofocus></button></div>
+  <p id="notice" class="empty" role="status">Loading task…</p>
+  <section id="details" hidden></section>
+  <section id="builder" hidden>
+    <div><h2>PowerShell command</h2><p class="caption">Read-only board. Review and run in your terminal.</p></div>
+    <div class="flex">
+      <label>Agent ID<input id="actor" maxlength="128" placeholder="Your agent ID" autocomplete="off" spellcheck="false"></label>
+      <label>Operation<select id="operation"></select></label>
+    </div>
+    <p id="instructions" class="caption"></p>
+    <div id="fields" hidden></div>
+    <p id="hint" class="caption"></p>
+    <code id="command" hidden></code>
+    <button id="copy" disabled>Copy command</button>
+    <p id="copied" class="caption" role="status"></p>
+  </section>
+  <section id="log" hidden><h2>Task history</h2><div id="history"></div></section>
+</dialog>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const paths = {
+  database:'M4 5v14c0 4 16 4 16 0V5M4 5c0-4 16-4 16 0S4 9 4 5M4 12c0 4 16 4 16 0',
+  refresh:'M20 11a8 8 0 0 0-14-5L3 9m0-5v5h5m-4 4a8 8 0 0 0 14 5l3-3m0 5v-5h-5',
+  user:'M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2',
+  search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0m-2 5 6 6',
+  all:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z',
+  ready:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0',
+  claimed:'M6 21V4h13l-3 5 3 5H6',
+  expired:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v6l3 2',
+  submitted:'M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5',
+  accepted:'M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12l3 3 5-6',
+  exact:'M2 12l4 4 9-10M10 14l3 3 9-11',
+  left:'M15 6l-6 6 6 6', right:'M9 6l6 6-6 6', close:'M6 6l12 12M6 18 18 6', add:'M5 12h14M12 5v14'
+};
+function el(tag, cls='', value=null) {
+  const element = document.createElement(tag);
+  element.className = cls;
+  if (value != null) element.textContent = value;
+  return element;
+}
+function icon(key) {
+  const span = el('span','icon');
+  const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+  const path = document.createElementNS(svg.namespaceURI,'path');
+  path.setAttribute('d',paths[key]);
+  svg.setAttribute('viewBox','0 0 24 24');
+  svg.setAttribute('aria-hidden','true');
+  svg.append(path);
+  span.append(svg);
+  return span;
+}
+document.querySelectorAll('[data-icon]').forEach(e => e.append(icon(e.dataset.icon)));
+const limit = 50, statuses = ['all','ready','claimed','expired','submitted','accepted','exact'];
+const tones = new Map([['all','accent'],['ready','dim'],['claimed','blue'],['expired','amber'],['submitted','violet'],['accepted','green'],['exact','accent'],['mismatch','amber']]);
+const cap = text => text.charAt(0).toUpperCase()+text.slice(1);
+const num = n => n == null ? '—' : n.toLocaleString('en-US');
+const rva = n => typeof n === 'number' ? '0x'+n.toString(16).toUpperCase().padStart(8,'0') : n;
+const date = at => new Date(at*1000).toLocaleString();
+const age = s => s < 60 ? 'now' : s < 3600 ? Math.floor(s/60)+'m' : s < 86400 ? Math.floor(s/3600)+'h' : Math.floor(s/86400)+'d';
+const short = key => key.replace(/^fn\.([a-f0-9]{8})[a-f0-9]{56}\.([a-f0-9]{8})$/i,'$1… · 0x$2');
+let status = 'all', offset = 0, selected = null, snapshot = null, request, timer;
+let lastRead = 0;
+const staleAfter = 6000;
+function toned(node, key) {
+  node.style.setProperty('--tone','var(--'+(tones.get(key)||'dim')+')');
+  return node;
+}
+function pill(key) {
+  return toned(el('span','pill',cap(key)),key);
+}
+for (const key of statuses) {
+  const filter = toned(el('button','filter'),key);
+  const label = el('span','flex');
+  label.append(icon(key),key === 'all' ? 'All tasks' : cap(key));
+  filter.append(label,el('b','','—'));
+  if (key === 'exact') filter.title = 'Accepted tasks with an exact checker result';
+  filter.onclick = () => { status = key; reset(); };
+  $('filters').append(filter);
+}
+let goal = null, totals = {}, goalSnapshot = null;
+const metrics = {
+  exact_bytes:['Accepted exact bytes','bytes'],
+  exact:['Accepted exact functions','functions'],
+  accepted:['All accepted tasks','tasks']
+};
+function updateGoal() {
+  const key = goal?.metric || 'exact_bytes';
+  const [label,unit] = metrics[key];
+  const target = goal?.target ?? totals.bytes;
+  const done = totals[key] || 0;
+  const ratio = target ? Math.min(1,done/target) : 0;
+  $('goalLabel').textContent = goal ? 'Goal · '+label : label;
+  $('coverage').setAttribute('aria-label',$('goalLabel').textContent);
+  $('coverage').value = ratio;
+  $('percent').textContent = target ? Math.min(done < target ? 99.9 : 100,100*ratio).toFixed(1)+'%' : '—';
+  $('bytes').textContent = target ? num(done)+' of '+num(target)+' '+unit : 'No function sizes recorded';
+  $('goalEdit').textContent = goal ? 'Edit goal' : 'Set goal';
+  $('goalClear').hidden = $('goalStatus').hidden = !goal;
+  $('goalStatus').textContent = !goal ? '' : done >= target ? 'Goal reached' : num(target-done)+' remaining';
+  previewGoal();
+}
+function editGoal(open) {
+  $('goalEditor').hidden = !open;
+  previewGoal();
+  $('goalEdit').setAttribute('aria-expanded',String(open));
+  if (open) {
+    $('goalTarget').value = goal?.target ?? '';
+    $('goalMetric').value = goal?.metric || 'exact_bytes';
+    $('goalTarget').focus();
+  } else $('goalEdit').focus();
+}
+$('goalEdit').onclick = () => editGoal($('goalEditor').hidden);
+$('goalEditor').onsubmit = event => {
+  event.preventDefault();
+  const target = $('goalTarget').valueAsNumber, metric = $('goalMetric').value;
+  if (!Number.isSafeInteger(target) || target < 1 || !Object.hasOwn(metrics,metric)) return;
+  goal = {metric,target};
+  updateGoal();
+  editGoal(false);
+};
+$('goalClear').onclick = () => { goal = null; updateGoal(); editGoal(false); };
+$('goalCancel').onclick = () => editGoal(false);
+
+function assignments(data) {
+  const agents = data.agents || [];
+  const total = data.agent_total ?? agents.length;
+  $('watchTotals').textContent = !total ? 'No current claims or submissions' :
+    num(data.active_agents)+' with claims · '+num(data.pending_agents)+' awaiting review'+
+    (total > agents.length ? ' · showing '+num(agents.length)+' of '+num(total) : '');
+  if (changed('watchers',agents)) {
+    $('watchers').replaceChildren(...agents.map(row => {
+      const open = el('button'), info = el('span','between');
+      const title = el('span','between');
+      title.append(el('b','clip',row.agent),toned(el('span','counts',
+        num(row.claimed)+' claimed · '+num(row.submitted)+' submitted'),row.claimed ? 'claimed' : 'submitted'));
+      info.append(el('span','mono clip',row.name || short(row.task)),icon('right'));
+      open.title = row.agent+' · '+row.task;
+      open.append(title,info,el('small','clip'));
+      open.onclick = () => inspect(row.task);
+      return open;
+    }));
+  }
+  agents.forEach((row,i) => {
+    const verb = verbs.get(row.last_action) || row.last_action || 'updated';
+    const seconds = Math.max(0,data.now-row.last_at);
+    const last = row.last_at == null ? 'No activity recorded' :
+      cap(verb)+' '+(seconds < 60 ? 'just now' : age(seconds)+' ago');
+    const left = Math.max(0,row.expires_at-data.now);
+    const time = row.expires_at == null ? 'Awaiting review' :
+      (left < 60 ? left+'s' : Math.floor(left/60)+'m')+' left on lease';
+    const stamp = $('watchers').children[i].lastChild;
+    stamp.textContent = last+' · '+time;
+    stamp.title = row.last_at == null ? '' : date(row.last_at);
+  });
+}
+function summary(data) {
+  $('versionNotice').hidden = !(data.queue_version < 3);
+  $('versionNotice').textContent = data.queue_version === 2
+    ? 'Queue v2 supports read-only replay. Run work upgrade on a backup copy for recorded reviews and goal-based assignments.'
+    : 'Queue v1 supports manual work only. Run work upgrade on a backup copy for discovery, recorded reviews and goal-based assignments.';
+  $('file').textContent = data.queue.split(/[\\/]/).pop();
+  $('file').title = data.queue;
+  const c = data.counts;
+  totals = c;
+  updateGoal();
+  assignments(data);
+  $('historical').hidden = !c.legacy_exact;
+  $('historical').textContent = c.legacy_exact
+    ? num(c.legacy_exact)+' historical exact ('+num(c.legacy_exact_bytes)+' bytes) excluded without recorded replay.' : '';
+  statuses.forEach((key,i) => {
+    $('filters').children[i].lastChild.textContent = num(key === 'all' ? data.total : c[key]);
+  });
+}
+function taskRow(t) {
+  const row = el('tr'), title = el('td'), open = el('button','clip mono',t.name || short(t.task));
+  open.title = t.task;
+  open.onclick = () => inspect(t.task);
+  row.onclick = event => { if (!open.contains(event.target)) open.click(); };
+  const secondary = t.name ? [rva(t.rva),short(t.task).split(' · ')[0]].filter(Boolean).join(' · ') : t.brief;
+  title.append(open,el('small','clip',secondary));
+  const state = el('td','status'), check = el('td','result');
+  state.append(pill(t.status));
+  const result = toned(el('span','check flex'),t.verification);
+  if (t.verification === 'exact') result.append(icon('exact'),t.legacy_exact ? 'Historical' : 'Exact');
+  else if (t.verification === 'mismatch') result.append(icon('close'),'Mismatch');
+  else if (t.receipt) result.textContent = 'Unverified';
+  else if (t.origin !== 'pdata') result.textContent = 'Review only';
+  else result.textContent = 'Unchecked';
+  check.append(result);
+  const note = replayStatus(t);
+  if (note) {
+    const failed = t.replay_status && t.replay_status !== 'exact';
+    check.append(el('small',failed ? 'warn' : 'clip',failed ? 'Replay failed' :
+      t.replayed_by ? 'Replayed' : t.status === 'accepted' ? 'No replay' : 'Needs replay'));
+    check.title = note;
+  }
+  const lease = el('td','lease mono','—'), arrow = el('td','arrow'), agent = el('td','agent');
+  agent.append(el('span','clip',t.owner||'—'));
+  if (t.owner) agent.title = t.owner;
+  arrow.append(icon('right'));
+  row.append(title,el('td','size num',num(t.size)),state,agent,lease,check,arrow);
+  return row;
+}
+// Preserve focus and text selection on unchanged snapshots.
+function changed(id, value) {
+  const fingerprint = JSON.stringify(value);
+  if ($(id).snapshot === fingerprint) return false;
+  $(id).snapshot = fingerprint;
+  return true;
+}
+function renderBoard(data) {
+  summary(data);
+  const tasks = data.tasks, total = data.filtered;
+  if (changed('rows',tasks)) $('rows').replaceChildren(...tasks.map(taskRow));
+  tasks.forEach((t,i) => {
+    if (t.status !== 'claimed' || !t.expires_at) return;
+    const lease = $('rows').children[i].querySelector('.lease');
+    const s = Math.max(0,t.expires_at-data.now);
+    lease.textContent = s < 60 ? s+'s' : Math.floor(s/60)+'m';
+    lease.title = date(t.expires_at);
+  });
+  $('filtered').textContent = num(total);
+  $('empty').hidden = tasks.length > 0;
+  $('message').textContent = data.total ? 'No tasks match your filters.' : 'No tasks in this queue yet.';
+  $('clear').hidden = !data.total;
+  $('prev').disabled = offset === 0;
+  $('next').disabled = offset + limit >= total;
+  const pages = Math.ceil(total/limit);
+  $('page').disabled = pages < 2;
+  $('page').max = Math.max(1,pages);
+  $('pageCount').textContent = 'of '+num(pages);
+  if (document.activeElement !== $('page')) $('page').value = pages ? 1+Math.floor(offset/limit) : '';
+  $('range').textContent = total ? num(offset+1)+'–'+num(offset+tasks.length)+' of '+num(total) : '0 tasks';
+  if (changed('scores',data.leaders)) {
+    $('scores').replaceChildren(...data.leaders.map((item,i) => {
+      const row = el('tr'), name = el('td'), agent = el('button','flex');
+      agent.title = 'Search for '+item.agent;
+      agent.onclick = () => { $('search').value = item.agent; status = 'all'; reset(); };
+      agent.append(el('span','rank',i+1),el('span','clip',item.agent));
+      name.append(agent);
+      name.title = item.agent+' · '+num(item.claimed)+' claimed · '+num(item.submitted)+' submitted';
+      row.append(name,...['accepted','exact','bytes'].map(key => el('td','num',num(item[key]))));
+      return row;
+    }));
+    $('noScores').hidden = data.leaders.length > 0;
+  }
+  activity('feed',data);
+}
+const verbs = new Map([['discover','discovered'],['add','added'],['claim','claimed'],['renew','renewed'],['release','released'],['submit','submitted'],['return','returned'],['accept','accepted'],['verify','checked'],['replay','replayed']]);
+function activity(id,data) {
+  const global = id === 'feed';
+  const events = data.events;
+  if (changed(id,events)) {
+    $(id).replaceChildren(...events.map(e => {
+      const verb = verbs.get(e.action) || e.action;
+      const kind = statuses.includes(verb) ? verb : e.action === 'renew' ? 'claimed' : 'ready';
+      const line = el(global?'button':'div','event'), body = el('span');
+      const who = el('span','clip');
+      who.append(el('b','',e.agent),' '+verb);
+      body.append(who);
+      if (global) {
+        line.onclick = () => inspect(e.task);
+        body.append(el('small','mono clip',short(e.task)));
+      } else {
+        body.append(el('small','clip',date(e.at)+(e.token ? ' · #'+e.token : '')));
+        if (e.note) body.append(el('span','caption',e.note));
+      }
+      line.title = e.task+' · '+date(e.at);
+      line.append(toned(icon(kind === 'ready' ? 'add' : kind),kind),body,el('small'));
+      return line;
+    }));
+    if (!events.length) $(id).append(el('p','empty','No activity yet'));
+  }
+  events.forEach((e,i) => $(id).children[i].lastChild.textContent = age(data.now-e.at));
+}
+function replayStatus(t) {
+  if (t.verification !== 'exact') return null;
+  if (t.replay_status && t.replay_status !== 'exact') return 'Last replay returned '+t.replay_status+'. Acceptance is blocked.';
+  if (t.replayed_by) return 'Recorded by '+t.replayed_by;
+  if (t.status === 'accepted') return 'Historical acceptance without a recorded replay. Excluded from exact credit.';
+  if (t.status === 'submitted') return 'Another agent must replay before acceptance';
+  return null;
+}
+function renderTask(data, requestedAt) {
+  const t = data.tasks.find(item => item.task === selected);
+  if (!t) {
+    clearTask('Task no longer in queue.');
+    return;
+  }
+  $('notice').hidden = true;
+  $('details').hidden = $('log').hidden = false;
+  if (changed('details',t)) {
+    const facts = el('dl');
+    const add = (key,value) => {
+      if (value != null) facts.append(el('dt','',key),el('dd','mono',value));
+    };
+    if (t.name) add('Task',t.task);
+    add('Agent',t.owner);
+    add('Token',t.token);
+    if (t.expires_at) add('Lease ends',date(t.expires_at));
+    add('Reviewer',t.reviewer);
+    add('Replay',replayStatus(t));
+    add('Evidence',t.evidence);
+    add('Note',t.note);
+    add('RVA',rva(t.rva));
+    add('Bytes',t.size);
+    add('Origin',t.origin);
+    add('C2Scope',t.receipt ? t.verification : t.origin === 'pdata' ? 'Unchecked' : 'Review only');
+    add('Reason',t.receipt?.result?.reason);
+    add('Diagnostics',t.diffs);
+    add('Compiler',t.compiler);
+    add('PE SHA-256',t.sha256);
+    add('Source SHA-256',t.source_sha256);
+    $('details').replaceChildren(pill(t.status),el('h2','mono',t.name || t.task),el('p','',t.brief),facts);
+    if (t.receipt) {
+      const receipt = el('details');
+      receipt.append(el('summary','','Checker receipt'),el('code','',JSON.stringify(t.receipt,null,2)));
+      $('details').append(receipt);
+    }
+  }
+  activity('history',data);
+  const recordReplay = t.status === 'submitted' && data.queue_version === 3;
+  snapshot = {task:t,cli:data.cli,queue:data.queue,now:data.now,requestedAt,recordReplay};
+  const verificationChanged = changed('fields',[t.verification,t.source_sha256]);
+  if (changed('operation',[t.task,t.status,t.token,t.owner,t.verification,data.queue,data.cli,recordReplay])) {
+    const ops = new Map([
+      ['ready',['claim']],['expired',['claim']],
+      ['claimed',t.origin === 'pdata' ? ['renew','verify','submit','release'] : ['renew','submit','release']],
+      ['submitted',t.verification !== 'exact' ? ['accept','return'] :
+        recordReplay ? ['replay','accept','return'] : ['replay','return']],
+      ['accepted',t.verification === 'exact' ? ['replay'] : []]
+    ]).get(t.status) || [];
+    $('builder').hidden = !ops.length;
+    $('operation').replaceChildren(...ops.map(op => new Option(op === 'replay' && recordReplay ? 'Replay and record' : cap(op),op)));
+    fields();
+  } else {
+    $('builder').hidden = !$('operation').options.length;
+    if (verificationChanged) fields();
+    else preview();
+  }
+}
+const extra = {
+  submit:[['evidence','Evidence reference','Relative path or symbolic reference']],
+  return:[['note','Reason for return','What needs another pass?']],
+  verify:[['pe','Target PE','target.dll'],['source','Candidate source','candidate.cpp'],
+    ['checker','Trusted checker','x64check.py'],['python','Python','python.exe'],['compiler','Compiler','cl.exe'],
+    ['flags','Compiler options (optional)','/O2,/GS-,/MT']]
+};
+function fields() {
+  const op = $('operation').value;
+  const task = snapshot.task;
+  const instructions = {
+    verify:'Use trusted local tools and self-contained source. Verification compiles your candidate.',
+    replay:snapshot.recordReplay
+      ? 'Use the submitted source, tools and flags. This records your review. A failed comparison can invalidate an earlier replay.'
+      : task.status === 'accepted' ? 'Check the accepted result with matching inputs. This replay leaves the queue unchanged.'
+      : 'Read-only replay. Back up the v2 queue and run work upgrade on a copy before recording a review.',
+    accept:task.verification === 'exact'
+      ? 'The reviewer who recorded the latest successful replay must accept the checked source.'
+      : 'Acceptance records a review. This submission earns no exact bytes.',
+    submit:'Use a private relative reference to the evidence. Keep raw data out of this field.'
+  }[op];
+  $('instructions').hidden = !instructions;
+  $('instructions').textContent = instructions || '';
+  const list = [...(extra[op === 'replay' ? 'verify' : op] || [])];
+  if (snapshot.task.verification === 'exact' && (op === 'submit' || op === 'accept')) {
+    list.push(['source','Source file matching the checked SHA-256','candidate.cpp']);
+  }
+  $('fields').hidden = !list.length;
+  $('fields').replaceChildren(...list.map(([key,label,placeholder]) => {
+    const control = el('label','',label), input = el('input');
+    input.placeholder = placeholder;
+    input.name = key;
+    input.required = key !== 'flags';
+    input.spellcheck = false;
+    input.autocomplete = 'off';
+    control.append(input);
+    return control;
+  }));
+  preview();
+}
+// PowerShell recognizes typographic quotes. Reject them and control characters,
+// and double ASCII apostrophes inside literal strings. Never reuse event text.
+function literal(value) {
+  if (typeof value !== 'string' || !value.trim() || /["\p{Cc}\p{Cf}\u2018-\u201f\u2028\u2029]/u.test(value))
+    throw Error('Use single-line values without double quotes, smart quotes or control characters.');
+  return "'"+value.replaceAll("'","''")+"'";
+}
+function option(key,value) {
+  return ' --'+key+(value.startsWith('--') ? '=' : ' ')+literal(value);
+}
+const validId = /^[\w.:-]{1,128}$/;
+function previewGoal() {
+  const hidden = !goal || !$('goalEditor').hidden;
+  $('goalRun').hidden = hidden;
+  const agent = $('agent').value;
+  const info = goalSnapshot;
+  let value = '', hint = '';
+  if (!hidden) {
+    if (!info || document.hidden || !lastRead || Date.now()-info.requestedAt >= staleAfter) {
+      hint = 'Waiting for a fresh queue snapshot.';
+    } else if (info.version !== 3) {
+      hint = 'Goal-based assignments require queue v3.';
+    } else if (!validId.test(agent)) {
+      hint = 'Enter a valid agent ID at the top of the board.';
+    } else {
+      try {
+        value = '& '+literal(info.cli)+' work next'+option('queue',info.queue)+option('agent',agent)
+          +option('goal',goal.metric)+' --target '+goal.target+' --json';
+        hint = 'Run in PowerShell to claim or resume one task. Repeat after each handoff.';
+      } catch (error) { hint = error.message; }
+    }
+  }
+  $('goalHint').textContent = hint;
+  $('goalCopy').disabled = $('goalCommand').hidden = !value;
+  if ($('goalCommand').textContent !== value) {
+    $('goalCommand').textContent = value;
+    $('goalCopied').textContent = '';
+  }
+}
+$('agent').oninput = previewGoal;
+function command() {
+  const {task:t,cli,queue} = snapshot, op = $('operation').value, agent = $('actor').value.trim();
+  if (document.hidden || !lastRead || Date.now()-lastRead >= staleAfter)
+    throw Error('Waiting for a fresh task snapshot.');
+  if (t.status === 'claimed' && t.expires_at && Date.now()-snapshot.requestedAt >= (t.expires_at-snapshot.now)*1000)
+    throw Error('Lease may have expired. Waiting for a fresh task snapshot.');
+  if (!validId.test(agent)) throw Error('Enter an agent ID using letters, numbers, dots, underscores, dashes or colons.');
+  if (!validId.test(t.task)) throw Error('Invalid task ID.');
+  const own = t.owner && t.owner.toLowerCase() === agent.toLowerCase();
+  if (t.status === 'claimed' && !own) throw Error('Only the current owner can manage this lease.');
+  if ((t.status === 'submitted' || op === 'replay') && own) throw Error('A different agent must review this submission.');
+  if (op === 'accept' && t.verification === 'exact' && t.replayed_by?.toLowerCase() !== agent.toLowerCase())
+    throw Error('Choose Replay and record with your agent ID first.');
+  let text = '& '+literal(cli)+' work '+op+option('queue',queue)+option('agent',agent)+option('task',t.task);
+  if (op !== 'claim') {
+    if (!Number.isSafeInteger(t.token) || t.token < 1) throw Error('Missing or invalid claim token.');
+    text += ' --token '+t.token;
+  }
+  if (op === 'replay' && snapshot.recordReplay) text += ' --record';
+  for (const field of $('fields').querySelectorAll('input')) {
+    if (field.name === 'flags' && !field.value.trim()) continue;
+    if (!field.value.trim()) throw Error('Fill in the required fields to prepare the command.');
+      if (field.name === 'evidence' && (/^[\\/~]|:/.test(field.value.trim()) ||
+          field.value.split(/[\\/]/).some(s => ['..','~'].includes(s.trim()))))
+        throw Error('Use a symbolic name or relative evidence path without a drive, root or parent traversal.');
+    text += option(field.name,field.value.trim());
+  }
+  return text+' --json';
+}
+function preview() {
+  if ($('builder').hidden || !snapshot) return;
+  let value = '', hint = '';
+  try {
+    value = command();
+  } catch (error) {
+    hint = error.message;
+  }
+  $('hint').hidden = !hint;
+  $('hint').textContent = hint;
+  $('copy').disabled = $('command').hidden = !value;
+  if ($('command').textContent !== value) {
+    $('command').textContent = value;
+    $('copied').textContent = '';
+  }
+}
+async function copyCommand(button, source, message) {
+  const text = source.textContent;
+  if (!text || button.disabled) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    if (source.textContent === text) message.textContent = 'Copied to clipboard.';
+  } catch {
+    if (source.textContent !== text) return;
+    window.getSelection().selectAllChildren(source);
+    message.textContent = 'Press Ctrl+C to copy the selected command.';
+  }
+}
+$('copy').onclick = () => {
+  preview();
+  if (snapshot) return copyCommand($('copy'),$('command'),$('copied'));
+};
+$('goalCopy').onclick = () => {
+  previewGoal();
+  return copyCommand($('goalCopy'),$('goalCommand'),$('goalCopied'));
+};
+$('fields').oninput = preview;
+$('operation').onchange = fields;
+$('actor').oninput = () => { $('agent').value = $('actor').value; preview(); };
+
+function clearTask(message, preserveDraft=false) {
+  snapshot = null;
+  // Keep a draft in this tab during an outage only while the same assignment is open.
+  if (!preserveDraft) {
+    $('operation').snapshot = null;
+    $('fields').replaceChildren();
+  }
+  $('taskFresh').textContent = '';
+  $('notice').hidden = false;
+  $('notice').textContent = message;
+  $('details').hidden = $('builder').hidden = $('log').hidden = true;
+  $('copy').disabled = true;
+  $('command').textContent = $('copied').textContent = '';
+}
+function inspect(key) {
+  selected = key;
+  goalSnapshot = null;
+  previewGoal();
+  $('actor').value = $('agent').value;
+  clearTask('Loading task…');
+  $('drawer').showModal();
+  $('drawer').scrollTop = 0;
+  schedule();
+}
+$('close').onclick = () => $('drawer').close();
+$('drawer').onclose = () => {
+  selected = null;
+  clearTask('');
+  schedule();
+};
+function schedule(delay=0) {
+  clearTimeout(timer);
+  request?.abort();
+  request = null;
+  if (!document.hidden) timer = setTimeout(refresh,delay);
+}
+async function refresh() {
+  const requestedAt = Date.now();
+  const controller = new AbortController();
+  request = controller;
+  const params = selected != null ? {task:selected} : {offset,limit,status,search:$('search').value.trim()};
+  const timeout = setTimeout(() => controller.abort(),8000);
+  try {
+    const response = await fetch('/api/board?'+new URLSearchParams(params),{cache:'no-store',signal:controller.signal});
+    if (!response.ok) throw Error('Board unavailable');
+    const data = await response.json();
+    if (request !== controller) return;
+    lastRead = requestedAt;
+    const stamp = new Date(data.now*1000).toLocaleTimeString();
+    if (selected != null) {
+      renderTask(data,requestedAt);
+      $('taskFresh').textContent = 'Updated '+stamp;
+    }
+    else {
+      if (offset && offset >= data.filtered) {
+        page(Math.floor(Math.max(0,data.filtered-1)/limit)*limit);
+        return;
+      }
+      renderBoard(data);
+      goalSnapshot = {cli:data.cli,queue:data.queue,version:data.queue_version,requestedAt};
+      previewGoal();
+      $('updated').textContent = stamp;
+    }
+    $('warning').hidden = true;
+    $('live').textContent = 'Live';
+    $('live').title = 'Last updated '+date(data.now)+' · Refreshes every 2 seconds';
+    $('live').classList.add('online');
+  } catch {
+    if (request !== controller) return;
+    lastRead = 0;
+    goalSnapshot = null;
+    previewGoal();
+    $('live').textContent = 'Retrying';
+    $('live').classList.remove('online');
+    $('warning').hidden = false;
+    $('message').textContent = 'Queue unavailable. Retrying…';
+    if (selected != null) clearTask('Queue unavailable. Retrying…',true);
+  } finally {
+    clearTimeout(timeout);
+    if (request === controller) timer = setTimeout(refresh,2000);
+  }
+}
+function page(start, delay=0) {
+  offset = start;
+  $('scroller').scrollTop = 0;
+  $('page').disabled = $('prev').disabled = $('next').disabled = true;
+  $('page').value = $('pageCount').textContent = '';
+  $('rows').replaceChildren();
+  $('rows').snapshot = null;
+  $('range').textContent = '';
+  $('filtered').textContent = '—';
+  $('message').textContent = 'Loading tasks…';
+  $('empty').hidden = false;
+  $('clear').hidden = true;
+  schedule(delay);
+}
+function reset(delay=0) {
+  statuses.forEach((key,i) => $('filters').children[i].setAttribute('aria-pressed',key === status));
+  page(0,delay);
+}
+$('search').oninput = () => {
+  const input = $('search'), bytes = new TextEncoder();
+  input.value = input.value.replace(/\p{Cc}/gu,'');
+  while (bytes.encode(input.value).length > 256) input.value = input.value.slice(0,-1);
+  reset(180);
+};
+$('search').maxLength = 256;
+$('clear').onclick = () => { $('search').value = ''; status = 'all'; reset(); };
+$('prev').onclick = () => page(Math.max(0,offset-limit));
+$('next').onclick = () => page(offset+limit);
+$('page').onchange = () => {
+  const input = $('page'), next = input.valueAsNumber;
+  if (!Number.isInteger(next) || next < 1 || next > Number(input.max)) {
+    input.value = 1+Math.floor(offset/limit);
+    return;
+  }
+  if ((next-1)*limit !== offset) page((next-1)*limit);
+};
+$('page').onkeydown = event => { if (event.key === 'Enter') $('page').blur(); };
+$('refresh').onclick = () => schedule();
+setInterval(() => {
+  if (document.hidden || !lastRead) return;
+  if (Date.now()-lastRead >= staleAfter) {
+    $('live').textContent = 'Stale';
+    $('live').classList.remove('online');
+    $('warning').hidden = false;
+    if (snapshot) $('taskFresh').textContent = 'Snapshot stale';
+    previewGoal();
+  }
+  if (snapshot) preview();
+},1000);
+document.addEventListener('visibilitychange',() => {
+  if (document.hidden) {
+    lastRead = 0;
+    goalSnapshot = null;
+    previewGoal();
+    $('live').textContent = 'Refreshing';
+    $('live').classList.remove('online');
+    if (selected != null) clearTask('Refreshing task…',true);
+  }
+  schedule();
+});
+document.addEventListener('keydown',event => {
+  if (event.key === '/' && selected == null && !event.target.matches('input,select,textarea') && !event.ctrlKey && !event.metaKey) {
+    event.preventDefault();
+    $('search').focus();
+  }
+});
+reset();
+</script>
+</body>
+</html>

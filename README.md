@@ -409,7 +409,7 @@ callscope db search entry_alpha --db out/fixture_v1.sqlite3 --limit 10
 
 ### Coordinate work on one machine
 
-Use [the local work queue](AGENT-WORK.md) when several people or agents share an analysis. Give everyone one local queue path, a distinct agent ID and a common task key for each build and function. `callscope work claim` reserves a task for a limited time. Workers submit evidence references and a different agent can accept the result or return it for revision. Use separate output directories per assignment. Review is cooperative and byte comparison remains a separate check.
+Use [the local claims board](AGENT-WORK.md) to coordinate people and agents on one computer. Give each participant a distinct ID and output folder. Run `work discover` on an x64 PE to populate a dedicated queue, then `work board` to see leases, submissions and accepted exact bytes. Workers can run local C2Scope checks and reviewers can replay them. Manual review is available without a compiler.
 
 ### 19. `map` — Version-Portable Clean-Room Annotation Map (`callscope.map.v1`)
 Flags: `--map <game.map.sqlite3>` (WAL mode, confidence tiers `confirmed > carried_over > ai_guess`, audit history, atomic batch rollback)
