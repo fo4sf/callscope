@@ -107,9 +107,25 @@ fn request(args: &[String], guard: &MemoryGuard) -> Result<serde_json::Value, Db
     } else { None };
     let agent = flags.remove("--agent");
     let note = flags.remove("--note");
-    for value in [task.filter(|s| !work::Function::is_key(s)), agent, note, flags.get("--evidence").copied()].into_iter().flatten() {
-        if value.len() > 1024 || !export::check_clean_room_leaks(value).is_empty() {
-            return Err(invalid("use short symbolic IDs, notes and evidence references without raw binary details"));
+    for (field, value) in [
+        ("--task", task.filter(|s| !work::Function::is_key(s))),
+        ("--agent", agent),
+        ("--note", note),
+        ("--evidence", flags.get("--evidence").copied()),
+    ] {
+        let Some(value) = value else { continue };
+        if value.len() > 1024 {
+            return Err(invalid(&format!("{field} exceeds the 1024-byte limit")));
+        }
+        let hits = export::check_clean_room_leaks(value);
+        if !hits.is_empty() {
+            // Scanner diagnostics contain excerpts. Never echo them into queue responses.
+            let reason = if hits.iter().all(|hit| hit.starts_with("[LEAK_WORD:re_tool]")) {
+                "use a neutral description without tool names or reverse-engineering terms"
+            } else {
+                "keep raw binary details in private evidence and use a symbolic reference"
+            };
+            return Err(invalid(&format!("clean-room check rejected {field}. {reason}")));
         }
     }
     let token = |value: Option<&str>| {

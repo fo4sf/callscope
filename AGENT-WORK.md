@@ -54,6 +54,8 @@ Invoke-CallScopeWork history --task $item.task
 # Invoke-CallScopeWork return --agent reviewer --task $item.task --token $item.token --note 'Please account for indirect calls'
 ```
 
+Keep queue notes short and neutral, for example `Static replay checked`. The clean-room check can reject a tool name or technical term even in a sentence without addresses. If a request is refused, check the named field, keep the details in private evidence and retry with the current token after verifying ownership.
+
 ## Discover functions and open the live board
 
 Use the PowerShell helper above. Start with a new queue per input build to make claiming the next task predictable. New queues use format v3. Older v1 queues support manual work and board reads. The experimental v2 format supports discovery and read-only replay. Opening a queue never silently upgrades it.

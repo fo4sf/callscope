@@ -60,6 +60,32 @@ fn cleanup(dir: &Path) {
 }
 
 #[test]
+fn review_note_rejection_identifies_field_without_echo_or_lost_submission() {
+    let dir = fixture("note");
+    let key = "sample.review";
+    work(&dir, &["add", "--task", key, "--agent", "lead", "--note", "Check sample"], true);
+    let claim = work(&dir, &["claim", "--task", key, "--agent", "worker"], true);
+    let token = claim["task"]["token"].as_i64().unwrap().to_string();
+    work(&dir, &["submit", "--task", key, "--agent", "worker", "--token", &token,
+        "--evidence", "review.json"], true);
+    let accept = |note: &str, ok| work(&dir, &["accept", "--task", key, "--agent", "peer",
+        "--token", &token, "--note", note], ok);
+    let before = fs::read(dir.join("work.db")).unwrap();
+    for (note, hint) in [
+        ("Checked disassembly", "neutral description"),
+        ("Inspect 0x140002000", "private evidence"),
+    ] {
+        let result = accept(note, false);
+        let error = result["error"].as_str().unwrap();
+        assert!(error.contains("--note") && error.contains(hint), "{error}");
+        assert!(!error.contains(note.split_whitespace().last().unwrap()));
+        assert_eq!(fs::read(dir.join("work.db")).unwrap(), before);
+    }
+    assert_eq!(accept("Static replay checked", true)["task"]["status"], "accepted");
+    cleanup(&dir);
+}
+
+#[test]
 fn next_uses_discovered_identity_and_stops_only_on_reviewed_progress() {
     let dir = fixture("next");
     let seed = work(&dir, &["discover", "sample.dll", "--agent", "lead", "--limit", "1"], true);
