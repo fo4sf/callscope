@@ -11,9 +11,19 @@ use serde::Serialize;
 
 use crate::DbError;
 
+mod catalog;
+mod next;
+pub use next::next_task;
+pub use catalog::{
+    board, checks, record_check, replay_target, seed_functions, verification_target, BoardQuery,
+    record_replay, replay_target_for_recording, upgrade_queue, Check, Function,
+};
+
 const APP_ID: i64 = 0x43535731; // CSW1
 
-pub(crate) fn queue_header(header: &[u8; 72]) -> bool {
+/// Identify the file type before routing a dropped queue. Opening it still
+/// requires the full queue schema and application checks.
+pub fn queue_header(header: &[u8; 72]) -> bool {
     header.starts_with(b"SQLite format 3\0") && header[68..72] == (APP_ID as u32).to_be_bytes()
 }
 
@@ -97,7 +107,7 @@ fn text(value: &str, limit: usize) -> bool {
     !value.trim().is_empty() && value.len() <= limit && !value.chars().any(char::is_control)
 }
 
-fn identifier(value: &str) -> bool {
+pub fn identifier(value: &str) -> bool {
     text(value, 128)
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
 }
@@ -318,6 +328,14 @@ pub fn execute(
     action: Action<'_>,
     guard: Option<&MemoryGuard>,
 ) -> Result<Reply, DbError> {
+    execute_with_source(path, task, agent, action, guard, None)
+}
+
+/// A review cannot credit code other than the bytes checked for this assignment.
+pub fn execute_with_source(
+    path: &Path, task: Option<&str>, agent: Option<&str>, action: Action<'_>,
+    guard: Option<&MemoryGuard>, source_sha256: Option<&str>,
+) -> Result<Reply, DbError> {
     let read = matches!(action, Action::List | Action::History);
     if task.is_some_and(|key| !identifier(key)) {
         return Err(error("invalid --task identifier"));
@@ -329,6 +347,35 @@ pub fn execute(
     if let Some(g) = guard {
         g.check("opening work queue")?;
     }
+    with_queue(path, read, matches!(action, Action::Add { .. }), guard, |tx, now, version| {
+        if version >= 2 {
+            if let Action::Submit{token,..} | Action::Accept{token,..} = &action {
+                let last = tx.query_row(
+                    "SELECT status,source_sha256,id FROM checks WHERE task=? AND token=? ORDER BY id DESC LIMIT 1",
+                    params![task,token], |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?)),
+                ).optional()?;
+                if let Some((status, digest, check_id)) = last {
+                    if (status=="exact" || source_sha256.is_some()) && source_sha256!=Some(&digest) {
+                        return Err(error("supply --source with the same contents as the verified candidate"));
+                    }
+                    if status == "exact" && matches!(action, Action::Accept { .. }) {
+                        catalog::require_replay(tx, version, check_id, &actor)?;
+                    }
+                }
+            }
+        }
+        if read {
+            inspect(tx, task, matches!(action, Action::History), now)
+        } else {
+            apply(tx, task, &actor, action, now)
+        }
+    })
+}
+
+fn with_queue<T>(
+    path: &Path, read: bool, create: bool, guard: Option<&MemoryGuard>,
+    operation: impl FnOnce(&Connection, i64, i64) -> Result<T, DbError>,
+) -> Result<T, DbError> {
     if path.as_os_str().is_empty() || path == Path::new(":memory:") {
         return Err(error("use a separate local queue file"));
     }
@@ -345,7 +392,7 @@ pub fn execute(
             }
             false
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && matches!(action, Action::Add { .. }) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
             File::create_new(path).map_err(io)?;
             true
         }
@@ -361,16 +408,28 @@ pub fn execute(
         let tx = conn.transaction_with_behavior(behavior)?;
         if created {
             tx.pragma_update(None, "application_id", APP_ID)?;
-            tx.pragma_update(None, "user_version", 1)?;
+            tx.pragma_update(None, "user_version", 3)?;
             tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(catalog::EXTENSION)?;
+            tx.execute_batch(catalog::REVIEWS)?;
         } else {
             let valid: bool = tx.query_row(
                 "SELECT (SELECT application_id FROM pragma_application_id)=?1
-                 AND (SELECT user_version FROM pragma_user_version)=1
+                 AND (SELECT user_version FROM pragma_user_version) IN (1,2,3)
+                 AND ((SELECT user_version FROM pragma_user_version)=1 OR
+                      (SELECT count(*) FROM sqlite_schema WHERE type='table'
+                       AND name IN ('functions','checks'))=2)
+                 AND ((SELECT user_version FROM pragma_user_version)<>3 OR
+                      (SELECT count(*) FROM sqlite_schema WHERE type='table'
+                       AND name IN ('functions','checks','replays'))=3)
                  AND (SELECT count(*) FROM sqlite_schema WHERE type='table'
                       AND name IN ('tasks','events'))=2
                  AND NOT EXISTS (SELECT 1 FROM sqlite_schema
-                     WHERE sql IS NOT NULL AND name NOT IN ('tasks','events'))",
+                     WHERE sql IS NOT NULL AND name NOT IN ('tasks','events')
+                       AND ((SELECT user_version FROM pragma_user_version)=1 OR
+                            (name NOT IN ('functions','checks','latest_check','task_events','by_owner')
+                             AND ((SELECT user_version FROM pragma_user_version)<>3 OR
+                                  name NOT IN ('replays','latest_replay')))))",
                 [APP_ID], |r| r.get(0),
             )?;
             if !valid {
@@ -379,14 +438,16 @@ pub fn execute(
         }
         // Sample time only once the write lock has been acquired.
         let now = tx.query_row("SELECT unixepoch()", [], |r| r.get(0))?;
-        let reply = if read {
-            inspect(&tx, task, matches!(action, Action::History), now)?
-        } else {
-            apply(&tx, task, &actor, action, now)?
-        };
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let reply = operation(&tx, now, version)?;
         if let Some(g) = guard {
             g.check("finishing work queue operation")?;
-            if !read {
+            // An IMMEDIATE transaction can return without writing (e.g. resume).
+            // This connection is fresh. SQLite counts row changes but excludes
+            // DDL, so charge creation and queue format upgrades explicitly.
+            if !read && (created || tx.total_changes() != 0
+                || tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? != version)
+            {
                 let bytes: i64 = tx.query_row(
                     "SELECT page_count * page_size FROM pragma_page_count, pragma_page_size",
                     [], |r| r.get(0),

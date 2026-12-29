@@ -208,6 +208,11 @@ def smoke(package: Path, work: Path, fixture: Path, version: str):
     accepted = request("accept", "--agent", "reviewer", "--token", token)["task"]
     require(accepted["status"] == "accepted" and accepted["reviewer"] == "reviewer",
             "queue review missing")
+    for goal, state, progress in (("accepted", "reached", 1), ("exact_bytes", "exhausted", 0)):
+        step = json.loads(run("work", "next", "--queue", queue, "--agent", "analyst",
+                              "--goal", goal, "--target", "1", "--json"))
+        require(step["state"] == state and step["progress"] == progress and step["task"] is None,
+                "manual work must only count toward the acceptance goal")
     events = request("history")["events"]
     require([(e["action"], e["agent"]) for e in events] == [
         ("add", "lead"), ("claim", "analyst"), ("submit", "analyst"), ("accept", "reviewer")
@@ -216,11 +221,11 @@ def smoke(package: Path, work: Path, fixture: Path, version: str):
     # The JSON envelope is versioned separately from the on-disk queue.
     with queue.open("rb") as stream:
         header = stream.read(72)
-    require(header[68:72] == b"CSW1" and int.from_bytes(header[60:64], "big") == 1,
+    require(header[68:72] == b"CSW1" and int.from_bytes(header[60:64], "big") == 3,
             "unexpected SQLite work queue format")
     return {"instructions": asm["emitted_insns"], "c_ranges": len(c["c_ranges"]),
             "progress_events": counts["total_events"], "match_checked": counts["match_checked"],
-            "byte_exact": counts["byte_exact"], "queue_version": 1,
+            "byte_exact": counts["byte_exact"], "queue_version": 3,
             "map_reopen": True, "dashboard_snapshot": True, "rollback": True, "work_review": True}
 
 

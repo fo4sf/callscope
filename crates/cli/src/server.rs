@@ -1821,7 +1821,7 @@ pub fn run_server_blocking(
     Ok(())
 }
 
-fn open_in_browser(url: &str) {
+pub(crate) fn open_in_browser(url: &str) {
     #[cfg(target_os = "windows")]
     {
         let _ = std::process::Command::new("cmd")

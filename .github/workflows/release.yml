@@ -85,7 +85,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --locked --workspace --lib --bins
           cargo test --locked -p decomp --test pool_mock
-          cargo test --locked -p callscope --test live_view_e2e --test map_batches
+          cargo test --locked -p callscope --test live_view_e2e --test map_batches --test work_board --test work_discover
           cargo test --locked -p db --test rollback_history --test reused_batch
           cargo test --locked -p db --test map_sqlite wal_
           cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -98,7 +98,7 @@ jobs:
           python -m unittest scripts/test_scripts.py -v
 
       - name: Test live-view behavior
-        run: node --test scripts/test_live_view.cjs
+        run: node --test scripts/test_live_view.cjs scripts/test_work_board.cjs
 
       - name: Build release binary (static CRT, no VCRUNTIME140.dll dependency)
         shell: pwsh
@@ -210,7 +210,7 @@ jobs:
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
 
       - name: Test live-view behavior
-        run: node --test scripts/test_live_view.cjs
+        run: node --test scripts/test_live_view.cjs scripts/test_work_board.cjs
 
       - name: Build release binary
         run: cargo build --release --locked --bin callscope

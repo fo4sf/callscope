@@ -98,7 +98,7 @@ jobs:
           PY
 
       - name: Test live-view behavior
-        run: node --test scripts/test_live_view.cjs
+        run: node --test scripts/test_live_view.cjs scripts/test_work_board.cjs
 
       - name: Run Python companion script tests
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
@@ -185,7 +185,7 @@ jobs:
           '@ | python -
 
       - name: Test live-view behavior
-        run: node --test scripts/test_live_view.cjs
+        run: node --test scripts/test_live_view.cjs scripts/test_work_board.cjs
 
       - name: Run Python companion script tests
         shell: pwsh
