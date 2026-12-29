@@ -4,10 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
-  <meta name="description" content="CallScope is a free tool that shows how a 64-bit Windows program is put together: its functions, and which one calls which. It runs on your own computer and never starts the program.">
-  <title>CallScope: see how a Windows program fits together</title>
+  <meta name="description" content="A free tool for mod and plugin authors. Find the function you need in a 64-bit Windows program, see what depends on it, and check what an update moved. Runs on your own computer.">
+  <title>CallScope: find your way around a Windows program</title>
+  <meta property="og:title" content="CallScope: find your way around a program without its source code">
+  <meta property="og:description" content="A free tool for mod and plugin authors. See what a function does, what depends on it and what an update moved.">
+  <meta property="og:image" content="https://callscope.dev/report.png">
+  <meta property="og:url" content="https://callscope.dev/">
   <link rel="icon" href="mark.svg" type="image/svg+xml">
   <link rel="stylesheet" href="style.css">
+  <script src="game.js" defer></script>
   <script src="demo.js" defer></script>
 </head>
 <body>
@@ -16,7 +21,8 @@
   <div class="wrap nav">
     <a class="brand" href="#main"><img src="mark.svg" alt="" width="36" height="36">CallScope</a>
     <nav aria-label="Main">
-      <a href="#how">How it works</a>
+      <a href="#try">Try it</a>
+      <a href="#uses">What it does</a>
       <a href="#start">Get started</a>
       <a href="#questions">Questions</a>
       <a class="github" href="https://github.com/fo4sf/callscope">GitHub</a>
@@ -26,62 +32,114 @@
 <main id="main">
   <div class="wrap hero">
     <section class="lead" aria-labelledby="title">
-      <h1 id="title">See how a program fits together.</h1>
-      <p>A program is thousands of small functions calling each other. CallScope reads a 64-bit Windows <code>.exe</code> or <code>.dll</code> and shows you which function calls which. It runs on your own computer and never starts the program.</p>
+      <h1 id="title">Find your way around a program without its source code.</h1>
+      <p>CallScope reads a 64-bit Windows <code>.exe</code> or <code>.dll</code> and helps you find the function you need, see what depends on it, and check what an update moved. It runs on your own computer and never starts the program.</p>
       <div class="actions">
         <a class="button" href="https://github.com/fo4sf/callscope/releases/latest"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2v11m-5-5 5 5 5-5M3 14v3h14v-3"/></svg>Download from GitHub</a>
-        <a class="link" href="#start">How to use it</a>
+        <a class="link" href="#try">Try it here first</a>
       </div>
       <p class="small">Free and open source (MIT). For Windows and Linux.</p>
     </section>
-    <section class="explorer" aria-label="Try it: a small example program">
-      <div class="panel-title"><span>Try it: click a function</span><span class="sample">Made-up example</span></div>
-      <div class="tree" role="group" aria-label="Select a function">
-        <svg class="edges" viewBox="0 0 500 240" preserveAspectRatio="none" aria-hidden="true">
-          <path d="M250 40V63Q250 76 237 76H173Q160 76 160 89V120" data-edge="evaluate limit"/>
-          <path d="M250 40V63Q250 76 263 76H357Q370 76 370 89V120" data-edge="evaluate grade"/>
-          <path d="M160 120V145Q160 159 146 159H99Q85 159 85 173V200" data-edge="limit floor0"/>
-          <path d="M160 120V145Q160 159 174 159H225Q239 159 239 173V200" data-edge="limit cap100"/>
-        </svg>
-        <button type="button" aria-pressed="true" data-fn="evaluate">evaluate</button>
-        <button type="button" aria-pressed="false" data-fn="limit">limit</button>
-        <button type="button" aria-pressed="false" data-fn="grade">grade</button>
-        <button type="button" aria-pressed="false" data-fn="floor0">floor0</button>
-        <button type="button" aria-pressed="false" data-fn="cap100">cap100</button>
-      </div>
-      <div class="codehead">
-        <span id="selected">evaluate</span>
-        <div class="toggle" role="group" aria-label="What to show">
-          <button type="button" data-mode="about" aria-pressed="true">Calls</button><button type="button" data-mode="asm" aria-pressed="false">Assembly</button><button type="button" data-mode="c" aria-pressed="false">C</button>
-        </div>
-      </div>
-      <div class="view" aria-live="polite">
-        <div id="about">
-          <p id="what">Turns a raw number into pass or fail.</p>
-          <dl><div><dt>Called by</dt><dd id="callers">nothing (this is where it starts)</dd></div><div><dt>Calls</dt><dd id="callees">limit, grade</dd></div></dl>
-        </div>
-        <pre class="snippet" hidden><code id="code"></code></pre>
-        <p id="next" class="note" hidden>Assembly and C views are not in the v0.1.10 download. They are planned for the next release.</p>
-      </div>
-      <noscript><p class="note">In this example, evaluate calls limit and grade, and limit calls floor0 and cap100. Turn on JavaScript to click through it.</p></noscript>
-    </section>
+    <a class="shot" href="#try"><img src="report.png" width="1180" height="720" alt="A CallScope report in a browser: a searchable list of functions on the left, and on the right the selected function mid_beta drawn with its caller and callee."><span>A CallScope report. Try an example yourself below.</span></a>
   </div>
+
+  <section id="try" class="wrap section wide" aria-labelledby="try-title">
+    <h2 id="try-title">Try it: click a function</h2>
+    <p>We wrote a small game and let CallScope read it. The answers below are the real ones, saved for this page. Start with a question, or click around.</p>
+    <noscript><p class="note">This part needs JavaScript. The examples further down show real answers without it.</p></noscript>
+    <div class="tasks" role="group" aria-label="Start with a question" hidden>
+      <button type="button" data-task="key">Which function says I need a key?</button>
+      <button type="button" data-task="hurt">What can hurt the player?</button>
+      <button type="button" data-task="loot">How does a fight lead to loot?</button>
+      <button type="button" data-task="update">What did the update change?</button>
+      <button type="button" data-task="bare">Can I still find things without names?</button>
+    </div>
+    <div class="lab" id="lab" hidden>
+      <div class="finder">
+        <label for="find">Search names and texts</label>
+        <input id="find" type="search" placeholder="try: save" spellcheck="false" autocomplete="off" autocapitalize="off">
+        <div id="functions" role="group" aria-label="Functions in the game"></div>
+        <p id="count" class="note" role="status"></p>
+        <label class="check"><input id="bare" type="checkbox"> Hide the names, like in most real games</label>
+      </div>
+      <div class="detail">
+        <div class="who"><h3 id="selected"></h3><span id="place"></span><p id="what"></p></div>
+        <div class="toggle tabs" role="group" aria-label="What to show">
+          <button type="button" data-mode="calls">Calls</button><button type="button" data-mode="path">Route to…</button><button type="button" data-mode="texts">Texts</button><button type="button" data-mode="asm">Assembly</button><button type="button" data-mode="c">C</button><button type="button" data-mode="source">Our source</button><button type="button" data-mode="hook">Safe to hook?</button><button type="button" data-mode="update">After an update</button>
+        </div>
+        <div class="answerbox" id="answer"></div>
+        <details class="raw" id="rawbox"><summary>Show the command and what CallScope printed</summary><pre tabindex="0" id="raw"></pre></details>
+      </div>
+    </div>
+  </section>
+
+  <section id="uses" class="wrap section wide" aria-labelledby="uses-title">
+    <h2 id="uses-title">What you can do with it</h2>
+    <p>Mod and plugin authors use it to find the right place in a game and to check their work after an update. It works on any 64-bit Windows program you are allowed to inspect.</p>
+    <div class="uses">
+      <article>
+        <h3>Find the code behind a message</h3>
+        <p>You see a text in the program and want the function that uses it.</p>
+        <pre tabindex="0"><code>xrefs demo.dll --string ANCHOR</code></pre>
+        <p class="answer"><b>Answer:</b> the text is used by <code>entry_alpha</code>.</p>
+      </article>
+      <article>
+        <h3>Check before you change something</h3>
+        <p>You want to change a function and need to know what else depends on it.</p>
+        <pre tabindex="0"><code>callers demo.dll mid_beta</code></pre>
+        <p class="answer"><b>Answer:</b> one function calls it, <code>entry_alpha</code>.</p>
+      </article>
+      <article>
+        <h3>See what an update moved</h3>
+        <p>A new version came out. Will your plugin still find what it needs?</p>
+        <pre tabindex="0"><code>update-check old.dll new.dll</code></pre>
+        <p class="answer"><b>Answer:</b> action required. One function is gone as a separate function, and 12 class entries moved.</p>
+      </article>
+      <article>
+        <h3>Trace how two things connect</h3>
+        <p>You know where something starts and where it ends, but not the steps between.</p>
+        <pre tabindex="0"><code>path demo.dll entry_alpha leaf_gamma</code></pre>
+        <p class="answer"><b>Answer:</b> <code>entry_alpha</code> calls <code>mid_beta</code>, which calls <code>leaf_gamma</code>.</p>
+      </article>
+    </div>
+    <p class="note">These are real answers for our small test files. CallScope can also read Windows crash dumps and check whether a function is safe to hook.</p>
+    <p>Prefer clicking to typing? One command, <code>export</code>, saves everything as a web page you can search and click through.</p>
+    <div class="columns">
+      <div>
+        <h3>A good fit if you</h3>
+        <ul>
+          <li>make mods or plugins and don't have the source code</li>
+          <li>need to know what a game update changed</li>
+          <li>want to learn how a program is built</li>
+        </ul>
+      </div>
+      <div>
+        <h3>Not the right tool if you</h3>
+        <ul>
+          <li>want to edit a program: CallScope only reads</li>
+          <li>want to watch a program while it runs: use a debugger</li>
+          <li>need every function as C today: that is planned, see below</li>
+        </ul>
+      </div>
+    </div>
+  </section>
 
   <section id="how" class="wrap section wide" aria-labelledby="how-title">
     <h2 id="how-title">How it works</h2>
     <ol class="flow">
-      <li><h3>You pick a file</h3><p>Any 64-bit Windows program or DLL that you are allowed to inspect. It stays on your computer.</p></li>
-      <li><h3>CallScope reads it</h3><p>It finds the functions inside and follows the calls between them. It only reads the file; it never runs it.</p></li>
-      <li><h3>You ask questions</h3><p>What does this function call? Who calls it? How do I get from here to there? You can also save everything as one web page to click through.</p></li>
+      <li><h3>You pick a file</h3><p>A 64-bit Windows program or DLL. It stays on your computer.</p></li>
+      <li><h3>CallScope reads it</h3><p>A program is thousands of small functions calling each other. CallScope finds them and follows the calls. It never runs the file.</p></li>
+      <li><h3>You ask questions</h3><p>Each question is one short command. The answer appears as text, or as a report you open in your browser.</p></li>
     </ol>
     <div class="columns">
       <div>
         <h3>In the download today (v0.1.10)</h3>
         <ul>
-          <li>List and search functions</li>
+          <li>List and search functions and texts</li>
           <li>See callers, callees and the path between two functions</li>
           <li>See C++ classes and their virtual functions</li>
           <li>Compare two versions of a program</li>
+          <li>Read Windows crash dumps</li>
           <li>Save a clickable HTML report</li>
         </ul>
       </div>
