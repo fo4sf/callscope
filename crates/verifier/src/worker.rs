@@ -125,7 +125,8 @@ fn load(path: &Path) -> Result<Bundle> {
     let dir = base.join(c.compiler_dir);
     for name in ["cl.exe","c1xx.dll","c2.dll","1033/clui.dll","mspdb140.dll","msobj140.dll",
         "mspdbcore.dll","msvcp140.dll","msvcp140_atomic_wait.dll","tbbmalloc.dll","vcruntime140.dll",
-        "vcruntime140_1.dll","vcruntime140_threads.dll","msvcp140_1.dll","msvcp140_2.dll","concrt140.dll"] {
+        "vcruntime140_1.dll","vcruntime140_threads.dll","msvcp140_1.dll","msvcp140_2.dll","concrt140.dll",
+        "math.dll","icuuc.dll"] {
         let path=dir.join(name);
         if !path.try_exists().map_err(|_|TOOL_ERROR)? && !matches!(name,"cl.exe"|"c1xx.dll"|"c2.dll"|"1033/clui.dll") {
             continue;

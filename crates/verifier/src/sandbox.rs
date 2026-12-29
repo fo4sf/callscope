@@ -278,7 +278,13 @@ fn probe_diagnostic(root:&Path) -> Option<String> {
     let token=raw.split(|b| !b.is_ascii_alphanumeric()).find(|word| {
         word.len()==5 && matches!(word[0],b'C'|b'D') && word[1..].iter().all(u8::is_ascii_digit)
     })?;
-    String::from_utf8(token.to_vec()).ok()
+    let id=String::from_utf8(token.to_vec()).ok()?;
+    for component in ["c1xx.dll","c2.dll","clui.dll","cl.exe"] {
+        if raw.windows(component.len()).any(|field|field.eq_ignore_ascii_case(component.as_bytes())) {
+            return Some(format!("{id} ({component})"))
+        }
+    }
+    Some(id)
 }
 
 fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:bool)->Result<Exit>{

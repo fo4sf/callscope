@@ -156,6 +156,7 @@ jobs:
           $version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
           $bin = "$vs\VC\Tools\MSVC\$version\bin\Hostx64\x64"
           Write-Host "Toolset $version"
+          Get-ChildItem -LiteralPath $bin -Filter '*.dll' -File | ForEach-Object { Write-Host "Available $($_.Name)" }
           foreach ($name in 'cl.exe','c1xx.dll','c2.dll') {
             Write-Host "Dependencies of $name"
             & "$bin\dumpbin.exe" /nologo /dependents "$bin\$name" | Where-Object { $_ -match '^\s+[\w.-]+\.dll\s*$' }
