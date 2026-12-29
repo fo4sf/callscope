@@ -74,6 +74,18 @@ pub fn claims(db:&Connection, actor:&str, now:i64) -> rusqlite::Result<(i64,i64)
     Ok((held,limit))
 }
 
+/// Allow as many new claims per hour as submissions, plus one full set of claims.
+pub fn claim_rate(db:&Connection, actor:&str, now:i64) -> Result<(), Error> {
+    let (hourly,_,_,held)=limits(db,&owner(db,actor)?)?;
+    let recent:i64=db.query_row(
+        "SELECT count(*) FROM hub_events WHERE kind='claim' AND at>?2 AND actor IN (
+            SELECT ?1 UNION SELECT member FROM hub_accounts
+            WHERE github_id=(SELECT github_id FROM hub_accounts WHERE member=?1))",
+        params![actor,now-3600], |r|r.get(0))?;
+    if recent>=hourly+held { return Err(Error::Quota("Hourly claim limit reached.")); }
+    Ok(())
+}
+
 pub fn configure(db:&mut Connection, member:Option<&str>, hourly:Option<i64>,
                  waiting:Option<i64>, stored:Option<i64>, claims:Option<i64>) -> Result<Value, Box<dyn std::error::Error>> {
     if [hourly,waiting,stored,claims].into_iter().flatten().any(|n| n<1) {
@@ -184,5 +196,12 @@ mod tests {
         assert_eq!(claims(&db,"alice",12).unwrap(),(2,3));
         store::act(&mut db,"alice",false,Another,12,10).unwrap().unwrap();
         assert!(configure(&mut db,None,None,None,None,Some(0)).is_err());
+        // Claiming and releasing in a loop runs out too.
+        configure(&mut db,None,Some(1),None,None,None).unwrap();
+        for now in [20,21,22] {
+            let t=store::act(&mut db,"bob",false,Another,5000+now,10).unwrap().unwrap();
+            store::act(&mut db,"bob",false,Release(t["id"].as_str().unwrap(),t["token"].as_i64().unwrap()),5000+now,10).unwrap();
+        }
+        assert!(matches!(store::act(&mut db,"bob",false,Another,5023,10),Err(Error::Quota(r)) if r.contains("claim")));
     }
 }

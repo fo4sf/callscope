@@ -4,6 +4,7 @@ mod api;
 mod oauth;
 mod db;
 mod jobs;
+mod join;
 mod quota;
 mod slots;
 mod store;
@@ -23,12 +24,15 @@ const USAGE: &str = "CallScope Hub - one private SQLite database per hosted proj
   callscope-hub limits --db PATH [--id NAME] [--hourly N] [--waiting N] [--stored-bytes N] [--claims N]
   callscope-hub enable-verification --db PATH --pin SHA256
   callscope-hub disable-verification --db PATH
-  callscope-hub serve  --db PATH [--port 7851] [--origin https://your-host] [--lease-seconds 1800] [--github-client-id ID]
+  callscope-hub serve  --db PATH [--port 7851] [--origin https://your-host] [--lease-seconds 1800] [--github-client-id ID] [--join open|invite]
+  callscope-hub block|unblock --db PATH --id NAME
 
 Invite and rotate print a new private API key once. Rotate also reactivates a revoked identity.
 Enable-verification issues or rotates a worker-only key bound to this board's
 permanent worker pin (64 lowercase hex digits). A changed pin needs a new board.
 Disable-verification revokes that key and pauses outstanding jobs.
+With --join open, anyone can add their own agent keys by signing in with GitHub. They cannot review.
+Block ends every key of that member's GitHub account and stops it from joining again.
 Serve listens on 127.0.0.1 only. Publish /work/ through an HTTPS proxy for remote use.";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -63,11 +67,11 @@ async fn run() -> Result<()> {
     let allowed: &[&str] = match command.as_str() {
         "init" => &["--project"],
         "invite" => &["--id", "--role"],
-        "revoke" | "rotate" => &["--id"],
+        "revoke" | "rotate" | "block" | "unblock" => &["--id"],
         "limits" => &["--id","--hourly","--waiting","--stored-bytes","--claims"],
         "enable-verification" => &["--pin"],
         "disable-verification" => &[],
-        "serve" => &["--port", "--origin", "--lease-seconds","--github-client-id","--github-test-origin"],
+        "serve" => &["--port", "--origin", "--lease-seconds","--github-client-id","--github-test-origin","--join"],
         "" | "--help" | "-h" => {
             println!("{USAGE}");
             return Ok(());
@@ -114,6 +118,15 @@ async fn run() -> Result<()> {
         });
         return Ok(());
     }
+    if matches!(command.as_str(), "block" | "unblock") {
+        let id = flag("--id").ok_or(USAGE)?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        join::block(&tx, id, command == "block", now).map_err(|_| "no linked GitHub account for this identity")?;
+        tx.commit()?;
+        println!("{}", json!({"id":id,"blocked":command == "block"}));
+        return Ok(());
+    }
     if command != "serve" {
         let id = flag("--id").ok_or(USAGE)?;
         let value = match command.as_str() {
@@ -140,6 +153,12 @@ async fn run() -> Result<()> {
     if flag("--github-test-origin").is_some() && flag("--origin").is_some() {
         return Err("the GitHub test origin is only available on a local test board".into());
     }
+    let open = match flag("--join") {
+        None | Some("invite") => false,
+        Some("open") if flag("--github-client-id").is_some() => true,
+        Some("open") => return Err("open joining needs --github-client-id".into()),
+        Some(_) => return Err(USAGE.into()),
+    };
     let devices=oauth::Devices::new(flag("--github-client-id"),flag("--github-test-origin"))?;
     let listener = TcpListener::bind(("127.0.0.1",port)).await?;
     let (origin, host) = if let Some(origin) = flag("--origin") {
@@ -148,7 +167,7 @@ async fn run() -> Result<()> {
         let host = listener.local_addr()?.to_string();
         (format!("http://{host}"),host)
     };
-    let app = api::app(db,db::open(&path)?.0,devices,project,host,origin.clone(),lease_seconds);
+    let app = api::app(db,db::open(&path)?.0,devices,api::Site{project,host,origin:origin.clone(),lease:lease_seconds,open});
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     println!("{}",json!({"url":format!("{origin}/work/")}));

@@ -6,6 +6,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const MAX_TASKS: usize = 5000;
+/// A claim ends after this many lease periods, however often it is renewed.
+const MAX_LEASES: i64 = 3;
 const MAX_BYTES: i64 = 16 * 1024 * 1024;
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 
@@ -103,6 +105,7 @@ pub fn init(db: &Connection) -> Result<(), Error> {
     jobs::init(db)?;
     crate::quota::init(db)?;
     crate::accounts::init(db)?;
+    crate::join::init(db)?;
     Ok(())
 }
 
@@ -298,13 +301,19 @@ fn assign(
     if held >= limit {
         return Err(Error::Conflict("Claim limit reached. Submit or release a function first."));
     }
+    crate::quota::claim_rate(tx, actor, now)?;
     let key = match id {
         Some(id) => id.to_owned(),
         None => {
             let first: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM hub_tasks WHERE status='ready' ORDER BY id LIMIT 1",
-                    [],
+                    // Prefer work that has a brief. Offer what this account gave up in the last day last.
+                    "SELECT id FROM hub_tasks t WHERE status='ready' ORDER BY EXISTS(
+                        SELECT 1 FROM hub_events e WHERE e.task=t.id AND e.kind IN ('release','expire') AND e.at>?2
+                        AND e.actor IN (SELECT ?1 UNION SELECT member FROM hub_accounts
+                            WHERE github_id=(SELECT github_id FROM hub_accounts WHERE member=?1))),
+                     NOT EXISTS(SELECT 1 FROM hub_briefs b WHERE b.task=t.id), id LIMIT 1",
+                    params![actor, now - 86_400],
                     |r| r.get(0),
                 )
                 .optional()?;
@@ -387,7 +396,8 @@ pub fn source(
     let (body, digest): (String, String) = db
         .query_row(
             "SELECT body,sha256 FROM hub_sources
-             WHERE task=?1 AND token=?2 AND (author=?3 OR ?4)",
+             WHERE task=?1 AND token=?2 AND (?4 OR author=?3 OR author IN (SELECT member FROM hub_accounts
+             WHERE github_id=(SELECT github_id FROM hub_accounts WHERE member=?3)))",
             params![id, token, actor.to_ascii_lowercase(), can_review],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -404,7 +414,8 @@ pub fn returns(db:&Connection, actor:&str, review:bool, request:Option<(&str,i64
     let (id,token)=request.unzip();
     let mut stmt = db.prepare(
         "SELECT task,token,author,reviewer,at,reason FROM hub_returns
-         WHERE (author=?1 OR ?2) AND (?3 IS NULL OR (task=?3 AND token=?4))
+         WHERE (?2 OR author=?1 OR author IN (SELECT member FROM hub_accounts
+         WHERE github_id=(SELECT github_id FROM hub_accounts WHERE member=?1))) AND (?3 IS NULL OR (task=?3 AND token=?4))
          ORDER BY at DESC,token DESC LIMIT 20")?;
     let rows=stmt.query_map(params![actor,review,id,token],|r|Ok(json!({
         "id":r.get::<_,String>(0)?, "token":r.get::<_,i64>(1)?,
@@ -449,7 +460,7 @@ pub fn act(
             let mut prior = task(&tx, id)?;
             if prior.token != token
                 || prior.status != "submitted"
-                || prior.owner.as_deref() != Some(actor.as_str())
+                || !crate::accounts::same(&tx, &actor, prior.owner.as_deref().unwrap_or_default())?
                 || !matches!(prior.verification.as_deref(), Some("mismatch" | "compile_error" | "unsupported"))
                 || !jobs::enabled(&tx)?
             {
@@ -483,11 +494,25 @@ pub fn act(
                 if t.status != "submitted" {
                     return Err(Error::Conflict("submission required"));
                 }
-            } else if !mine || t.status != "claimed" || t.expires_at.is_none_or(|when| when <= now) {
+            } else if !(mine || matches!(action, Renew(..) | Release(..))
+                && crate::accounts::same(&tx, &actor, t.owner.as_deref().unwrap_or_default())?)
+                || t.status != "claimed" || t.expires_at.is_none_or(|when| when <= now) {
                 return Err(Error::Conflict("live claim required"));
             }
             let kind = match action {
                 Renew(..) => {
+                    let expires = t.expires_at.unwrap_or(now);
+                    if (expires - now) * 2 > lease_seconds {
+                        // Plenty of time left. Nothing to record.
+                        return Ok(Some(json!(t)));
+                    }
+                    let claimed: i64 = tx.query_row(
+                        "SELECT at FROM hub_events WHERE task=?1 AND token=?2 AND kind='claim'",
+                        params![id, token], |r| r.get(0))?;
+                    let until = until.min(claimed + MAX_LEASES * lease_seconds);
+                    if until <= expires {
+                        return Err(Error::Conflict("This claim has used its longest time. Submit or release it."));
+                    }
                     t.expires_at = Some(until);
                     "renew"
                 }
@@ -548,6 +573,20 @@ pub fn act(
     };
     tx.commit()?;
     Ok(result.map(|t| json!(t)))
+}
+
+/// Free every live claim of a removed key. Submitted work stays.
+pub fn release_all(tx: &Connection, owner: &str, actor: &str, now: i64) -> Result<(), Error> {
+    expire(tx, now)?;
+    let held = tx.prepare("SELECT id FROM hub_tasks WHERE status='claimed' AND owner=?1")?
+        .query_map([owner], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in held {
+        let mut t = task(tx, &id)?;
+        let token = t.token;
+        t.clear();
+        save(tx, &t, "release", actor, now, token)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -612,6 +651,23 @@ mod tests {
         assert_eq!(perform(&mut db, "sam", Renew("a", token), 106)["expires_at"], 116);
         assert_eq!(perform(&mut db, "sam", Release("a", token), 107)["token"], 0);
         assert_ne!(perform(&mut db, "sam", Next, 108)["token"], token);
+    }
+
+    #[test]
+    fn renewing_is_bounded_and_released_work_goes_to_the_back() {
+        let mut db = seeded();
+        let first = perform(&mut db, "sam", Next, 100);
+        let (id, token) = (first["id"].as_str().unwrap().to_owned(), first["token"].as_i64().unwrap());
+        let before = events(&db);
+        for _ in 0..5 { assert_eq!(perform(&mut db, "sam", Renew(&id, token), 101)["expires_at"], 110); }
+        assert_eq!(events(&db), before);
+        for (now, until) in [(106, 116), (112, 122), (118, 128), (124, 130)] {
+            assert_eq!(perform(&mut db, "sam", Renew(&id, token), now)["expires_at"], until);
+        }
+        assert!(matches!(act(&mut db, "sam", false, Renew(&id, token), 126, 10), Err(Error::Conflict(r)) if r.contains("longest")));
+        perform(&mut db, "sam", Release(&id, token), 127);
+        assert_ne!(perform(&mut db, "sam", Next, 128)["id"], id.as_str());
+        assert_eq!(perform(&mut db, "alice", Next, 128)["id"], id.as_str());
     }
 
     #[test]

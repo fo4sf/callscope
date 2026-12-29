@@ -739,3 +739,134 @@ test("public totals group opted-in accounts and self-reported models independent
     accounts: [], models: [], counts: { total:3, bytes:487, accepted:0, accepted_bytes:0 }
   });
 });
+
+const open = ["--join", "open"];
+const cpp = "int f(){return 1;}";
+
+test("joining is off by default and needs GitHub approval, never a name or role from the visitor", async t => {
+  const closed = await fixture(t);
+  await closed.api("join-start", null, {}, 404);
+  assert.equal((await closed.api("board")).join, undefined);
+  const { api, join, github, worker, assertNoTokens } = await fixture(t, 1800, open);
+  assert.equal((await api("board")).join, true);
+  const { flow, user_code } = await api("join-start", null, {});
+  assert.match(flow, /^[0-9a-f]{96}$/);
+  for (const bad of ["0".repeat(96), flow.slice(0, 48) + "0".repeat(48), "x"]) await api("join-poll", null, { flow: bad }, 400);
+  await api("join-start", worker, {}, 400);
+  await api("join-start", null, { role: "admin" }, 400);
+  await api("join-poll", null, { flow, role: "admin" }, 400);
+  github.approve(user_code, 201, "newcomer");
+  // A bad name is refused without spending the approval.
+  for (const name of ["Real Name", "web", "a".repeat(25), ""]) await api("join-poll", null, { flow, name }, 400);
+  const me = await api("join-poll", null, { flow, name: "helper" });
+  assert.match(me.key, /^csh_[0-9a-f]{64}$/);
+  assert.match(me.id, /^helper-[0-9a-f]{8}$/);
+  await api("join-poll", null, { flow }, 400);
+  const board = await api("board", me.key);
+  assert.deepEqual(board.me, { id: me.id, role: "agent" });
+  assert.deepEqual(board.account, { login: "newcomer", visible: false });
+  for (const op of ["import", "briefs"]) await api(op, me.key, op === "import" ? { functions: [first] } : { briefs: [] }, 403);
+  assert.ok(!JSON.stringify(await api("board", worker)).includes("newcomer"));
+  await join(102, "demo-b", { name: "second" });
+  assertNoTokens();
+});
+
+test("agents of one GitHub account share its work, limit and briefs but keep separate claims", async t => {
+  const { api, admin, peer, cli, join } = await fixture(t, 1800, open);
+  await api("import", admin, { functions: ["m1", "m2", "m3", "m4"].map(id => ({ id, bytes: 8 })) });
+  cli("limits", "--claims", "2");
+  assert.equal((await api("briefs", admin, { briefs: [{ id: "m1", brief: "Return one.", starter: "int f();" }] })).saved, 1);
+  await api("briefs", admin, { briefs: [{ id: "unknown", brief: "x", starter: "" }] }, 404);
+  const web = await join(301, "person", { browser: true, visible: true });
+  const a = await join(301, "person", { name: "a", visible: false });
+  const b = await join(301, "person", { name: "b" });
+  const other = await join(302, "stranger", { name: "c" });
+  assert.deepEqual((await api("board", web.key)).account, { login: "person", visible: true });
+  const one = (await api("next", a.key, {})).task, two = (await api("next", b.key, {})).task;
+  assert.notEqual(one.id, two.id);
+  await api("next", web.key, {}, 409);
+  const brief = { id: one.id, token: one.token };
+  for (const key of [a.key, web.key, peer]) assert.equal((await api("brief", key, brief)).brief, "Return one.");
+  await api("brief", other.key, brief, 404);
+  await api("brief", null, brief, 401);
+  await api("brief", a.key, { id: two.id, token: two.token }, 404);
+  await api("submit", web.key, { ...brief, reference: "r", source: cpp }, 409);
+  await api("release", other.key, brief, 409);
+  await api("submit", a.key, { ...brief, reference: "r", source: cpp });
+  const view = await api("board", web.key);
+  assert.deepEqual(view.tasks.map(t => t.yours), [true, true, false, false]);
+  assert.equal(view.tasks[0].reference, "r");
+  assert.deepEqual(view.agents.map(x => [x.id, x.claimed, x.submitted]), [[a.id, 0, 1], [b.id, 1, 0], [web.id, 0, 0]].sort((x, y) => view.agents.findIndex(v => v.id === x[0]) - view.agents.findIndex(v => v.id === y[0])));
+  assert.equal((await api("source", web.key, brief)).source, cpp);
+  await api("source", other.key, brief, 404);
+  const outside = await api("board", other.key);
+  assert.equal(outside.tasks[0].reference, null);
+  assert.equal(outside.tasks[0].brief, false);
+  assert.deepEqual(outside.agents.map(x => x.id), [other.id]);
+  // Another key of the same person can never review their work.
+  const boss = await api("board", admin);
+  assert.equal(boss.tasks[0].independent, true);
+  await api("accept", web.key, brief, 403);
+  await api("remove-agent", other.key, { id: b.id }, 404);
+  await api("remove-agent", web.key, { id: "peer" }, 404);
+  await api("remove-agent", web.key, { id: b.id });
+  await api("board", b.key, undefined, 401);
+  assert.equal((await api("board", web.key)).tasks[1].status, "ready");
+  await api("accept", admin, brief);
+});
+
+test("one address cannot use up every waiting sign-in, and invited names stay private", async t => {
+  const { api, admin, worker, peer, invite, join, github, cli } = await fixture(t, 1800, open);
+  const from = ip => ({ "X-Client-Address": ip });
+  for (let n = 0; n < 5; ++n) await api("join-start", null, {}, 200, from("203.0.113.7"));
+  assert.match((await api("join-start", null, {}, 429, from("203.0.113.7"))).error, /busy/);
+  await api("join-start", null, {}, 429, from("::ffff:203.0.113.7"));
+  await api("join-start", null, {}, 200, from("203.0.113.8"));
+  for (let n = 0; n < 5; ++n) await api("join-start", null, {}, 200, from("2001:db8:1:2::" + n));
+  await api("join-start", null, {}, 429, from("2001:db8:1:2:ffff::1"));
+  await api("join-start", null, {}, 200, from("2001:db8:1:3::1"));
+  await api("import", admin, { functions: [first] });
+  const { task } = await api("next", worker, {});
+  await api("submit", worker, { id: task.id, token: task.token, reference: "r", source: cpp });
+  await api("accept", peer, { id: task.id, token: task.token });
+  const stranger = await join(501, "stranger");
+  const seen = await api("board", stranger.key);
+  assert.equal(seen.tasks[0].status, "accepted");
+  assert.deepEqual([seen.tasks[0].owner, seen.tasks[0].reviewer], [null, null]);
+  assert.ok(!/solver|"peer|manager/.test(JSON.stringify(seen)));
+  assert.equal((await api("board", worker)).tasks[0].reviewer, "peer");
+  // Signing in again keeps an earlier public choice unless the person changes it.
+  await join(501, "stranger", { browser: true, visible: true });
+  const again = await join(501, "stranger", { browser: true });
+  assert.equal((await api("board", again.key)).account.visible, true);
+  // A block also covers linking an invited key and replacing an old one.
+  cli("block", "--id", stranger.id);
+  const spare = invite("spare", "agent");
+  const { flow, user_code } = await api("github-start", spare, {});
+  github.approve(user_code, 501, "stranger");
+  await api("github-poll", spare, { flow, visible: false }, 409);
+  assert.throws(() => cli("rotate", "--id", stranger.id));
+});
+
+test("agents are capped, old browser sessions are reused and a blocked account cannot return", async t => {
+  const { api, admin, join, cli } = await fixture(t, 1800, open);
+  await api("import", admin, { functions: [first] });
+  const agents = [];
+  for (let n = 0; n < 10; ++n) agents.push(await join(401, "many", { name: "n" }));
+  assert.match((await join(401, "many", { name: "n" }, 409)).error, /10 agents/);
+  await api("remove-agent", agents[0].key, { id: agents[1].id });
+  await join(401, "many", { name: "n" });
+  const browsers = [];
+  for (let n = 0; n < 6; ++n) browsers.push(await join(401, "many", { browser: true }));
+  assert.equal(new Set(browsers.map(b => b.id)).size, 5);
+  let live = 0;
+  for (const b of browsers) if ((await api("board", b.key, undefined, [200, 401])).me) ++live;
+  assert.equal(live, 5);
+  await api("next", agents[0].key, {});
+  assert.equal(JSON.parse(cli("block", "--id", agents[0].id)).blocked, true);
+  for (const b of [agents[0], agents[5], browsers[5]]) await api("board", b.key, undefined, 401);
+  assert.equal((await api("board", admin)).counts.ready, 1);
+  assert.match((await join(401, "many", {}, 409)).error, /cannot join/);
+  cli("unblock", "--id", agents[0].id);
+  await join(401, "many", { name: "back" });
+});

@@ -67,6 +67,13 @@ pub fn identity(db:&Connection, member:&str) -> rusqlite::Result<Option<i64>> {
                  [member],|r|r.get(0)).optional()
 }
 
+/// The same key, or two keys linked to one GitHub account.
+pub fn same(db:&Connection, a:&str, b:&str) -> rusqlite::Result<bool> {
+    if a==b {return Ok(true);}
+    let known=identity(db,a)?;
+    Ok(known.is_some() && known==identity(db,b)?)
+}
+
 pub fn profile(db:&Connection, member:&str) -> Result<Value,Error> {
     Ok(db.query_row("SELECT login,visible FROM hub_accounts JOIN hub_profiles USING(github_id)
                      WHERE member=?1", [member], |r|Ok(json!({
@@ -80,6 +87,9 @@ pub fn link(db:&Connection, member:&str, id:i64, login:&str, visible:bool) -> Re
     if id<=0 || !(1..=39).contains(&login.len())
         || !login.bytes().all(|b| b.is_ascii_alphanumeric() || b==b'-') {
         return Err(Error::Invalid("invalid GitHub identity"));
+    }
+    if db.query_row("SELECT EXISTS(SELECT 1 FROM hub_blocked WHERE github_id=?1)",[id],|r|r.get(0))? {
+        return Err(Error::Conflict("This GitHub account cannot join this board."));
     }
     let prior=identity(db,member)?;
     if prior.is_some_and(|old|old!=id) {

@@ -14,7 +14,7 @@ const { createInterface } = require("node:readline");
 
 assert.ok(process.env.CALLSCOPE_HUB_BIN, "Set CALLSCOPE_HUB_BIN to the built callscope-hub");
 const binary = resolve(process.env.CALLSCOPE_HUB_BIN);
-async function fixture(t, leaseSeconds = 1800) {
+async function fixture(t, leaseSeconds = 1800, extra = []) {
   const cwd = mkdtempSync(join(tmpdir(), "callscope-hub-"));
   const options = { cwd, windowsHide: true };
   let child, port;
@@ -52,7 +52,7 @@ async function fixture(t, leaseSeconds = 1800) {
   }
   async function start() {
     child = spawn(binary, ["serve", "--db", "queue.sqlite3", "--port", "0",
-      "--lease-seconds", String(leaseSeconds), ...github.args], { ...options, stdio: ["ignore", "pipe", "pipe"] });
+      "--lease-seconds", String(leaseSeconds), ...github.args, ...extra], { ...options, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.on("data", chunk => output.push(chunk));
     child.stderr.on("data", chunk => output.push(chunk));
     const reader = createInterface({ input: child.stdout });
@@ -133,11 +133,17 @@ async function fixture(t, leaseSeconds = 1800) {
     await link(key, id, login, visible);
     return key;
   }
+  async function joinAs(id, login, options = {}, expected = 200) {
+    const { user_code, flow } = await api("join-start", null, {});
+    assert.deepEqual(await api("join-poll", null, { flow }), { pending: true });
+    github.approve(user_code, id, login);
+    return api("join-poll", null, { flow, ...options }, expected);
+  }
   await start();
   await link(admin, 101, "demo-a", true);
   await link(worker, 102, "demo-b", true);
   await link(peer, 103, "demo-c", true);
-  return { api, admin, worker, peer, cli, invite, inviteLinked, link, github, assertNoTokens, stop, origin: "http://127.0.0.1:" + port, restart: async () => { await stop(); await start(); } };
+  return { api, admin, worker, peer, cli, invite, inviteLinked, link, join: joinAs, github, assertNoTokens, stop, origin: "http://127.0.0.1:" + port, restart: async () => { await stop(); await start(); } };
 }
 
 module.exports = { fixture };

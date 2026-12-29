@@ -538,7 +538,7 @@ mod tests {
             };
             let (mut db,_)=db::open(&path).unwrap();
             assert!(!needs_upgrade(&db).unwrap());
-            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),4);
+            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),5);
             assert_eq!(db.query_row("SELECT hourly,claims FROM hub_limits WHERE owner='*'",[],
                 |r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?))).unwrap(),(if version==3 {7} else {120},5));
             assert_eq!(db.query_row("SELECT group_concat(name) FROM sqlite_schema
@@ -617,7 +617,7 @@ mod tests {
         {
             let (mut db, project) = db::open(&path).unwrap();
             assert_eq!(project, "demo");
-            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),4);
+            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),5);
             assert!(!enabled(&db).unwrap());
             let saved = store::source(&db, "alice", false, "fn1", old_token).unwrap();
             assert_eq!(saved["source"], CPP);
