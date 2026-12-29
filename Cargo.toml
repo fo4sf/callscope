@@ -12,6 +12,8 @@ members = [
     "crates/db",
     "crates/decomp",
     "crates/cli",
+    "crates/hub",
+    "crates/verifier",
 ]
 
 [workspace.package]

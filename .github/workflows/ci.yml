@@ -100,6 +100,12 @@ jobs:
       - name: Test live-view behavior
         run: node --test scripts/test_live_view.cjs scripts/test_work_board.cjs
 
+      - name: Test hosted queue with disposable identities
+        run: |
+          cargo build --locked -p callscope-hub
+          node --check crates/hub/web/app.js
+          CALLSCOPE_HUB_BIN=target/debug/callscope-hub node --test scripts/test_hosted_queue.cjs scripts/test_verification_ui.cjs
+
       - name: Run Python companion script tests
         run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts/test_scripts.py -v
 
@@ -116,6 +122,29 @@ jobs:
         run: |
           python3 -I -B scripts/test_release_archive_cases.py
           python3 -I -B scripts/package_release.py --cli target/release/callscope --worker target/worker-build/callscope-decomp --sleigh target/worker-build/sleigh --fixture fixtures/build/fixture_v1.dll
+
+  scratch-windows:
+    name: Bounded compiler workspace (disposable Windows)
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.101.0
+      - name: Prepare synthetic compiler test
+        run: cargo test --locked -p callscope-verifier --test sandbox_windows --no-run
+      - name: Require disk-full on a single oversized write
+        shell: pwsh
+        run: |
+          $env:RUNNER_ENVIRONMENT = '${{ runner.environment }}'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
+          $env:CALLSCOPE_MSVC_BIN = "$vs\VC\Tools\MSVC\$version\bin\Hostx64\x64"
+          ./scripts/test_scratch_volume.ps1
 
   verify-windows:
     needs: fixtures
@@ -138,6 +167,32 @@ jobs:
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Diagnose the current compiler with a synthetic local preflight
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
+          $bin = "$vs\VC\Tools\MSVC\$version\bin\Hostx64\x64"
+          Write-Host "Toolset $version"
+          foreach ($name in 'cl.exe','c1xx.dll','c2.dll') {
+            Write-Host "Dependencies of $name"
+            & "$bin\dumpbin.exe" /nologo /dependents "$bin\$name" | Where-Object { $_ -match '^\s+[\w.-]+\.dll\s*$|following delay load' }
+          }
+          cargo build --release --locked -p callscope-verifier
+          $checker = (Resolve-Path target/release/callscope-verifier.exe).Path
+          $sample = Join-Path $env:RUNNER_TEMP 'compiler-preflight'
+          New-Item -ItemType Directory -Path $sample -Force | Out-Null
+          [IO.File]::WriteAllBytes("$sample/placeholder", [byte[]](0))
+          $cfg = @{ origin='https://board.example'; project='demo'; compiler_dir=$bin; reference_file='placeholder'
+            functions=@(@{ id='test'; bytes=1; offset=0; address=0; symbol='demo'; flags=@('/O2') }) }
+          $cfg | ConvertTo-Json -Depth 5 | Set-Content "$sample/check.json" -Encoding utf8NoBOM
+          $pin = & $checker pin "$sample/check.json"
+          & $checker check "$sample/check.json" $pin
 
       - name: Build native C++ callscope-decomp worker (MSVC /MT static CRT)
         shell: pwsh
@@ -187,6 +242,15 @@ jobs:
       - name: Test live-view behavior
         run: node --test scripts/test_live_view.cjs scripts/test_work_board.cjs
 
+      - name: Test hosted queue with disposable identities
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --locked -p callscope-hub
+          node --check crates/hub/web/app.js
+          $env:CALLSCOPE_HUB_BIN = "target/debug/callscope-hub.exe"
+          node --test scripts/test_hosted_queue.cjs scripts/test_verification_ui.cjs
+
       - name: Run Python companion script tests
         shell: pwsh
         run: |
@@ -200,9 +264,21 @@ jobs:
           RUSTFLAGS: -C target-feature=+crt-static
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo build --release --locked --target x86_64-pc-windows-msvc --bin callscope
+          cargo build --release --locked --target x86_64-pc-windows-msvc --bin callscope --bin callscope-hub --bin callscope-verifier
 
-      - name: Smoke test & verify zero MSVC dynamic runtime imports on BOTH executables
+      - name: Verify private submission loop with synthetic C++ only
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
+          $env:CALLSCOPE_MSVC_BIN = "$vs\VC\Tools\MSVC\$version\bin\Hostx64\x64"
+          $env:CALLSCOPE_HUB_BIN = "target\x86_64-pc-windows-msvc\release\callscope-hub.exe"
+          $env:CALLSCOPE_VERIFIER_BIN = "target\x86_64-pc-windows-msvc\release\callscope-verifier.exe"
+          node --test scripts/test_verifier.cjs
+
+      - name: Smoke test & verify zero MSVC dynamic runtime imports on desktop and hosted executables
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
@@ -245,7 +321,7 @@ jobs:
               if bad:
                   sys.exit(f"ERROR: unexpected MSVC runtime dynamic import(s) in {path}: {bad}")
           '
-          python -c $check $exe $worker
+          python -c $check $exe $worker target/x86_64-pc-windows-msvc/release/callscope-hub.exe target/x86_64-pc-windows-msvc/release/callscope-verifier.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify the extracted Windows archive on a synthetic PE
