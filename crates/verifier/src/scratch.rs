@@ -3,8 +3,9 @@
 use super::{check, wide};
 use std::fs;
 use std::io::{self, Result};
-use std::os::windows::fs::MetadataExt;
-use std::path::PathBuf;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use windows_sys::Win32::Storage::FileSystem::*;
 
@@ -75,7 +76,45 @@ pub fn bounded_volume(drive: &str, mib: usize) -> Result<Volume> {
     }
 }
 
+// Keep the directory open without delete sharing while cl.exe is running.
+fn directory(path: &Path) -> Result<(fs::File, u64, [u8; 16])> {
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(invalid());
+    }
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: the open handle and the typed output buffer outlive the query.
+    unsafe {
+        check(GetFileInformationByHandleEx(
+            file.as_raw_handle(), FileIdInfo, std::ptr::from_mut(&mut info).cast(),
+            std::mem::size_of_val(&info) as u32,
+        ))?;
+    }
+    Ok((file, info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
 impl Volume {
+    // MSVC needs a DOS working path. Keep storage, reads and cleanup GUID-based.
+    // Compare both handles, including the filesystem's 128-bit directory ID.
+    pub(super) fn compiler_path(self, work: &Path, mib: usize) -> Result<(PathBuf, fs::File)> {
+        if work.parent() != Some(self.root(mib)?.as_path()) {
+            return Err(invalid());
+        }
+        let dos = PathBuf::from(format!(r"{}:\CallScopeScratch", char::from(self.letter)))
+            .join(work.file_name().ok_or_else(invalid)?);
+        let (guard, serial, id) = directory(work)?;
+        let (_, other_serial, other_id) = directory(&dos)?;
+        if (serial, id) != (other_serial, other_id) {
+            return Err(invalid());
+        }
+        Ok((dos, guard))
+    }
+
     pub(super) fn root(self, mib: usize) -> Result<PathBuf> {
         let (current, root) = inspect(self.letter, mib)?;
         if current != self {

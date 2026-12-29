@@ -416,7 +416,7 @@ fn probe_diagnostic(root:&Path) -> Option<String> {
         word.len()==5 && matches!(word[0],b'C'|b'D') && word[1..].iter().all(u8::is_ascii_digit)
     })?;
     let id=String::from_utf8(token.to_vec()).ok()?;
-    for component in ["c1xx.dll","c2.dll","clui.dll","cl.exe"] {
+    for component in ["c1xx.dll","c2.dll","clui.dll","cl.exe","candidate.cpp","candidate.obj","temporary file"] {
         if raw.windows(component.len()).any(|field|field.eq_ignore_ascii_case(component.as_bytes())) {
             return Some(format!("{id} ({component})"))
         }
@@ -436,12 +436,15 @@ fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:
     // Only compile-time allowlisted switches reach this command line. No
     // inherited handles for submissions. No shell, response file or remote path.
     let executable=wide(root.join("cl.exe"));
-    let cwd=wide(tmp);
+    let alias = stage("verified compiler directory", budget.scratch_volume
+        .map(|v| v.compiler_path(tmp, budget.scratch_mib)).transpose())?;
+    let compiler_dir = alias.as_ref().map_or(tmp, |(path, _guard)| path.as_path());
+    let cwd=wide(compiler_dir);
     let mut command=wide(format!("\"{}\" /nologo /c /Gy /X {} /Focandidate.obj candidate.cpp",root.join("cl.exe").display(),flags.join(" ")));
     let win=std::env::var("SystemRoot").map_err(|_|io::Error::other("SystemRoot unavailable"))?;
     let user=std::env::var("USERPROFILE").map_err(|_|io::Error::other("USERPROFILE unavailable"))?;
     let env=wide(format!("APPDATA={user}\\AppData\\Roaming\0LOCALAPPDATA={user}\\AppData\\Local\0PATH={};{}\\System32\0SystemRoot={win}\0TEMP={}\0TMP={}\0USERPROFILE={user}\0VSCMD_SKIP_SENDTELEMETRY=1\0",
-        root.display(),win,tmp.display(),tmp.display()));
+        root.display(),win,compiler_dir.display(),compiler_dir.display()));
     // SAFETY: all UTF-16 buffers are terminated, handles are unique RAII
     // owners, attributes point to live stack values until CreateProcessW.
     unsafe {
@@ -487,6 +490,9 @@ fn launch(sid:&Sid,root:&Path,tmp:&Path,flags:&[String],budget:&Limits,diagnose:
             let mut len=0;
             stage("compiler token inspection",check(GetTokenInformation(token.0,TokenIsAppContainer,std::ptr::from_mut(&mut value).cast(),4,&mut len)))?;
             if value!=1 || len!=4{return Err(io::Error::other("unconfirmed AppContainer token"))}
+        }
+        if let Some(volume) = budget.scratch_volume {
+            stage("compiler directory recheck", volume.compiler_path(tmp, budget.scratch_mib))?;
         }
         if ResumeThread(thread.0)!=1 {return stage("compiler resume",Err(io::Error::last_os_error()))}
         run_bounded(&process,&port,cpu_ticks,budget.wall_ms,tmp,write_limit)
