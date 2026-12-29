@@ -82,7 +82,7 @@
   const canReview = t => t.status === 'submitted' && !mine(t) && ['admin','reviewer'].includes(board.me.role);
   const canAccept = t => canReview(t) && (t.verification == null || t.verification === 'exact');
   const revisionCandidate = t => t.status === 'submitted' && mine(t)
-    && ['mismatch','compile_error'].includes(t.verification);
+    && ['mismatch','compile_error','unsupported'].includes(t.verification);
   const canRevise = (t, held) => board.verification_enabled === true && !held && revisionCandidate(t);
 
   // Only present the known result categories. No compiler output reaches the DOM.
@@ -92,7 +92,7 @@
     exact: {group:'exact', label:'Exact match', hint:'The worker found an exact match. Independent review is still required.'},
     mismatch: {group:'issue', label:'Mismatch', hint:'The compiled function differs from the target.'},
     compile_error: {group:'issue', label:'Compile error', hint:'The compiler could not build this submission.'},
-    unsupported: {group:'issue', label:'Unsupported', hint:'The worker cannot check this function. Contact the operator before retrying.'},
+    unsupported: {group:'issue', label:'Unsupported', hint:'This source could not be checked. Review the supported C++ subset and resource limits.'},
     worker_error: {group:'issue', label:'Worker error', hint:'Verification did not finish. Contact the operator before retrying.'}
   };
 
@@ -104,6 +104,14 @@
 
   function renderQueue() {
     if (!board?.me) return;
+    const returns = board.returns || [];
+    $('returnHistory').hidden = returns.length === 0;
+    $('returnList').replaceChildren(...returns.map(r => {
+      const row = document.createElement('li');
+      row.append(node('b', r.id + ' · attempt ' + r.token + ' · ' + r.reviewer + ' to ' + r.author),
+        node('p', r.reason));
+      return row;
+    }));
     const term = $('searchInput').value.trim().toLowerCase();
     const group = $('checks').value;
     $('checks').hidden = group === 'all' && !board.verification_enabled && !board.tasks.some(verification);
@@ -159,6 +167,7 @@
     selected = task;
     $('reference').value = '';
     show('detailError', '');
+    $('reason').value = '';
     $('taskTitle').textContent = task.id;
     renderDetail();
     $('detail').showModal();
@@ -199,6 +208,7 @@
     if ($('detail').open && state === detailState) return;
     detailState = state;
     $('taskActions').replaceChildren();
+    $('returnPanel').hidden = true;
     $('result').hidden = true;
     if (!t) {
       clearSource();
@@ -268,6 +278,7 @@
       }
       if (reviewer) {
         if (check?.group !== 'issue') hint += ' Returning the function releases it for a new claim.';
+        $('returnPanel').hidden = false;
         addAction('return', 'Return to queue');
         if (canAccept(t)) addAction('accept', 'Accept result', true);
       }
@@ -295,8 +306,8 @@
     detailState = '';
     $('batch').querySelector('button').disabled = false;
     for (const id of ['identity','queue','signOut']) $(id).hidden = true;
-    for (const id of ['credential','reference','functionRows','searchInput']) $(id).value = '';
-    for (const id of ['list','taskActions','info','taskTitle','taskHint','checkMode','identity','position']) $(id).replaceChildren();
+    for (const id of ['credential','reason','reference','functionRows','searchInput']) $(id).value = '';
+    for (const id of ['list','returnList','taskActions','info','taskTitle','taskHint','checkMode','identity','position']) $(id).replaceChildren();
     for (const id of ['authError','detailError','importError','message']) show(id, '');
     $('visitor').hidden = $('public').hidden = false;
     $('connect').disabled = !safeOrigin;
@@ -390,6 +401,15 @@
     if (op === 'accept' && !canAccept(target)) return;
     if (op === 'revise' && !canRevise(target, active())) return;
     const payload = {...extra};
+    if (op === 'return') {
+      if (!canReview(target)) return;
+      payload.reason = $('reason').value;
+      if (!payload.reason.trim() || [...payload.reason].length > 1000) {
+        show('detailError', 'Give a reason for returning this submission in 1–1000 characters.');
+        $('reason').focus();
+        return;
+      }
+    }
     if (detailAction) {
       payload.id = target.id;
       if (op !== 'claim') payload.token = target.token;
@@ -481,6 +501,7 @@
     clearAttachment();
     clearSource();
     $('reference').value = '';
+    $('reason').value = '';
     selected = null;
   };
   $('removeFile').onclick = clearAttachment;
@@ -495,7 +516,7 @@
   function checkSource(source) {
     if (source.startsWith('\uFEFF')) return 'Save the file as UTF-8 without BOM, then select it again.';
     if (/[^\t\n\r -~]/.test(source)) return 'Automatic checks require plain ASCII, including comments. Use only printable ASCII, tabs and line breaks.';
-    const token = ['#', '\\', '%:', '??', '__pragma', '_Pragma', '__has_include', '__asm', '_asm', 'import', '__FILE__']
+    const token = ['#', '\\', '%:', '??', '__pragma', '_Pragma', '__has_include', '__asm', '_asm', 'import', '__FILE__', '__TIME__', '__DATE__', '__TIMESTAMP__']
       .find(part => source.includes(part));
     return token ? 'Automatic checks reject “' + token + '” even in comments or identifiers. Remove it and select the updated file.' : '';
   }

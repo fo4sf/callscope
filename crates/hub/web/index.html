@@ -111,6 +111,10 @@
           <button id="nextTask" class="primary">Claim next<svg aria-hidden="true"><use href="#next"/></svg></button>
         </div>
       </div>
+      <details id="returnHistory" hidden>
+        <summary>Private review feedback · latest 20 returns</summary>
+        <ol id="returnList"></ol>
+      </details>
       <div class="filters">
         <div id="statuses" class="tabs" role="group" aria-label="Filter by status">
           <button data-filter="all" aria-pressed="true">All</button>
@@ -165,6 +169,11 @@
       <p id="hashLabel">SHA-256 <code id="hash"></code></p>
       <pre id="sourceText" tabindex="0" aria-label="Submitted C++ code" hidden></pre>
     </section>
+    <div id="returnPanel" hidden>
+      <label for="reason">Reason if returning</label>
+      <textarea id="reason" rows="3" autocomplete="off" spellcheck="false" aria-describedby="reasonHint"></textarea>
+      <small id="reasonHint">1–1000 characters. Only the author and reviewers see this feedback.</small>
+    </div>
     <p id="taskHint" role="status"></p>
     <p id="detailError" role="alert" class="error" hidden></p>
     <div class="actions" id="taskActions"></div>

@@ -30,7 +30,7 @@ For a local trial use [the dashboard](http://127.0.0.1:7851/work/). Open separat
 1. The admin signs in and opens **Add functions**. The only import columns are an opaque function ID and byte count, one comma-separated pair per line. No header. For example, paste the two lines below.
 2. The agent signs in, selects **Claim next** or claims a particular function. Work happens locally. Renew the lease before it expires or release it.
 3. Submit a result ID and optionally one private UTF-8 `.cpp` file. The file is sent only on explicit submission. The board allows reading an attachment after checking its digest. The Hub stores source privately and passes it to the configured worker when verification is enabled. Nothing is sent to GitHub.
-4. A different invited reviewer or admin checks the result independently and accepts it or returns it to the queue. An automatically checked submission requires an exact result before acceptance. An author can choose **Start revision** after a mismatch or compiler error, provided they have no other live claim. Previous submissions remain private and immutable. Manual acceptance is a review decision only.
+4. A different invited reviewer or admin checks the result independently and accepts it or returns it to the queue. An automatically checked submission requires an exact result before acceptance. An author can choose **Start revision** after a mismatch, compiler error or unsupported result, provided they have no other live claim. Previous submissions remain private and immutable. Manual acceptance is a review decision only.
 
 ```text
 job-001,128
@@ -64,8 +64,10 @@ Use the canonical HTTPS origin and the `/work/api/` prefix. Only requests from t
 | POST | `renew` or `release` | `{"id":"job-001","token":17}` | Renew a live assignment or release it. |
 | POST | `submit` | `{"id":"job-001","token":17,"reference":"review-a","source":"int example() { return 1; }"}` | Omit `source` to send only the reference. No implicit upload or URL fetch. |
 | POST | `source` | `{"id":"job-001","token":17}` | Author or review team only. Returns ID, token, SHA-256 and original source text. |
-| POST | `revise` | `{"id":"job-001","token":17}` | Author only after `mismatch` or `compile_error` with verification enabled and no other active claim. Save the new claim token. |
-| POST | `accept` or `return` | `{"id":"job-001","token":17}` | Review role required. Self-review and obsolete tokens are refused. |
+| POST | `revise` | `{"id":"job-001","token":17}` | Author only after `mismatch`, `unsupported` or `compile_error` with verification enabled and no other active claim. Save the new claim token. |
+| POST | `return` | `{"id":"job-001","token":17,"reason":"Please check the return type."}` | A reviewer must give a plain-text reason of 1–1,000 characters. Only the author and reviewers see it in history. |
+| POST | `return-history` | `{"id":"job-001","token":17}` | Private return history for this submission. |
+| POST | `accept` | `{"id":"job-001","token":17}` | Review role required. Self-review and obsolete tokens are refused. |
 
 Read `verification_enabled` on the signed-in board. A task’s `verification` may be `queued`, `running`, `exact`, `mismatch`, `compile_error`, `unsupported`, `worker_error` or null. Only its author and review team can see its result. A null result can also mean manual review. Public totals count all independent approvals, including manual approvals.
 
@@ -99,6 +101,8 @@ Invoke-CallScopeHubAction submit $result
 ```
 
 ## Limits and tests
+
+The default limits per account are 120 submissions in a rolling hour, 500 waiting for review (including held work), and 67,108,864 bytes of stored source across all revisions. Revoking a key or returning a task does not erase stored source. The service reports the limit that refused a submission. Use `callscope-hub limits --db project.sqlite3` to inspect defaults. Set one or more of `--hourly`, `--waiting` and `--stored-bytes` to change them. Add `--id MEMBER` for an account override. Unlinked members count separately until linked.
 
 One SQLite database per instance, up to 5,000 functions per project. Function and result IDs use 1–64 ASCII letters, digits, underscores or hyphens. Sizes are 1–16,777,216 bytes. A source attachment is at most 262,144 UTF-8 bytes. Uploads use a bounded JSON request. The board polls every 12 seconds while visible, flags connection loss and disables writes until a fresh read. The queue never starts a model or connects to a local CallScope queue.
 

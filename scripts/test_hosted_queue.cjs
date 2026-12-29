@@ -93,9 +93,9 @@ test("a submission needs a different reviewer and remains private through return
   assert.equal(pending.counts.submitted, 1);
   assert.equal(pending.counts.accepted_bytes, 0);
   await api("accept", peer, claim, "denied");
-  await api("return", peer, claim, "denied");
+  await api("return", peer, { ...claim, reason: "Try again" }, "denied");
   await api("accept", worker, claim, 403);
-  await api("return", admin, claim);
+  await api("return", admin, { ...claim, reason: "Try again" });
   const again = (await api("next", peer, {})).task;
   assert.notEqual(again.token, token);
   const revised = { id, token: again.token };
@@ -161,7 +161,7 @@ test("a C++ attachment stays private, bound to the reviewed attempt and survives
   }
   await api("source",peer,{id,token:token+1},"denied");
   await api("source",peer,{id:second.id,token},"denied");
-  await api("return",peer,claim);
+  await api("return", peer, { ...claim, reason: "Try again" });
   const next = (await api("next",observer,{})).task;
   assert.notEqual(next.token,token);
   assert.equal(next.source_sha256,null);
@@ -197,7 +197,7 @@ test("verification is opt-in, fences rotated keys and never leases historical or
   assert.equal((await api("board", worker)).verification_enabled, true);
   assert.equal((await submit()).verification, null);
   assert.deepEqual(await api("verify-next", original, { pin }), { job: null });
-  await api("return", peer, { id: manual.id, token: manual.token });
+  await api("return", peer, { id: manual.id, token: manual.token, reason: "Try again" });
   const { id, token, verification } = await submit("int new_source(){return 2;}");
   assert.equal(verification, "queued");
   const take = async key => (await api("verify-next", key, { pin })).job;
@@ -216,7 +216,7 @@ test("verification is opt-in, fences rotated keys and never leases historical or
   await api("accept", peer, { id, token }, 409);
   const resumed = JSON.parse(cli("enable-verification", "--pin", pin)).key;
   const last = await take(resumed);
-  await api("return", peer, { id, token });
+  await api("return", peer, { id, token, reason: "Please revise" });
   await api("verify-finish", resumed, { ...feedback, lease: last.lease }, 409);
   assert.equal(await take(resumed), null);
 });
@@ -290,13 +290,13 @@ test("worker-only leases bind exact source and gate independent review without p
   assert.equal((await api("board")).counts.accepted, 1);
 });
 
-test("an author can revise a mismatch or compile error atomically, preserving the previous source", async t => {
+test("an author can revise a mismatch, unsupported submission or compile error atomically, preserving the previous source", async t => {
   const { api, admin, worker, peer, cli } = await fixture(t);
   let verifier = JSON.parse(cli("enable-verification", "--pin", pin)).key;
   await api("import", admin, { functions: [first, second] });
   const { id } = first;
   let token = (await api("claim", worker, { id })).task.token;
-  for (const outcome of ["mismatch", "compile_error", "exact"]) {
+  for (const outcome of ["mismatch", "compile_error", "unsupported", "exact"]) {
     const claim = { id, token };
     const source = "int sample(){return " + token + ";}";
     await api("submit", worker, { ...claim, reference: "fixture", source });
@@ -336,7 +336,7 @@ test("an author can revise a mismatch or compile error atomically, preserving th
     assert.ok(fresh.token > token);
     assert.ok(fresh.expires_at > (await api("board", worker)).now);
     for (const field of ["reference", "source_sha256", "verification"]) assert.equal(fresh[field], null);
-    await api("return", peer, claim, 409);
+    await api("return", peer, { ...claim, reason: "Try again" }, 409);
     await api("verify-finish", verifier, result, 409);
     assert.equal((await api("source", worker, claim)).source, source);
     assert.equal((await api("source", peer, claim)).sha256, job.source_sha256);
@@ -345,11 +345,11 @@ test("an author can revise a mismatch or compile error atomically, preserving th
   assert.equal((await api("board")).counts.accepted, 1);
 });
 
-test("reference-only, unsupported and worker errors still require reviewer return", async t => {
+test("reference-only and worker errors still require reviewer return", async t => {
   const { api, admin, worker, peer, cli } = await fixture(t);
   const verifier = JSON.parse(cli("enable-verification", "--pin", pin)).key;
   await api("import", admin, { functions: [first] });
-  for (const outcome of [null, "unsupported", "worker_error"]) {
+  for (const outcome of [null, "worker_error"]) {
     const { id, token } = (await api("next", worker, {})).task;
     const claim = { id, token };
     const source = outcome ? "int sample(){return 1;}" : undefined;
@@ -359,7 +359,7 @@ test("reference-only, unsupported and worker errors still require reviewer retur
       await api("verify-finish", verifier, { pin, ...claim, lease: job.lease, source_sha256: job.source_sha256, outcome });
     }
     await api("revise", worker, claim, 409);
-    await api("return", peer, claim);
+    await api("return", peer, { ...claim, reason: "Try again" });
   }
 });
 
@@ -386,4 +386,112 @@ test("a non-hub file cannot be opened or overwritten by initialization", t => {
     assert.throws(() => execFileSync(binary,[...args,"--db",file],{cwd,windowsHide:true,stdio:"pipe",timeout:5000}));
     assert.deepEqual(fs.readFileSync(file),bytes);
   }
+});
+
+test("Linux SIGTERM drains the Hub and exits successfully", { skip: process.platform !== "linux" }, async t => {
+  const { api, stop, admin } = await fixture(t);
+  await api("import", admin, { functions: [first] });
+  assert.deepEqual(await stop(), [0, null]);
+});
+
+test("return reasons remain private to the original author and review team across reassignment", async t => {
+  const { api, admin, worker, peer, invite, restart } = await fixture(t);
+  const other = invite("other", "agent");
+  await api("import", admin, { functions: [first] });
+  const { id, token } = (await api("next", worker, {})).task;
+  const claim = { id, token };
+  await api("submit", worker, { ...claim, reference: "sample" });
+  for (const reason of [undefined, "", "   ", "\u0000", "x".repeat(1001)]) {
+    await api("return", peer, { ...claim, reason }, 400);
+  }
+  const reason = "✎".repeat(1000);
+  await api("return", peer, { ...claim, reason });
+  await api("claim", other, { id });
+  await restart();
+  for (const key of [peer, admin, worker]) {
+    const { returns } = await api("return-history", key, claim);
+    assert.equal(returns[0].reason, reason);
+    assert.deepEqual((await api("board", key)).returns, returns);
+  }
+  await api("return-history", other, claim, 404);
+  await api("return-history", null, claim, 401);
+  for (const key of [null, other]) {
+    assert.ok(!JSON.stringify(await api("board", key)).includes(reason));
+  }
+});
+
+test("limits survive key rotation and name the exhausted allowance without losing the claim", async t => {
+  const { api, admin, worker, peer, cli } = await fixture(t);
+  await api("import", admin, { functions: [first, second] });
+  cli("limits", "--hourly", "1", "--waiting", "1", "--stored-bytes", "2");
+  const { id, token } = (await api("next", worker, {})).task;
+  await api("submit", worker, { id, token, reference: "a", source: "π" });
+  const rotated = JSON.parse(cli("rotate", "--id", "solver")).key;
+  const fresh = (await api("next", rotated, {})).task;
+  const body = { id: fresh.id, token: fresh.token, reference: "b", source: "z" };
+  assert.match((await api("submit", rotated, body, 429)).error, /hourly/i);
+  cli("limits", "--hourly", "3", "--id", "solver");
+  assert.match((await api("submit", rotated, body, 429)).error, /waiting/i);
+  await api("return", peer, { id, token, reason: "Revise the source" });
+  assert.match((await api("submit", rotated, body, 429)).error, /lifetime/i);
+  const next = (await api("next", peer, {})).task;
+  await api("submit", peer, { id: next.id, token: next.token, reference: "p", source: "π" });
+  cli("limits", "--stored-bytes", "3", "--id", "solver");
+  assert.equal((await api("submit", rotated, body)).task.status, "submitted");
+});
+
+test("handback is verifier-only, fences the previous lease and refunds an attempt", async t => {
+  const { api, admin, worker, cli } = await fixture(t);
+  const verifier = JSON.parse(cli("enable-verification", "--pin", pin)).key;
+  await api("import", admin, { functions: [first] });
+  const { id, token } = (await api("next", worker, {})).task;
+  await api("submit", worker, { id, token, reference: "fixture", source: "int f();" });
+  for (let i = 0; i < 6; ++i) {
+    const { job } = await api("verify-next", verifier, { pin });
+    const body = { id, token, pin, lease: job.lease, source_sha256: job.source_sha256 };
+    await api("verify-handback", admin, body, 403);
+    await api("verify-handback", verifier, { ...body, pin: otherPin }, 403);
+    await api("verify-handback", verifier, { ...body, source_sha256: otherPin }, 409);
+    await api("verify-handback", verifier, body);
+    await api("verify-handback", verifier, body, 409);
+    await api("verify-finish", verifier, { ...body, outcome: "exact" }, 409);
+  }
+  assert.equal((await api("board", worker)).tasks[0].verification, "queued");
+});
+
+test("unauthorized POST requests are rejected before a stalled body is read", async t => {
+  const { origin, api, worker } = await fixture(t);
+  const { request } = require("node:http");
+  const invalid = "csh_" + "0".repeat(64);
+  const stalled = key => new Promise((resolve, reject) => {
+    const headers = { "Content-Type": "application/json", "Content-Length": "2000000" };
+    if (key) headers.Authorization = "Bearer " + key;
+    const req = request(origin + "/work/api/submit", {
+      method: "POST", headers, agent: false, signal: AbortSignal.timeout(5000),
+    }, res => {
+      res.resume();
+      res.once("end", () => resolve([res.statusCode, res.headers.connection]));
+    });
+    req.on("error", reject);
+    req.write("{");
+  });
+  const pending = Array.from({length: 60}, (_, i) => stalled(i % 2 ? invalid : null));
+  const member = api("board", worker);
+  for (const result of await Promise.all(pending)) assert.deepEqual(result, [401, "close"]);
+  assert.equal((await member).me.id, "solver");
+});
+
+test("public totals refresh after a write and never share a member response", async t => {
+  const { api, admin, worker } = await fixture(t);
+  await api("import", admin, { functions: [first] });
+  assert.equal((await api("board")).counts.ready, 1);
+  await api("next", worker, {});
+  const visitors = Array.from({ length: 60 }, () => api("board"));
+  const member = api("board", worker);
+  for (const snapshot of await Promise.all(visitors)) {
+    assert.equal(snapshot.counts.claimed, 1);
+    assert.equal(snapshot.me, null);
+    assert.deepEqual(snapshot.tasks, []);
+  }
+  assert.equal((await member).tasks[0].owner, "solver");
 });

@@ -76,6 +76,8 @@ test("private worker compiles and replays matches, gates review and keeps receip
   for (const [id,source,want] of [
     [normal.id,null,"mismatch"],
     [normal.id,"int f( {","compile_error"],
+    [normal.id,good+" char big[5000000]={1};","unsupported"],
+    [normal.id,good+" const char *clock=__TIME__;","unsupported"],
     [normal.id,"#include <vector>","unsupported"],
     ["unknown",good,"unsupported"],
     ["unpinned",tail,"unsupported"],
@@ -109,11 +111,11 @@ test("private worker compiles and replays matches, gates review and keeps receip
       accepted++;
     } else {
       await api("accept",peer,claim,409);
-      if (want==="mismatch" || want==="compile_error") {
+      if (want==="mismatch" || want==="compile_error" || (want==="unsupported" && id===normal.id && !source.startsWith("#"))) {
         const {task} = await api("revise",worker,claim);
         assert.ok(task.token>claim.token);
         revision={id,token:task.token};
-      } else await api("return",peer,claim);
+      } else await api("return",peer,{...claim,reason:"Please review the unsupported input."});
     }
   }
   assert.equal((await api("board")).counts.accepted,2);
@@ -122,7 +124,7 @@ test("private worker compiles and replays matches, gates review and keeps receip
   if (child.exitCode===null) await once(child, "close", {signal:AbortSignal.timeout(12000)});
   assert.equal(child.exitCode,1);
   assert.deepEqual(log.join("").trim().split(/\r?\n/),[
-    "mismatch","compile_error","unsupported","unsupported","unsupported","exact","exact",
+    "mismatch","compile_error","unsupported","unsupported","unsupported","unsupported","unsupported","exact","exact",
     "callscope-verifier: verifier login refused"
   ]);
   assert.deepEqual(readdirSync(cwd).sort(),["config.json","expected.bin"]);

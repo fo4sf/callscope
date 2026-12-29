@@ -8,7 +8,7 @@ For automatic checking, review [private verifier setup](../../VERIFICATION.md). 
 
 ## Before routing traffic
 
-1. Confirm which HTTPS origin serves the site. The examples use `https://callscope.dev`. Confirm the reverse proxy can reach a loopback listener on the same host and that port 7851 is free. For a separate public edge, configure an authenticated HTTPS hop to this origin and bypass caching for these two paths. Keep the public host intact. Avoid any proxy, edge transform, analytics script, cookie middleware or debug logger that reads authorization or bodies. If the front door cannot route a path, keep the site unchanged and plan a separate board hostname.
+1. Confirm which HTTPS origin serves the site. The examples use `https://board.example`. Confirm the reverse proxy can reach a loopback listener on the same host and that port 7851 is free. For a separate public edge, configure an authenticated HTTPS hop to this origin and bypass caching for these two paths. Keep the public host intact. Avoid any proxy, edge transform, analytics script, cookie middleware or debug logger that reads authorization or bodies. If the front door cannot route a path, keep the site unchanged and plan a separate board hostname.
 2. Build from the reviewed code on a Linux host with the pinned Rust toolchain and a C compiler for bundled SQLite. Build only the new binary. Check its HTTP suite against a throwaway database first. No game files or native decompiler worker are needed.
 
 ```sh
@@ -27,11 +27,11 @@ sudo -u callscope-hub /usr/local/bin/callscope-hub invite --db /var/lib/callscop
 4. Check the origin setting in [the unit](callscope-hub.service). Install the unit in `/etc/systemd/system`, verify it with `systemd-analyze verify`, reload systemd, and start the service after the owner has approved deployment. Check the backend before enabling the path.
 
 ```sh
-curl -fsS -H 'Host: callscope.dev' http://127.0.0.1:7851/work/api/board
+curl -fsS -H 'Host: board.example' http://127.0.0.1:7851/work/api/board
 ```
 
-5. Back up the existing proxy config. For nginx define `limit_req_zone $binary_remote_addr zone=callscope_traffic:10m rate=10r/s;` once inside `http {}`. Check how client addresses are derived if a trusted proxy sits upstream. Use [the location snippet](nginx-location.conf) in the canonical HTTPS vhost. Verify with `nginx -t` before reloading. Recheck the location on any upstream proxy. Do not publish the loopback port, expose the state directory as static files or turn on cross-origin access.
-6. Only after the route responds, publish the updated static page files through the normal website process. The board link becomes visible when a same-origin anonymous probe gets valid counts. It stays hidden on static mirrors without a working hub. No account keys or private work are included in those assets.
+5. Back up the existing proxy config. For nginx define `limit_req_zone $binary_remote_addr zone=callscope_traffic:10m rate=10r/s;` once inside `http {}`. Behind a tunnel or reverse proxy, get the visitor address only from a header that the trusted proxy overwrites. Configure the real-IP module to trust only that proxy’s address and reject direct traffic before using the resolved address as a rate-limit key. Do not trust a client-supplied forwarding header. Use [the location snippet](nginx-location.conf) in the canonical HTTPS vhost. Verify with `nginx -t` before reloading. Recheck the location on any upstream proxy. Do not publish the loopback port, expose the state directory as static files or turn on cross-origin access.
+6. Serve the board only on the selected project origin. Do not add a link, script or background request to the product homepage.
 
 ## Test and recover
 

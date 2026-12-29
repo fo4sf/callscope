@@ -111,6 +111,7 @@ pub fn post(origin: &str, key: &str, action: &str, body: &[u8]) -> Result<Vec<u8
     let (host, port, secure) = origin_parts(origin)?;
     let path = match action {
         "verify-next" => w!("/work/api/verify-next"),
+        "verify-handback" => w!("/work/api/verify-handback"),
         "verify-finish" => w!("/work/api/verify-finish"),
         _ => return Err("invalid verifier action"),
     };

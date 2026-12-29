@@ -261,3 +261,7 @@ textarea { display: block; resize: vertical; min-height: 86px; font: .95rem/1.6 
   #public { display: none; }
   #signOut { padding: .45rem .6rem; }
 }
+#returnHistory { margin: 1rem 0; }
+#returnHistory summary { cursor: pointer; }
+#returnList { max-height: 18rem; overflow: auto; overflow-wrap: anywhere; }
+#returnList p { white-space: pre-wrap; margin: .2rem 0 .8rem; }

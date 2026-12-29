@@ -12,6 +12,7 @@ const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
 #[derive(Debug)]
 pub enum Error {
     WrongPin,
+    Quota(&'static str),
     Conflict(&'static str),
     Missing,
     Invalid(&'static str),
@@ -33,7 +34,7 @@ pub enum Action<'a> {
     Revise(&'a str, i64),
     Submit(&'a str, i64, &'a str, Option<&'a str>),
     Accept(&'a str, i64),
-    Return(&'a str, i64),
+    Return(&'a str, i64, &'a str),
 }
 
 fn valid_key(s: &str) -> bool {
@@ -97,6 +98,7 @@ pub fn init(db: &Connection) -> Result<(), Error> {
             BEGIN SELECT RAISE(ABORT, 'immutable event'); END;"
     )?;
     jobs::init(db)?;
+    crate::quota::init(db)?;
     Ok(())
 }
 
@@ -381,6 +383,22 @@ pub fn source(
     Ok(json!({"id": id, "token": token, "sha256": digest, "source": body}))
 }
 
+/// Immutable feedback is tied to the original assignment, never the next owner.
+pub fn returns(db:&Connection, actor:&str, review:bool, request:Option<(&str,i64)>) -> Result<Value, Error> {
+    let (id,token)=request.unzip();
+    let mut stmt = db.prepare(
+        "SELECT task,token,author,reviewer,at,reason FROM hub_returns
+         WHERE (author=?1 OR ?2) AND (?3 IS NULL OR (task=?3 AND token=?4))
+         ORDER BY at DESC,token DESC LIMIT 20")?;
+    let rows=stmt.query_map(params![actor,review,id,token],|r|Ok(json!({
+        "id":r.get::<_,String>(0)?, "token":r.get::<_,i64>(1)?,
+        "author":r.get::<_,String>(2)?, "reviewer":r.get::<_,String>(3)?,
+        "at":r.get::<_,i64>(4)?, "reason":r.get::<_,String>(5)?,
+    })))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    if request.is_some() && rows.is_empty() { return Err(Error::Missing); }
+    Ok(json!(rows))
+}
+
 pub fn act(
     db: &mut Connection,
     actor: &str,
@@ -411,7 +429,7 @@ pub fn act(
             if prior.token != token
                 || prior.status != "submitted"
                 || prior.owner.as_deref() != Some(actor.as_str())
-                || !matches!(prior.verification.as_deref(), Some("mismatch" | "compile_error"))
+                || !matches!(prior.verification.as_deref(), Some("mismatch" | "compile_error" | "unsupported"))
                 || !jobs::enabled(&tx)?
             {
                 return Err(Error::Conflict("current failed submission by this author required"));
@@ -427,7 +445,7 @@ pub fn act(
         | Release(id, token)
         | Submit(id, token, _, _)
         | Accept(id, token)
-        | Return(id, token) => {
+        | Return(id, token, _) => {
             if !valid_key(id) || token <= 0 {
                 return Err(Error::Invalid("invalid function ID or token"));
             }
@@ -459,6 +477,7 @@ pub fn act(
                     if !valid_key(reference) {
                         return Err(Error::Invalid("expected an opaque result reference"));
                     }
+                    crate::quota::check(&tx, &actor, now, body.map_or(0, str::len))?;
                     if let Some(body) = body {
                         t.source_sha256 = Some(attach(&tx, id, token, &actor, body)?);
                         t.verification = jobs::submit(&tx, token)?;
@@ -476,7 +495,15 @@ pub fn act(
                     t.reviewer = Some(actor.clone());
                     "accept"
                 }
-                Return(..) => {
+                Return(_, _, reason) => {
+                    if reason.trim().is_empty() || reason.chars().count() > 1000
+                        || reason.chars().any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                    {
+                        return Err(Error::Invalid("expected a nonblank return reason of 1–1000 characters"));
+                    }
+                    tx.execute("INSERT INTO hub_returns(token,task,author,reviewer,at,reason)
+                                VALUES(?1,?2,?3,?4,?5,?6)",
+                               params![token,id,t.owner,actor,now,reason])?;
                     jobs::cancel(&tx, token)?;
                     t.clear();
                     "return"
@@ -583,7 +610,7 @@ mod tests {
         assert!(act(&mut db, "peer", false, Accept("a", token), 110, 10).is_err());
         assert!(act(&mut db, "worker", true, Release("a", token), 110, 10).is_err());
         assert_eq!(perform(&mut db, "worker", Next, 111)["id"], "b");
-        let returned = perform(&mut db, "peer", Return("a", token), 112);
+        let returned = perform(&mut db, "peer", Return("a", token, "revise"), 112);
         assert_eq!(returned["status"], "ready");
         assert!(returned["reference"].is_null());
         let replacement = perform(&mut db, "alex", Next, 113)["token"].as_i64().unwrap();
@@ -592,7 +619,7 @@ mod tests {
         let verified = perform(&mut db, "peer", Accept("a", replacement), 116);
         assert_eq!(verified["reviewer"], "peer");
         assert_eq!(verified["reference"], "nextRef");
-        assert!(act(&mut db, "peer", true, Return("a", replacement), 117, 10).is_err());
+        assert!(act(&mut db, "peer", true, Return("a", replacement, "revise"), 117, 10).is_err());
         let public = board(&mut db, false, 118).unwrap();
         assert_eq!(public, json!({
             "tasks": [],
@@ -627,7 +654,7 @@ mod tests {
         assert_eq!(source(&db, "peer", true, "a", token).unwrap(), saved);
         assert!(matches!(source(&db, "bob", false, "a", token), Err(Error::Missing)));
         assert!(matches!(source(&db, "peer", true, "b", token), Err(Error::Missing)));
-        let returned = perform(&mut db, "peer", Return("a", token), 103);
+        let returned = perform(&mut db, "peer", Return("a", token, "revise"), 103);
         assert!(returned["source_sha256"].is_null());
         let leased = perform(&mut db, "bob", Next, 104)["token"].as_i64().unwrap();
         assert!(matches!(source(&db, "bob", false, "a", token), Err(Error::Missing)));

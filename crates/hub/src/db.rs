@@ -8,7 +8,7 @@ use std::{fmt::Write, fs::OpenOptions, path::Path, time::Duration};
 
 // ASCII 'CSHQ'. Never initialize a pre-existing SQLite database.
 const APP_ID: i64 = 0x43534851;
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 type Op<T> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Serialize)]
@@ -68,19 +68,20 @@ pub fn open(path: &Path) -> Op<(Connection,String)> {
     let mut db = connect(path)?;
     let app_id:i64 = db.pragma_query_value(None,"application_id",|r| r.get(0))?;
     let ver:i64 = db.pragma_query_value(None,"user_version",|r| r.get(0))?;
-    if app_id != APP_ID || !matches!(ver, 1 | VERSION) {
-        return Err("expected a dedicated CallScope Hub database, schema 1 or 2".into());
+    if app_id != APP_ID || !matches!(ver, 1 | 2 | VERSION) {
+        return Err("expected a dedicated CallScope Hub database, schema 1, 2 or 3".into());
     }
     let project:String = db.query_row("SELECT name FROM hub_project WHERE id=1",[],|r|r.get(0))?;
     if !slug(&project){return Err("invalid hub project".into());}
-    if ver == 1 {
+    if ver < VERSION {
         // A second operator may have upgraded this file while we waited.
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         match tx.pragma_query_value(None,"user_version",|r| r.get::<_,i64>(0))? {
-            1 => {
+            old @ (1 | 2) => {
                 tx.prepare("SELECT t.id, t.source_sha256, s.token, s.sha256 FROM hub_tasks t
                             JOIN hub_sources s ON s.task=t.id AND s.token=t.token")?;
-                jobs::init(&tx)?;
+                if old == 1 { jobs::init(&tx)?; }
+                crate::quota::init(&tx)?;
                 tx.pragma_update(None, "user_version", VERSION)?;
             }
             VERSION => (),

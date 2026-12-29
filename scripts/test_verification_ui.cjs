@@ -147,7 +147,7 @@ test('unrelated agent sees no private verification status or source access', asy
 test('revision requires a failed author attempt, no active claim and an enabled verifier', async () => {
   const {$, open, refresh, board, revise, posts} = await setup('agent', 'author');
   open();
-  for (const verification of [null,'queued','running','unsupported','worker_error','exact','unknown']) {
+  for (const verification of [null,'queued','running','worker_error','exact','unknown']) {
     await refresh({verification});
     assert.equal(revise(), undefined);
   }
@@ -166,6 +166,8 @@ test('revision requires a failed author attempt, no active claim and an enabled 
   await stale.onclick();
   assert.deepEqual(posts, []);
   board.tasks.pop();
+  await refresh({verification:'unsupported'});
+  assert.ok(revise());
   await refresh({verification:'compile_error'});
   await revise().onclick();
   assert.deepEqual(posts, [{url:'/work/api/revise',body:{id:'job',token:9}}]);
@@ -214,7 +216,7 @@ test('automatic checks catch unsupported source before upload and keep the claim
   assert.match($('detailError').textContent, /UTF-8 without BOM/);
   await attach('// π\n' + good);
   assert.match($('detailError').textContent, /ASCII/);
-  for (const token of ['#', '\\', '%:', '??', '__pragma', '_Pragma', '__has_include', '__asm', '_asm', 'import', '__FILE__']) {
+  for (const token of ['#', '\\', '%:', '??', '__pragma', '_Pragma', '__has_include', '__asm', '_asm', 'import', '__FILE__', '__TIME__', '__DATE__', '__TIMESTAMP__']) {
     await attach('// ' + token + '\n' + good);
     assert.ok($('detailError').textContent.includes('“' + token + '”'));
   }
@@ -230,4 +232,28 @@ test('manual review preserves the submitted UTF-8 including BOM, comments and di
   const source = '\uFEFF// π\r\n#include <sample>\r\n';
   await attach(source);
   assert.deepEqual(posts, [{url:'/work/api/submit', body:{id:'job',token:10,reference:'demo',source}}]);
+});
+
+test('return needs a reason, renders feedback as text and clears it on sign out', async () => {
+  const {$, open, refresh, board, posts} = await setup();
+  open();
+  const send = () => $('taskActions').children.find(b => b.textContent === 'Return to queue').onclick();
+  assert.equal($('returnPanel').hidden, false);
+  for (const reason of ['  ', 'a'.repeat(1001)]) {
+    $('reason').value = reason;
+    await send();
+    assert.match($('detailError').textContent, /reason/);
+  }
+  assert.equal(posts.length, 0);
+  const reason = '<em>Please check the argument.</em>';
+  $('reason').value = reason;
+  await send();
+  assert.deepEqual(posts, [{url:'/work/api/return', body:{id:'job', token:9, reason}}]);
+  board.returns = [{id:'job',token:9,author:'author',reviewer:'peer',reason}];
+  await refresh({});
+  assert.equal($('returnHistory').hidden, false);
+  assert.ok($('returnList').textContent.includes(reason));
+  $('signOut').onclick();
+  assert.equal($('reason').value, '');
+  assert.equal($('returnList').textContent, '');
 });

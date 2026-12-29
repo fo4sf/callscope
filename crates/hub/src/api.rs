@@ -1,8 +1,8 @@
 //! Authenticated mutations only. Visitor and member responses are never cacheable.
 use crate::{db, jobs, store};
 use axum::{
-    body::Bytes,
-    extract::{DefaultBodyLimit, Path, Request, State},
+    body::{Bytes, to_bytes},
+    extract::{Path, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
@@ -15,11 +15,18 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::Semaphore;
+use std::sync::atomic::{AtomicU64,Ordering};
+use tokio::sync::{Semaphore, Mutex as AsyncMutex};
+use tokio::time::{timeout, Duration};
 
 struct Server {
     db: Mutex<Connection>,
     capacity: Arc<Semaphore>,
+    auth_db: Mutex<Connection>,
+    lookups: Arc<Semaphore>,
+    uploads: Arc<Semaphore>,
+    generation: AtomicU64,
+    public: AsyncMutex<Option<(u64,i64,Value)>>,
     project: String,
     lease: i64,
     host: String,
@@ -27,9 +34,14 @@ struct Server {
 }
 type Shared = Arc<Server>;
 
-pub fn app(db: Connection, project: String, host: String, origin: String, lease: i64) -> Router {
+pub fn app(db: Connection, auth_db: Connection, project: String, host: String, origin: String, lease: i64) -> Router {
     let state = Arc::new(Server {
         db: Mutex::new(db),
+        auth_db: Mutex::new(auth_db),
+        lookups: Arc::new(Semaphore::new(4)),
+        uploads: Arc::new(Semaphore::new(8)),
+        generation: AtomicU64::new(0),
+        public: AsyncMutex::new(None),
         capacity: Arc::new(Semaphore::new(24)),
         project, lease, host, origin,
     });
@@ -48,7 +60,6 @@ pub fn app(db: Connection, project: String, host: String, origin: String, lease:
         }))
         .route("/work/api/board",get(board))
         .route("/work/api/{action}",post(change))
-        .layer(DefaultBodyLimit::max(2*1024*1024))
         .layer(middleware::from_fn_with_state(state.clone(),guard))
         .with_state(state)
 }
@@ -69,6 +80,7 @@ impl IntoResponse for Failure {
 impl From<store::Error> for Failure {
     fn from(e: store::Error) -> Self {
         match e {
+            store::Error::Quota(reason) => Self(StatusCode::TOO_MANY_REQUESTS,reason),
             store::Error::WrongPin => Self(StatusCode::FORBIDDEN,"Verifier does not match this board."),
             store::Error::Conflict(reason) => Self(StatusCode::CONFLICT,reason),
             store::Error::Invalid(reason) => Self(StatusCode::BAD_REQUEST,reason),
@@ -93,6 +105,10 @@ async fn guard(State(state):State<Shared>, req:Request, next:Next) -> Response {
     } else {
         next.run(req).await
     };
+    // Never drain or reuse a connection after refusing an upload.
+    if res.status().is_client_error() || res.status().is_server_error() {
+        res.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -115,15 +131,36 @@ fn auth(headers:&HeaderMap) -> Result<Option<[u8;32]>,Failure> {
     Ok(Some(Sha256::digest(token.as_bytes()).into()))
 }
 
+// A separate, bounded read connection checks credentials before consuming
+// upload or member slots. Recheck under dispatch after any slow request body.
+async fn preflight(state:Shared, hash:[u8;32], worker:bool) -> Result<(),Failure> {
+    let permit = timeout(Duration::from_secs(2),state.lookups.clone().acquire_owned()).await
+        .map_err(|_|DATABASE)?.map_err(|_|DATABASE)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit=permit;
+        let db=state.auth_db.lock().map_err(|_|DATABASE)?;
+        if worker && jobs::authorized(&db,&hash).map_err(|_|DATABASE)? {return Ok(());}
+        if db::member(&db,&hash).map_err(|_|DATABASE)?.is_none() {return Err(LOGIN);}
+        if worker {return Err(DENIED);}
+        Ok(())
+    }).await.map_err(|_|DATABASE)?
+}
+
+fn clock() -> Result<i64,Failure> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|DATABASE)?.as_secs() as i64)
+}
+
 // No SQLite work on the async I/O threads. Limit outstanding jobs (including
 // requests for which the client has already disconnected).
 async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Bytes)>) -> Output {
-    let permit = state.capacity.clone().try_acquire_owned().map_err(|_|DATABASE)?;
+    let permit = if hash.is_some() {
+        Some(state.capacity.clone().try_acquire_owned().map_err(|_|DATABASE)?)
+    } else {None};
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let mut db = state.db.lock().map_err(|_|DATABASE)?;
         if let Some((op, data)) = &command {
-            if matches!(op.as_str(), "verify-next" | "verify-finish") {
+            if matches!(op.as_str(), "verify-next" | "verify-finish" | "verify-handback") {
                 return verify(&mut db, &state.project, &hash.ok_or(LOGIN)?, op, data);
             }
         }
@@ -131,9 +168,11 @@ async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Byt
             Some(h) => Some(db::member(&db,&h).map_err(|_|DATABASE)?.ok_or(LOGIN)?),
             None => None,
         };
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|DATABASE)?.as_secs() as i64;
+        let now = clock()?;
         if let Some((op, data)) = command {
-            return apply(&mut db,me.ok_or(LOGIN)?,now,state.lease,&op,&data);
+            let result = apply(&mut db,me.ok_or(LOGIN)?,now,state.lease,&op,&data)?;
+            state.generation.fetch_add(1,Ordering::Release);
+            return Ok(result);
         }
         let mut value = store::board(&mut db,me.is_some(),now)?;
         // A collaborator can see who holds work. Submission details belong to
@@ -147,6 +186,9 @@ async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Byt
                 }
             }
         }
+        if let Some(ref viewer)=me {
+            value["returns"]=store::returns(&db,&viewer.id,viewer.role!="agent",None)?;
+        }
         value["project"] = json!(state.project);
         value["now"] = json!(now);
         value["lease_seconds"] = json!(state.lease);
@@ -156,19 +198,47 @@ async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Byt
 }
 
 async fn board(State(state):State<Shared>, headers:HeaderMap) -> Output {
-    dispatch(state,auth(&headers)?,None).await
+    if let Some(hash)=auth(&headers)? {
+        preflight(state.clone(),hash,false).await?;
+        return dispatch(state,Some(hash),None).await;
+    }
+    // Collapse concurrent anonymous requests to one read. A mutation
+    // invalidates totals immediately. A new clock second reflects expiry.
+    let mut cache=state.public.lock().await;
+    let generation=state.generation.load(Ordering::Acquire);
+    let now=clock()?;
+    if let Some((version,at,value))=&*cache {
+        if *at==now && *version==generation {return Ok(Json(value.clone()));}
+    }
+    let response=dispatch(state.clone(),None,None).await?;
+    *cache=Some((generation,now,response.0.clone()));
+    Ok(response)
 }
 
-async fn change(State(state):State<Shared>, Path(op):Path<String>, headers:HeaderMap, body:Bytes) -> Output {
-    let hash = auth(&headers)?.ok_or(LOGIN)?;
+async fn change(State(state):State<Shared>, Path(op):Path<String>, request:Request) -> Output {
+    let headers=request.headers();
+    let hash = auth(headers)?.ok_or(LOGIN)?;
+    preflight(state.clone(),hash,matches!(op.as_str(),"verify-next"|"verify-finish"|"verify-handback")).await?;
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next()).unwrap_or_default().trim();
     if !content_type.eq_ignore_ascii_case("application/json") {
         return Err(Failure(StatusCode::UNSUPPORTED_MEDIA_TYPE,"Send application/json."));
     }
-    if !matches!(op.as_str(),"import"|"submit") && body.len()>1024 {
-        return Err(INVALID);
+    let limit=match op.as_str() {
+        "import"|"submit" => 2*1024*1024,
+        "return" => 16*1024,
+        _ => 1024,
+    };
+    if request.headers().get(header::CONTENT_LENGTH).and_then(|v|v.to_str().ok())
+        .and_then(|s|s.parse::<usize>().ok()).is_some_and(|n|n>limit) {
+        return Err(if limit==1024 {INVALID} else {Failure(StatusCode::PAYLOAD_TOO_LARGE,"Body too large.")});
     }
+    // An absolute deadline bounds slow trickles as well as completely idle bodies.
+    let _upload=state.uploads.clone().try_acquire_owned().map_err(|_|DATABASE)?;
+    let body=timeout(Duration::from_secs(10),to_bytes(request.into_body(),limit)).await
+        .map_err(|_|Failure(StatusCode::REQUEST_TIMEOUT,"Upload timed out."))?
+        .map_err(|_|Failure(StatusCode::PAYLOAD_TOO_LARGE,"Invalid or oversized upload."))?;
+    drop(_upload);
     dispatch(state,Some(hash),Some((op,body))).await
 }
 
@@ -192,6 +262,9 @@ struct Batch { functions:Vec<Function> }
 struct Lease { id:String, token:i64 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Feedback { id:String, token:i64, reason:String }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Submission { id:String, token:i64, reference:String, source:Option<String> }
 
 fn parse<T:DeserializeOwned>(body:&[u8]) -> Result<T,Failure> {
@@ -207,12 +280,13 @@ fn verify(db:&mut Connection, project:&str, hash:&[u8;32], op:&str, data:&[u8]) 
     if !jobs::authorized(&tx, hash).map_err(|_| DATABASE)? {
         return Err(if db::member(&tx,hash).map_err(|_| DATABASE)?.is_some() {DENIED} else {LOGIN});
     }
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_|DATABASE)?.as_secs() as i64;
+    let now = clock()?;
     let result = match op {
         "verify-next" => {
             let request: VerifyNext = parse(data)?;
             jobs::next(&tx,project,&request.pin,now)?
         }
+        "verify-handback" => jobs::handback(&tx,parse(data)?,now)?,
         "verify-finish" => jobs::finish(&tx,parse(data)?,now)?,
         _ => return Err(DENIED),
     };
@@ -225,6 +299,7 @@ fn apply(db:&mut Connection, me:db::Member, now:i64, lease:i64, op:&str, body:&[
     let review = matches!(me.role.as_str(),"reviewer"|"admin");
     let id;
     let assignment;
+    let feedback;
     let sub;
     let action = match op {
         "import" => {
@@ -250,7 +325,16 @@ fn apply(db:&mut Connection, me:db::Member, now:i64, lease:i64, op:&str, body:&[
             let input:Lease = parse(body)?;
             return Ok(Json(store::source(db,&me.id,review,&input.id,input.token)?));
         }
-        "renew"|"release"|"accept"|"return"|"revise" => {
+        "return-history" => {
+            let input:Lease=parse(body)?;
+            return Ok(Json(json!({"returns":store::returns(db,&me.id,review,Some((&input.id,input.token)))?})));
+        }
+        "return" => {
+            if !review {return Err(DENIED);}
+            feedback=parse::<Feedback>(body)?;
+            Action::Return(&feedback.id,feedback.token,&feedback.reason)
+        }
+        "renew"|"release"|"accept"|"revise" => {
             assignment = parse::<Lease>(body)?;
             let (id,t) = (&assignment.id[..],assignment.token);
             match op {
@@ -258,7 +342,6 @@ fn apply(db:&mut Connection, me:db::Member, now:i64, lease:i64, op:&str, body:&[
                 "release" => Action::Release(id,t),
                 "revise" => Action::Revise(id,t),
                 "accept" if review => Action::Accept(id,t),
-                "return" if review => Action::Return(id,t),
                 _ => return Err(DENIED),
             }
         }

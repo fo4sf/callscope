@@ -22,8 +22,9 @@ async function fixture(t, leaseSeconds = 1800) {
   async function stop() {
     if (!child || !child.pid || child.exitCode !== null || child.signalCode !== null) return;
     const closed = once(child, "close");
-    child.kill();
-    await closed;
+    child.kill("SIGTERM");
+    const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+    try { return await closed; } finally { clearTimeout(timer); }
   }
   t.after(async () => {
     await stop();
@@ -103,7 +104,7 @@ async function fixture(t, leaseSeconds = 1800) {
   const worker = invite("solver", "agent");
   const peer = invite("peer", "reviewer");
   await start();
-  return { api, admin, worker, peer, cli, origin: "http://127.0.0.1:" + port, restart: async () => { await stop(); await start(); } };
+  return { api, admin, worker, peer, cli, invite, stop, origin: "http://127.0.0.1:" + port, restart: async () => { await stop(); await start(); } };
 }
 
 module.exports = { fixture };

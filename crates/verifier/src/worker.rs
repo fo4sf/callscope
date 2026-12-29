@@ -87,7 +87,8 @@ fn self_contained(s: &str) -> bool {
     !s.trim().is_empty() && s.len() <= MAX_CANDIDATE
         && s.bytes().all(|b| matches!(b,b'\r'|b'\t'|b'\n'|32..=126))
         && !s.contains(['#','\\'])
-        && !["%:", "??", "__pragma", "_Pragma", "__has_include", "__asm", "_asm", "import", "__FILE__"]
+        && !["%:", "??", "__pragma", "_Pragma", "__has_include", "__asm", "_asm", "import", "__FILE__",
+            "__DATE__", "__TIME__", "__TIMESTAMP__"]
             .iter().any(|x| s.contains(x))
 }
 
@@ -140,8 +141,21 @@ fn load(path: &Path) -> Result<Bundle> {
 fn self_test(tools:&sandbox::Tools) -> Result<()> {
     let flags = ["/O2".into(),"/GS-".into(),"/MD".into()];
     let probe = "extern \"C\" int plus_one(int x){return x+1;}";
-    let object = sandbox::compile(tools, &flags, probe).map_err(|_|PREFLIGHT_ERROR)?.ok_or(PREFLIGHT_ERROR)?;
-    if compare::compare(&object,"plus_one",&[0x8d,0x41,1,0xc3],0,&BTreeMap::new()) != "exact" {
+    let object = match sandbox::probe(tools, &flags, probe, &sandbox::Limits::default()) {
+        Ok(sandbox::Compile::Object(bytes)) => bytes,
+        Ok(sandbox::Compile::Error(code) | sandbox::Compile::Unexpected(code)) => {
+            eprintln!("preflight compiler exit {code:#x}");
+            return Err(PREFLIGHT_ERROR)
+        }
+        Ok(_) => return Err("preflight exceeded a compiler limit"),
+        Err(e) => {
+            eprintln!("preflight sandbox step failed: {e}");
+            return Err(PREFLIGHT_ERROR)
+        }
+    };
+    let status = compare::compare(&object,"plus_one",&[0x8d,0x41,1,0xc3],0,&BTreeMap::new());
+    if status != "exact" {
+        eprintln!("preflight object comparison: {status}");
         return Err(PREFLIGHT_ERROR);
     }
     Ok(())
@@ -156,19 +170,26 @@ fn validate(j:&Job,project:&str) -> Result<()> {
     Ok(())
 }
 
-fn outcome(b:&Bundle,j:&Job) -> &'static str {
+fn outcome(b:&Bundle,j:&Job,limits:&sandbox::Limits) -> &'static str {
     let Some((f,expected))=b.targets.get(&j.id) else {return "unsupported"};
     if j.bytes!=f.bytes || !self_contained(&j.source) {return "unsupported"}
     // Rebuild a possible match in a fresh profile. Never run candidate code or
     // accept an object supplied by a contributor.
     for attempt in 0..2 {
-        let obj = match sandbox::compile(&b.tools,&f.flags,&j.source) {
-            Ok(Some(obj)) => obj,
-            Ok(None) if attempt==0 => return "compile_error",
-            _=>return "worker_error",
+        use sandbox::Compile;
+        let obj = match sandbox::compile(&b.tools,&f.flags,&j.source,limits) {
+            Ok(Compile::Object(obj)) => obj,
+            Ok(Compile::Error(_)) if attempt==0 => return "compile_error",
+            Ok(Compile::Error(_) | Compile::Unsupported) => return "unsupported",
+            Ok(Compile::Wall) => return "handback",
+            Ok(Compile::Unexpected(code)) => {
+                eprintln!("unexpected compiler exit {code:#x}, repeating preflight");
+                return if self_test(&b.tools).is_ok() {"unsupported"} else {"worker_error"};
+            }
+            Err(_) => return "worker_error",
         };
         let result=compare::compare(&obj,&f.symbol,expected,f.address,&f.bindings);
-        if result!="exact" {return if attempt==0 {result} else {"worker_error"}}
+        if result!="exact" {return if attempt==0 {result} else {"unsupported"}}
     }
     "exact"
 }
@@ -179,10 +200,14 @@ fn cycle(b:&Bundle,key:&str) -> Result<Option<&'static str>> {
     let response:Response=serde_json::from_slice(&data).map_err(|_|PROTOCOL_ERROR)?;
     let Some(j)=response.job else {return Ok(None)};
     validate(&j,&b.project)?;
-    let result=outcome(b,&j);
+    let result=outcome(b,&j,&sandbox::Limits::default());
     // Only this allowlisted receipt crosses back to the Hub.
-    let receipt=json!({"pin":b.pin,"id":j.id,"token":j.token,"lease":j.lease,"source_sha256":j.source_sha256,"outcome":result});
-    let data=http::post(&b.origin,key,"verify-finish",receipt.to_string().as_bytes())?;
+    let mut receipt=json!({"pin":b.pin,"id":j.id,"token":j.token,"lease":j.lease,"source_sha256":j.source_sha256});
+    let action=if result=="handback" {"verify-handback"} else {
+        receipt["outcome"]=json!(result);
+        "verify-finish"
+    };
+    let data=http::post(&b.origin,key,action,receipt.to_string().as_bytes())?;
     if serde_json::from_slice::<serde_json::Value>(&data).map_err(|_|PROTOCOL_ERROR)?!=json!({"ok":true}){
         return Err(PROTOCOL_ERROR);
     }
@@ -214,7 +239,7 @@ pub fn run() -> Result<()> {
                 idle=0;
                 errors=0;
                 if result=="worker_error" {return Err("worker fault, inspect the isolated host")}
-                0
+                if result=="handback" {10} else {0}
             }
             Ok(None)=>{
                 if cmd=="once" {println!("idle");return Ok(())}
@@ -247,7 +272,7 @@ mod tests {
     fn compiler_inputs_are_bounded() {
         assert!(self_contained("extern \"C\" int f(){return 1;}\r\n"));
         for bad in ["", "#include <x>", "%:include <x>", "__pragma(message(\"x\"))",
-                    "\0test", "import x;", "??=include", "a\\\nb"] {
+                    "\0test", "import x;", "??=include", "a\\\nb", "__TIME__", "__DATE__", "__TIMESTAMP__"] {
             assert!(!self_contained(bad));
         }
         for bad in ["/I.", "/link","@a","/Foalt.obj","/O2 /I.", "/MD\""] {assert!(!allowed(bad))}

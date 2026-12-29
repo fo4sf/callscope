@@ -56,7 +56,7 @@ pub fn enabled(db: &Connection) -> rusqlite::Result<bool> {
     db.query_row("SELECT key_hash IS NOT NULL FROM hub_verifier WHERE id=1", [], |r| r.get(0))
 }
 
-pub fn authorized(tx: &Transaction<'_>, digest: &[u8;32]) -> rusqlite::Result<bool> {
+pub fn authorized(tx: &Connection, digest: &[u8;32]) -> rusqlite::Result<bool> {
     tx.query_row(
         "SELECT key_hash IS ?1 FROM hub_verifier WHERE id=1",
         [&digest[..]], |r| r.get(0),
@@ -139,6 +139,33 @@ pub struct Finish {
     lease: String,
     source_sha256: String,
     outcome: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Handback {
+    pin: String,
+    id: String,
+    token: i64,
+    lease: String,
+    source_sha256: String,
+}
+
+pub fn handback(tx:&Transaction<'_>, result:Handback, now:i64) -> Result<Value, Error> {
+    check_pin(tx, &result.pin)?;
+    let changed=tx.execute(
+        "UPDATE hub_checks SET state='queued',lease=NULL,deadline=NULL,attempts=attempts-1
+         WHERE token=?1 AND state='running' AND lease=?2 AND deadline>?3 AND EXISTS(
+             SELECT 1 FROM hub_tasks t JOIN hub_sources s ON s.task=t.id AND s.token=t.token
+             WHERE t.id=?4 AND t.token=?1 AND t.status='submitted'
+               AND t.owner=s.author AND s.sha256=?5 AND t.source_sha256=s.sha256
+         )",
+        params![result.token,result.lease,now,result.id,result.source_sha256],
+    )?;
+    if changed != 1 {
+        return Err(Error::Conflict("obsolete or inconsistent verification lease"));
+    }
+    Ok(json!({"ok": true}))
 }
 
 pub fn finish(tx: &Transaction<'_>, result: Finish, now: i64) -> Result<Value, Error> {
@@ -276,14 +303,14 @@ mod tests {
         let old = submit_one(&mut db,Some(CPP));
         db::configure_verifier(&mut db,Some(PIN)).unwrap();
         assert!(acquire(&mut db,4).is_null());
-        store::act(&mut db,"peer",true,Return("fn1",old),5,30).unwrap();
+        store::act(&mut db,"peer",true,Return("fn1",old,"revise"),5,30).unwrap();
         for outcome in ["unsupported","worker_error","compile_error","mismatch"] {
             let token = submit_one(&mut db,Some(CPP));
             let job = acquire(&mut db,4);
             complete(&mut db,report(&job,outcome),5).unwrap();
             assert_eq!(status(&mut db,6),outcome);
             assert!(store::act(&mut db,"peer",true,Accept("fn1",token),7,30).is_err());
-            store::act(&mut db,"peer",true,Return("fn1",token),8,30).unwrap();
+            store::act(&mut db,"peer",true,Return("fn1",token,"revise"),8,30).unwrap();
         }
         let manual = submit_one(&mut db,None);
         assert!(acquire(&mut db,9).is_null());
@@ -330,7 +357,7 @@ mod tests {
         assert!(store::act(&mut db,"peer",true,Accept("fn1",token),8,30).is_err());
         db::configure_verifier(&mut db,Some(PIN)).unwrap();
         let last = acquire(&mut db,9);
-        store::act(&mut db,"peer",true,Return("fn1",token),10,30).unwrap();
+        store::act(&mut db,"peer",true,Return("fn1",token,"revise"),10,30).unwrap();
         assert_ne!(submit_one(&mut db,Some(CPP)),token);
         assert!(complete(&mut db,report(&last,"exact"),11).is_err());
         assert_eq!(status(&mut db,12),"queued");
@@ -362,18 +389,22 @@ mod tests {
             db.execute_batch("DROP TRIGGER hub_guard_accept;
                               DROP TABLE hub_checks;
                               DROP TABLE hub_verifier;
+                              DROP TABLE hub_returns;
+                              DROP TABLE hub_limits;
+                              DROP TABLE hub_accounts;
                               PRAGMA user_version=1;").unwrap();
             token
         };
         {
             let (mut db, project) = db::open(&path).unwrap();
             assert_eq!(project, "demo");
+            assert_eq!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0)).unwrap(),3);
             assert!(!enabled(&db).unwrap());
             let saved = store::source(&db, "alice", false, "fn1", old_token).unwrap();
             assert_eq!(saved["source"], CPP);
             db::configure_verifier(&mut db, Some(PIN)).unwrap();
             assert!(acquire(&mut db, 4).is_null());
-            store::act(&mut db, "peer", true, Return("fn1", old_token), 5, 30).unwrap();
+            store::act(&mut db, "peer", true, Return("fn1", old_token,"revise"), 5, 30).unwrap();
             submit_one(&mut db, Some(CPP));
         }
         let gate = std::sync::Barrier::new(4);

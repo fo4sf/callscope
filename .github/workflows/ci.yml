@@ -104,7 +104,6 @@ jobs:
         run: |
           cargo build --locked -p callscope-hub
           node --check crates/hub/web/app.js
-          node --check docs/board-link.js
           CALLSCOPE_HUB_BIN=target/debug/callscope-hub node --test scripts/test_hosted_queue.cjs scripts/test_verification_ui.cjs
 
       - name: Run Python companion script tests
@@ -145,6 +144,32 @@ jobs:
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Diagnose the current compiler with a synthetic local preflight
+        shell: pwsh
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
+          $bin = "$vs\VC\Tools\MSVC\$version\bin\Hostx64\x64"
+          Write-Host "Toolset $version"
+          foreach ($name in 'cl.exe','c1xx.dll','c2.dll') {
+            Write-Host "Dependencies of $name"
+            & "$bin\dumpbin.exe" /nologo /dependents "$bin\$name" | Where-Object { $_ -match '^\s+[\w.-]+\.dll\s*$' }
+          }
+          cargo build --release --locked -p callscope-verifier
+          $checker = (Resolve-Path target/release/callscope-verifier.exe).Path
+          $sample = Join-Path $env:RUNNER_TEMP 'compiler-preflight'
+          New-Item -ItemType Directory -Path $sample -Force | Out-Null
+          [IO.File]::WriteAllBytes("$sample/placeholder", [byte[]](0))
+          $cfg = @{ origin='https://board.example'; project='demo'; compiler_dir=$bin; reference_file='placeholder'
+            functions=@(@{ id='test'; bytes=1; offset=0; address=0; symbol='demo'; flags=@('/O2') }) }
+          $cfg | ConvertTo-Json -Depth 5 | Set-Content "$sample/check.json" -Encoding utf8NoBOM
+          $pin = & $checker pin "$sample/check.json"
+          & $checker check "$sample/check.json" $pin
 
       - name: Build native C++ callscope-decomp worker (MSVC /MT static CRT)
         shell: pwsh
@@ -200,7 +225,6 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build --locked -p callscope-hub
           node --check crates/hub/web/app.js
-          node --check docs/board-link.js
           $env:CALLSCOPE_HUB_BIN = "target/debug/callscope-hub.exe"
           node --test scripts/test_hosted_queue.cjs scripts/test_verification_ui.cjs
 

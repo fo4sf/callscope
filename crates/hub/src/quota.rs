@@ -1,0 +1,133 @@
+//! Admission limits are checked under the submission writer lock. Historical
+//! source sizes and events count even after release, review or key rotation.
+use crate::store::Error;
+use rusqlite::{params, Connection, TransactionBehavior};
+use serde_json::{json, Value};
+
+pub fn init(db: &Connection) -> rusqlite::Result<()> {
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS hub_accounts (
+            member TEXT PRIMARY KEY REFERENCES hub_members(id),
+            github_id INTEGER NOT NULL CHECK(github_id>0)
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS hub_account_group ON hub_accounts(github_id);
+         CREATE TABLE IF NOT EXISTS hub_limits (
+            owner TEXT PRIMARY KEY,
+            hourly INTEGER CHECK(hourly>0),
+            waiting INTEGER CHECK(waiting>0),
+            stored_bytes INTEGER CHECK(stored_bytes>0)
+         ) STRICT;
+         INSERT OR IGNORE INTO hub_limits VALUES('*',120,500,67108864);
+         CREATE INDEX IF NOT EXISTS hub_submission_rate ON hub_events(actor,at) WHERE kind='submit';
+         CREATE INDEX IF NOT EXISTS hub_waiting ON hub_tasks(owner) WHERE status='submitted';
+         CREATE INDEX IF NOT EXISTS hub_stored ON hub_sources(author,length(CAST(body AS BLOB)));
+         CREATE TABLE IF NOT EXISTS hub_returns (
+            token INTEGER PRIMARY KEY CHECK(token>0),
+            task TEXT NOT NULL REFERENCES hub_tasks(id),
+            author TEXT NOT NULL,
+            reviewer TEXT NOT NULL,
+            at INTEGER NOT NULL,
+            reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 1000)
+         ) STRICT;
+         CREATE INDEX IF NOT EXISTS hub_return_author ON hub_returns(author,at);
+         CREATE TRIGGER IF NOT EXISTS hub_return_update BEFORE UPDATE ON hub_returns
+            BEGIN SELECT RAISE(ABORT, 'immutable return'); END;
+         CREATE TRIGGER IF NOT EXISTS hub_return_delete BEFORE DELETE ON hub_returns
+            BEGIN SELECT RAISE(ABORT, 'immutable return'); END;"
+    )
+}
+
+fn owner(db:&Connection, member:&str) -> rusqlite::Result<String> {
+    db.query_row(
+        "SELECT coalesce((SELECT 'g:'||github_id FROM hub_accounts WHERE member=?1),'m:'||?1)",
+        [member], |r|r.get(0))
+}
+
+fn limits(db:&Connection, owner:&str) -> rusqlite::Result<(i64,i64,i64)> {
+    db.query_row(
+        "SELECT coalesce(o.hourly,d.hourly), coalesce(o.waiting,d.waiting),
+                coalesce(o.stored_bytes,d.stored_bytes)
+         FROM hub_limits d LEFT JOIN hub_limits o ON o.owner=?1 WHERE d.owner='*'",
+        [owner], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
+}
+
+pub fn configure(db:&mut Connection, member:Option<&str>, hourly:Option<i64>,
+                 waiting:Option<i64>, stored:Option<i64>) -> Result<Value, Box<dyn std::error::Error>> {
+    if [hourly,waiting,stored].into_iter().flatten().any(|n| n<1) {
+        return Err("limits must be positive integers".into());
+    }
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let key = if let Some(id)=member {
+        if !crate::db::agent_id(id) || !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hub_members WHERE id=?1)",[id],|r|r.get::<_,bool>(0))? {
+            return Err("unknown member".into());
+        }
+        owner(&tx,id)?
+    } else { "*".into() };
+    if hourly.is_some() || waiting.is_some() || stored.is_some() {
+        tx.execute(
+            "INSERT INTO hub_limits VALUES(?1,?2,?3,?4)
+             ON CONFLICT(owner) DO UPDATE SET hourly=coalesce(?2,hourly),
+             waiting=coalesce(?3,waiting),stored_bytes=coalesce(?4,stored_bytes)",
+            params![key,hourly,waiting,stored])?;
+    }
+    let (hourly,waiting,stored)=limits(&tx,&key)?;
+    tx.commit()?;
+    Ok(json!({"id":member,"hourly":hourly,"waiting":waiting,"stored_bytes":stored}))
+}
+
+pub fn check(db:&Connection, actor:&str, now:i64, bytes:usize) -> Result<(), Error> {
+    let (hourly,waiting,stored)=limits(db,&owner(db,actor)?)?;
+    // Count every identity of the account, even if an old key has been revoked.
+    // Waiting includes all submitted tasks regardless of the checker state.
+    let (rate,pending,used):(i64,i64,i64)=db.query_row(
+        "WITH members(id) AS (
+            SELECT ?1 UNION SELECT member FROM hub_accounts
+            WHERE github_id=(SELECT github_id FROM hub_accounts WHERE member=?1)
+         )
+         SELECT (SELECT count(*) FROM hub_events
+                 WHERE kind='submit' AND actor IN members AND at>?2),
+                (SELECT count(*) FROM hub_tasks
+                 WHERE status='submitted' AND owner IN members),
+                (SELECT coalesce(sum(length(CAST(body AS BLOB))),0)
+                 FROM hub_sources WHERE author IN members)",
+        params![actor,now-3600], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    if rate>=hourly { return Err(Error::Quota("Hourly submission limit reached.")); }
+    if pending>=waiting { return Err(Error::Quota("Waiting submission limit reached.")); }
+    if bytes as i64 > stored-used { return Err(Error::Quota("Lifetime stored source byte limit reached.")); }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{self, Action::*};
+
+    #[test]
+    fn two_keys_share_rolling_limits_and_old_immutable_sources_after_linking() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE hub_members(id TEXT PRIMARY KEY);
+                          INSERT INTO hub_members VALUES('alice'),('other-key'),('bob');").unwrap();
+        store::init(&db).unwrap();
+        store::import(&mut db, &[("one".into(),7), ("two".into(),8)], 1).unwrap();
+        let task = store::act(&mut db,"alice",false,Next,2,60).unwrap().unwrap();
+        let token = task["token"].as_i64().unwrap();
+        store::act(&mut db,"alice",false,Submit("one",token,"r",Some("π")),3,60).unwrap();
+        db.execute_batch("INSERT INTO hub_accounts VALUES('alice',11),('other-key',11),('bob',12);").unwrap();
+        configure(&mut db,None,Some(1),Some(1),Some(2)).unwrap();
+        assert!(matches!(check(&db,"other-key",3602,1),Err(Error::Quota(r)) if r.starts_with("Hourly")));
+        assert!(matches!(check(&db,"other-key",3603,1),Err(Error::Quota(r)) if r.starts_with("Waiting")));
+        let next = store::act(&mut db,"other-key",false,Next,3603,60).unwrap().unwrap();
+        let new_token = next["token"].as_i64().unwrap();
+        let submit = Submit("two",new_token,"r2",Some("z"));
+        assert!(matches!(store::act(&mut db,"other-key",false,submit,3603,60),Err(Error::Quota(_))));
+        store::act(&mut db,"bob",true,Return("one",token,"Please revise"),3604,60).unwrap();
+        assert!(matches!(check(&db,"other-key",3604,1),Err(Error::Quota(r)) if r.starts_with("Lifetime")));
+        assert!(check(&db,"bob",3604,2).is_ok());
+        configure(&mut db,Some("alice"),None,None,Some(3)).unwrap();
+        store::act(&mut db,"other-key",false,submit,3605,60).unwrap();
+        assert!(matches!(check(&db,"bob",3606,3),Err(Error::Quota(_))));
+        assert!(configure(&mut db,Some("unknown"),Some(1),None,None).is_err());
+        assert!(configure(&mut db,None,None,Some(0),None).is_err());
+    }
+}

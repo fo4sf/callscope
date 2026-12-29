@@ -2,6 +2,7 @@
 mod api;
 mod db;
 mod jobs;
+mod quota;
 mod store;
 
 use axum::http::uri::Authority;
@@ -16,6 +17,7 @@ const USAGE: &str = "CallScope Hub - one private SQLite database per hosted proj
   callscope-hub invite --db PATH --id NAME --role agent|reviewer|admin
   callscope-hub revoke --db PATH --id NAME
   callscope-hub rotate --db PATH --id NAME
+  callscope-hub limits --db PATH [--id NAME] [--hourly N] [--waiting N] [--stored-bytes N]
   callscope-hub enable-verification --db PATH --pin SHA256
   callscope-hub disable-verification --db PATH
   callscope-hub serve  --db PATH [--port 7851] [--origin https://your-host] [--lease-seconds 1800]
@@ -59,6 +61,7 @@ async fn run() -> Result<()> {
         "init" => &["--project"],
         "invite" => &["--id", "--role"],
         "revoke" | "rotate" => &["--id"],
+        "limits" => &["--id","--hourly","--waiting","--stored-bytes"],
         "enable-verification" => &["--pin"],
         "disable-verification" => &[],
         "serve" => &["--port", "--origin", "--lease-seconds"],
@@ -88,6 +91,13 @@ async fn run() -> Result<()> {
     }
 
     let (mut db, project) = db::open(&path)?;
+    if command == "limits" {
+        let number = |key: &str| flag(key).map(str::parse::<i64>).transpose();
+        let value = quota::configure(&mut db, flag("--id"), number("--hourly")?,
+                                     number("--waiting")?, number("--stored-bytes")?)?;
+        println!("{value}");
+        return Ok(());
+    }
     if matches!(command.as_str(), "enable-verification" | "disable-verification") {
         let pin = if command == "enable-verification" {
             Some(flag("--pin").ok_or(USAGE)?)
@@ -131,10 +141,18 @@ async fn run() -> Result<()> {
         let host = listener.local_addr()?.to_string();
         (format!("http://{host}"),host)
     };
-    let app = api::app(db,project,host,origin.clone(),lease_seconds);
+    let app = api::app(db,db::open(&path)?.0,project,host,origin.clone(),lease_seconds);
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     println!("{}",json!({"url":format!("{origin}/work/")}));
     std::io::stdout().flush()?;
     axum::serve(listener,app).with_graceful_shutdown(async {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = terminate.recv() => {},
+            _ = tokio::signal::ctrl_c() => {},
+        }
+        #[cfg(not(unix))]
         let _ = tokio::signal::ctrl_c().await;
     }).await?;
     Ok(())
