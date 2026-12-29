@@ -23,14 +23,14 @@ class ArchiveTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory(prefix="release controls ")
         self.addCleanup(folder.cleanup)
         self.base = Path(folder.name)
-        self.version = "0.2.0"
+        self.version = "0.3.0"
 
     def build(self, windows=True, omit=None, extra=None, link=None, executable=True):
         triple = "pc-windows-msvc" if windows else "unknown-linux-gnu"
         root = f"callscope-v{self.version}-x86_64-{triple}"
         archive = self.base / (root + (".zip" if windows else ".tar.gz"))
         suffix = ".exe" if windows else ""
-        programs = {"callscope" + suffix, "callscope-decomp" + suffix}
+        programs = check.programs(windows)
         files = sorted((check.COMMON_FILES | programs) - {omit})
         if extra:
             files.append(extra)
@@ -70,7 +70,8 @@ class ArchiveTests(unittest.TestCase):
     def test_incomplete_packages(self):
         for windows in (False, True):
             for missing in ("sleigh/x86-64.sla", "LICENSE",
-                            "callscope-decomp.exe" if windows else "callscope-decomp"):
+                            "callscope-decomp.exe" if windows else "callscope-decomp",
+                            "callscope-verifier.exe" if windows else "callscope-hub"):
                 with self.subTest(windows=windows, missing=missing):
                     with self.assertRaisesRegex(ValueError, "missing archive members"):
                         self.extract(windows, omit=missing)

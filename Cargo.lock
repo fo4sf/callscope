@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "addrlib"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "graph",
  "hashbrown",
@@ -102,7 +102,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "callscope"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "addrlib",
  "db",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "callscope-hub"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "getrandom",
@@ -134,7 +134,7 @@ dependencies = [
 
 [[package]]
 name = "callscope-verifier"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "getrandom",
  "serde",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "db"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "export",
  "graph",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "decomp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "export",
  "graph",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "export"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "addrlib",
  "graph",
@@ -354,7 +354,7 @@ dependencies = [
 
 [[package]]
 name = "graph"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hashbrown",
  "iced-x86",
@@ -389,7 +389,7 @@ dependencies = [
 
 [[package]]
 name = "hookaudit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "graph",
  "hashbrown",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "pe64"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -661,7 +661,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reloc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "graph",
  "hashbrown",
@@ -677,7 +677,7 @@ dependencies = [
 
 [[package]]
 name = "rtti"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "graph",
  "hashbrown",
@@ -879,7 +879,7 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "trace"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "graph",
  "hashbrown",
