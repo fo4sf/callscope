@@ -82,6 +82,11 @@ jobs:
           ./target/release/callscope info fixtures/build/fixture_v1.dll --json > /dev/null
           ./target/release/callscope dump fixtures/build/fixture_v1.dll entry_alpha --mode c --json > /dev/null
 
+      - name: Verify the extracted Linux archive on a synthetic PE
+        run: |
+          python3 -I -B scripts/test_release_archive_cases.py
+          python3 -I -B scripts/package_release.py --cli target/release/callscope --worker target/worker-build/callscope-decomp --sleigh target/worker-build/sleigh --fixture fixtures/build/fixture_v1.dll
+
   verify-windows:
     name: Build, unit tests, clippy & scripts (Windows)
     runs-on: windows-latest
@@ -120,6 +125,8 @@ jobs:
           cargo test --locked --workspace --lib --bins
           cargo test --locked -p decomp --test pool_mock
           cargo test --locked -p callscope --test live_view_e2e
+          cargo test --locked -p db --test rollback_history
+          cargo test --locked -p db --test map_sqlite wal_
 
       - name: Run Clippy with -D warnings
         shell: pwsh
@@ -155,7 +162,7 @@ jobs:
           $env:PYTHONDONTWRITEBYTECODE = "1"
           python -m unittest scripts/test_scripts.py -v
 
-      - name: Build release binary (static CRT — no VCRUNTIME140.dll dependency)
+      - name: Build release binary (static CRT, no VCRUNTIME140.dll dependency)
         shell: pwsh
         env:
           RUSTFLAGS: -C target-feature=+crt-static
@@ -208,3 +215,11 @@ jobs:
           '
           python -c $check $exe $worker
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify the extracted Windows archive on a synthetic PE
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --edition 2021 -C panic=abort -C opt-level=2 -C target-feature=+crt-static fixtures/src/archive_smoke.rs -o target/archive_smoke.dll
+          python -I -B scripts/test_release_archive_cases.py
+          python -I -B scripts/package_release.py --cli target/x86_64-pc-windows-msvc/release/callscope.exe --worker target/worker-build/Release/callscope-decomp.exe --sleigh target/worker-build/sleigh --fixture target/archive_smoke.dll

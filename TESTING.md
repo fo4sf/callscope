@@ -1,8 +1,8 @@
 # Testing Guide for `callscope` (Humans & AI Agents)
 
-> **Instructions for AI Agents:** If a user pointed you at `https://github.com/fo4sf/callscope` to test or review `callscope`, follow this file end to end without needing additional prompts. Pick the mode(s) matching your environment, run the commands below, verify the `Current Release Focus Areas`, and submit a clean-room report using the template in Section 3. If you are contributing code fixes or optimizations, follow Section 4 to open a clean-room fork PR.
+Use the mode that fits your environment. If testing on behalf of someone else, obtain their permission before submitting a report or opening a pull request.
 
-**Current Release Under Test:** `v0.1.10`
+**Release candidate under test** — [v0.2.0](RELEASE-NOTES.md)
 **Repository:** https://github.com/fo4sf/callscope
 **Latest Release Binaries:** https://github.com/fo4sf/callscope/releases/latest
 **Where to Submit Results:** [Issue #1 (Real-Binary Test Results)](https://github.com/fo4sf/callscope/issues/1) or [GitHub Discussions](https://github.com/fo4sf/callscope/discussions)
@@ -13,25 +13,34 @@
 
 Before sharing or posting any test output publicly:
 1. **Never upload or paste** copyrighted executables/DLLs, `.dmp` minidumps, full raw `callmap.v1` bundles, raw hex addresses (`0x1400...`, `140001250`), byte signatures, disassembly, or decompiled C output (including Ghidra C idioms such as `FUN_`, `param_`, `local_`, `iVar`, `CONCAT*`, or pointer-cast derefs).
-2. **Only share** version/tag tested, OS/CPU/RAM specs, wall-clock timings, peak memory, exit codes, aggregate counts, synthetic test reproductions, error text, or `--safe-summary-md` / `--clean-room` output (which enforces zero-leak policy `D-PIP-34`).
+2. Prefer aggregate counts and synthetic reproductions. Inspect any filtered report, error text, names and paths before sharing. Never assume a successful filter ruled out all private data.
 3. **`callscope` is read-only** with respect to target PE binaries — it never patches or modifies executables.
 
 ---
 
-## 1. Current Release Focus Areas (`v0.1.10` + post-`v0.1.10` `main` additions)
+## 1. Current Release Focus Areas (v0.2.0)
 
-When testing `v0.1.10`, specifically verify these fixes, performance improvements, and hardening changes:
+Use a fresh working directory for each run. Distinguish checks against the archive from tests that use a source checkout. Record the exact version, platform and anything you skipped.
 
-| Area | What Changed in `v0.1.10` | What to Check |
-| :--- | :--- | :--- |
+| Area | Check | Expected observation |
+| --- | --- | --- |
+| Package | [Verify a trusted archive](#archive-verification) with the synthetic DLL, outside the source tree. | Both tools report 0.2.0. Assembly and C work with the bundled processor specifications. |
+| Native worker | Dump two equal-byte functions at distinct entries with different names and neighbors. Repeat in reverse order. | Each keeps its own identity, ranges and diagnostics. Review any changes to inferred arguments manually. |
+| Boundaries | Inspect a synthetic call to a recognized MSVC throw helper and a control that returns. | Flow ends at the resolved throw. The returning control retains its successor. |
+| Symbol maps | Preview, import and undo a batch. Check the CLI's inserted, updated and skipped counts. | A preview leaves no new database behind. A skipped write cannot prove a successful rollback. |
+| Cross-build confidence | Carry a confirmed name, then independently verify it on the new build. Attempt an older conflicting undo. | A carried anchor starts below confirmed. A refusal leaves all later confirmations intact. Legal dependent undos work in reverse order. |
+| Cache and matching | Run `export --sqlite`, `db stats` and `rosetta` on the two fixtures. | Cache counts agree with the export. Any Rosetta map seeds start as guesses. |
+| Dashboard | Generate one progress log and compare `progress summary`, live view and the offline snapshot. | Assembly and C can overlap. A dump alone never establishes a byte match. |
+| Sharing | Review a filtered report locally. Plant synthetic addresses and disassembly in a separate negative test. | Filtered content omits forbidden material or the tool refuses to write. Never include the planted material in a public report. |
+
+Retain the earlier discovery, virtual-call, update and relocation controls when testing a new compiler or fixture revision.
+
+| Earlier coverage | Why it matters | What to check |
+| --- | --- | --- |
 | **Non-`.pdata` leaf discovery (`GFIDS` + gap scanner)** | `pe64` now parses Load Config `GuardCFFunctionTable` (`GFIDS`) RVAs (when `IMAGE_GUARD_CF_FUNCTION_TABLE_PRESENT` is set, respecting extra stride bits). `graph` seeds decoded leaves from `GFIDS` and from padded executable-section gaps (skipping known packer sections, privileged bytes, and `0x00 0x00` padding). | On stripped DLLs with missing `.pdata` leaf entries (e.g. Qt6Gui-style builds), verify previously unlisted leaf functions are discovered without false positives from padding or data tables. |
 | **Register-loaded virtual calls & `mauselol` dataflow** | Integrated `mauselol`'s `improve/vcall-accuracy-and-speed` work (object-based vcall dataflow, virtual-base matching in Rust & `callmap_sqlite.py`, `vtordisp` thunks, shape-based deleting destructors, single-pass `CaveMap`, `--max-ram auto` system-RAM safety brake). Widened indirect slot lookback to 24 insns, excluded `RSP`/`ESP` stack bases from `has_prior_vtable_load`, and enabled non-CFG `mov r8, [rax+off]; call r8` recovery. | Check virtual-call counts on non-CFG binaries (e.g. OpenMW-style builds) recover register-loaded slot calls without misclassifying stack-loaded or single-deref function pointers. |
 | **`code_changed` reporting & `update-check` honesty** | `RelocReport` now flags matched functions whose masked bytes, size, instruction count, imports, strings, constants, or same-layout same-RVA unmasked bytes changed (`code_changed`, `code_changed_count`), surfaced in `reloc`, `SafeRelocSummary`, and `update-check`. Unscoped `update-check` now returns `INCONCLUSIVE` (exit `2`) when `code_changed_count > 0`, while a 1-bit PE timestamp flip stays `code_changed_count == 0` (`SAFE`, exit `0`). | Editing a non-prologue code byte reports `code_changed_count >= 1` and `INCONCLUSIVE` (exit `2`) with `code_changed_functions` populated; timestamp-only flips remain `SAFE` (exit `0`). |
 | **Bracketed disambiguation & tighter `InlinedIntoCallers`** | Added `post_wave3_bracketed_exact_tiebreaker` for unique masked-code matches inside small address-ordered brackets between matched neighbors. Skipped `InlinedIntoCallers` when a strong standalone candidate (`>= 0.85`) exists, filtered `absorbed_constants` to IDF weight `>= 2.0`, and tightened no-growth inlining acceptance. | Separated identical twins between matched anchors relocate cleanly while side-by-side twins stay `Ambiguous`; functions still present standalone are not falsely flagged `InlinedIntoCallers`. |
-| **PR submission prompts & author credit** | Strengthened AI-agent contributor prompts in `README.md` and `TESTING.md` to explicitly run `gh pr create` instead of stopping at a fork push, and credited `mauselol` for PR #2 and `improve/vcall-accuracy-and-speed`. | All Rust workspace tests, Clippy, and Python `scripts/test_scripts.py` tests pass; release binary reports `callscope 0.1.10`. |
-| **Post-`v0.1.10` SQLite, map, native decompiler & Rosetta (unreleased)** | Added `export --sqlite`, `callscope db`, version-portable WAL `callscope map` + `reloc --carry-over`, `callscope dump --mode asm\|c\|both` backed by native C++ `callscope-decomp` (`Ghidra_12.2_build`, zero Java/Python/GPL), Ghidra-C D-PIP-34 leak rules, and cross-game `callscope rosetta`. | Build `worker/` with CMake (`cmake -S worker -B target/worker-build -DCMAKE_BUILD_TYPE=Release && cmake --build target/worker-build`), run `CALLSCOPE_REQUIRE_NATIVE_DECOMP=1 cargo test --workspace`, and test `dump --mode c` + `rosetta` on your own builds (never post raw dumps). |
-| **Post-`v0.1.10` Live Progress View & Ledger (`view`, `progress`, `dump --progress-log`)** | Added pure-Rust loopback HTTP+SSE live progress dashboard (`callscope view`, `--allow-lan`, `--snapshot-html`, `--snapshot-include-unstarted`), append-only `callscope.progress.v1` JSONL ledger & `c2scope` importer (`callscope progress log\|import-c2\|summary`), `dump --progress-log`, 3 separate rates (decompiled / compared / byte-exact), "which result wins" precedence across live/snapshot/restart, DNS-rebinding `Host` checks, D-PIP-34 `/api/safe-summary` + snapshot `Copy Safe Summary`, and fixture-free Windows E2E (`live_view_e2e`). | Run `cargo test --workspace --lib --bins` + `cargo test -p callscope --test live_view_e2e` on Windows (or full `cargo test --workspace` on Linux); verify live SSE updates, snapshot offline sorting/filtering, `[OFFLINE SNAPSHOT]` / `[LOCAL-ONLY]` / `[NETWORK]` badges, and zero leaks from **Copy Safe Summary** / `/api/safe-summary`. |
-| **Post-`v0.1.10` Bulk Symbol Map Import (`map import-symbols`)** | Added single-transaction bulk symbol import (`callscope map import-symbols <pe> <file> --map <db> [--confidence ...] [--batch ...] [--force] [--dry-run]`) using header-only PE metadata loading (zero disassembly), UTF-8 BOM stripping (rejecting UTF-16 BOM), automatic filtering of auto-generated placeholders (`FUN_*`, `sub_*`, `nullsub_*`) and out-of-range RVAs, clean-room default Tier B evidence (`symbol-import`), and atomic `map rollback --batch <id>`. | Verify `--dry-run` reports counts without modifying or creating the map DB, real names (including `sub_menu`) import while placeholders/out-of-range RVAs and lower-confidence overwrites of `confirmed` entries are skipped, imported names show up in `map list` and `callscope view --pe ... --map ... --snapshot-html`, and `map rollback --batch <id>` reverts only the imported batch (tested natively on Windows + Linux via `live_view_e2e` and on Linux fixtures via `cli_e2e`). |
 
 ---
 
@@ -41,21 +50,23 @@ Run whichever mode(s) match your environment. Agents with full shell + compiler 
 
 ### Mode A — Full Source, Fixture & Regression Suite (Linux / macOS / WSL / CI)
 
-Prerequisites: Rust (`>= 1.100`, pinned in `rust-toolchain.toml`), Python `3.12`, plus `clang`, `clang++`, and GNU `binutils` (`ld` with `i386pep`) for building synthetic Win64 fixtures.
+For a full source run, use Linux or WSL with the pinned Rust toolchain, Python 3.12, Node 20+, CMake 3.20+, Git, a C++17 compiler, clang/clang++ and GNU binutils with the i386pep linker emulation. Windows has a reduced fixture-free path below.
 
 ```bash
 git clone https://github.com/fo4sf/callscope.git
 cd callscope
-git checkout v0.1.10   # or latest main
+# Select the exact candidate commit before testing
 
 # 1. Build deterministic synthetic Win64 PE32+ fixtures (zero copyrighted files)
 python3 fixtures/build_fixtures.py
 
 # 2. Run full Rust workspace tests (unit + fixture integration + CLI E2E)
-cargo test --workspace
+cmake -S worker -B target/worker-build -DCMAKE_BUILD_TYPE=Release
+cmake --build target/worker-build --parallel
+CALLSCOPE_REQUIRE_NATIVE_DECOMP=1 cargo test --locked --workspace
 
 # 3. Verify zero Clippy warnings across all crates and tests
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
 
 # Test the embedded dashboard with simulated browser and network APIs (Node 20+, no npm install)
 node --test scripts/test_live_view.cjs
@@ -70,26 +81,74 @@ cargo build --release --bin callscope
 ./target/release/callscope --help
 ```
 
-*(If running on Windows without `clang`/`ld`, skip step 1 and substitute `cargo test --workspace --lib --bins`, `cargo test -p decomp --test pool_mock`, and `cargo test -p callscope --test live_view_e2e` for step 2.)*
+**Windows without the fixture compiler.** From an MSVC developer shell with CMake, build the native worker before running the reduced checks. Run the Clippy, Node and Python checks above with the appropriate local executables. Record any fixture or platform tests that you skipped.
+
+```powershell
+cmake -S worker -B target/worker-build
+cmake --build target/worker-build --config Release --parallel
+$env:CALLSCOPE_REQUIRE_NATIVE_DECOMP = '1'
+cargo test --locked --workspace --lib --bins
+cargo test --locked -p decomp --test pool_mock
+cargo test --locked -p callscope --test live_view_e2e
+cargo test --locked -p db --test rollback_history
+```
 
 ---
 
 ### Mode B — Pre-Built Release Binary & Real Win64 PE Benchmarks (Windows / Linux)
 
-Download the release archive and `SHA256SUMS.txt` from https://github.com/fo4sf/callscope/releases/latest.
+### Archive verification
 
-**Windows (PowerShell):**
+The archive smoke test uses the extracted CLI to create a temporary queue, claim one task, submit an evidence reference, accept it as another agent and read the history back. Expect `work_review` to be true. The workflow is documented in [AGENT-WORK.md](AGENT-WORK.md).
+
+For focused source checks, run `cargo test -p db --test rollback_history --test reused_batch`, `cargo test -p callscope --test map_batches` and `cargo test -p db --lib work_queue`. The synthetic cases cover default batch IDs through the CLI, atomic refusal of a stale row in an import, paired legacy changes, missing evidence, order conflicts, note scope and separate trusted replay. The queue tests cover concurrent claims, expiry, late writers and review. Keep test queues separate from active assignments.
+
+Follow [the download and checksum instructions](README.md#option-1--download-pre-built-binary-recommended-for-testing) for your host. Use a new directory outside any checkout. Ensure both `--version` commands identify 0.2.0. Use only trusted packages and keep the entire extracted folder intact. The historical latest release may predate these commands.
+
+**Automated check from the candidate source tree.** Use Python 3.12 with the same candidate revision as the archive. On Windows, an x64 MSVC Rust toolchain can build the small fixture below. Alternatively, use `fixtures/build/fixture_v1.dll` from Mode A on either host. The checker runs the extracted executables on their native host and reads the fixture as data. Replace the archive name and paths below with the local files. Investigate a missing checksum, failed subprocess or unsupported platform before publishing.
+
 ```powershell
-# Verify checksum and extract
-Get-FileHash .\callscope-v0.1.10-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-Expand-Archive .\callscope-v0.1.10-x86_64-pc-windows-msvc.zip -DestinationPath .\callscope -Force
-$exe = ".\callscope\callscope.exe"
+New-Item -ItemType Directory -Force target | Out-Null
+rustc --edition 2021 -C panic=abort -C opt-level=2 -C target-feature=+crt-static fixtures/src/archive_smoke.rs -o target/archive_smoke.dll
+python -I -B scripts/test_release_archive.py --version 0.2.0 --fixture target/archive_smoke.dll --archive ./dist/callscope-v0.2.0-x86_64-pc-windows-msvc.zip --checksum ./dist/SHA256SUMS.txt
+```
+
+```bash
+python3 -I -B scripts/test_release_archive.py --version 0.2.0 --fixture fixtures/build/fixture_v1.dll --archive ./dist/callscope-v0.2.0-x86_64-unknown-linux-gnu.tar.gz --checksum ./dist/SHA256SUMS.txt
+```
+
+**Manual check from the extracted directory.** Copy the synthetic DLL there as `demo.dll`. The following session uses PowerShell. For Linux use `./callscope` in place of `.\callscope.exe` and run `unset CALLSCOPE_DECOMP_BIN CALLSCOPE_SLEIGH_DIR` in a fresh shell instead of the first two lines.
+
+```powershell
+$env:CALLSCOPE_DECOMP_BIN = $null
+$env:CALLSCOPE_SLEIGH_DIR = $null
+.\callscope.exe info demo.dll
+.\callscope.exe dump demo.dll entry_alpha --mode both --json --progress-log progress.jsonl
+.\callscope.exe progress summary progress.jsonl --json
+.\callscope.exe view --progress progress.jsonl --snapshot-html progress.html
+.\callscope.exe export demo.dll --sqlite demo.sqlite3 --safe-summary-md summary.md
+.\callscope.exe db stats --db demo.sqlite3
+.\callscope.exe map set-name demo.dll entry_alpha AlphaEntry --map demo.map.sqlite3 --confidence confirmed --batch seed-1
+.\callscope.exe map list --pe demo.dll --map demo.map.sqlite3
+.\callscope.exe map rollback --map demo.map.sqlite3 --batch seed-1
+.\callscope.exe map list --pe demo.dll --map demo.map.sqlite3
+```
+
+Require each process to exit successfully. The dump should contain assembly, `functions[0].decomp.status` equal to `ok`, nonempty `c_code` and `c_ranges`. With a fresh log, expect `with_disassembly = 1`, `with_c_output = 1` and `match_checked = 0`. Open the snapshot offline and compare those counts. The two listings should show one confirmed name and then no active names. Report a setup failure separately from a failed assertion.
+
+### Optional local benchmarks
+
+Run the following in the extracted folder. Choose a local test file and a class name present in it. Replace the example paths before running the optional comparison.
+
+```powershell
+$exe = ".\callscope.exe"
+New-Item -ItemType Directory -Path .\out -Force | Out-Null
 & $exe --version
 
 # 0. Check auto-detected hardware RAM, disk storage, CPU threads, and active limits
 & $exe sysinfo
 
-# Pick any local 64-bit PE32+ executable or DLL (e.g., a game .exe or C:\Windows\System32\shell32.dll)
+# Select a local Windows x64 PE
 $target = "C:\Path\To\Target.exe"
 
 # 1. Core overview — compare default speed vs --low-ram peak RAM
@@ -107,9 +166,9 @@ Measure-Command {
       --safe-summary-md .\out\safe_summary.md
 }
 
-# 4. SQLite cache ingest & query (requires Python 3.12+)
-python scripts\callmap_sqlite.py ingest .\out\target.callmap.json --db .\out\target.sqlite3 --json
-python scripts\callmap_sqlite.py stats --db .\out\target.sqlite3
+# 4. Query the exported data with the bundled CLI
+& $exe db ingest .\out\target.callmap.json --db .\out\target.sqlite3
+& $exe db stats --db .\out\target.sqlite3
 
 # 5. Optional: Two-build relocation — compare default vs --low-ram staged dual-PE memory & speed!
 Measure-Command { & $exe reloc "C:\Path\To\Old.exe" "C:\Path\To\New.exe" --out .\out\reloc.json }
@@ -118,7 +177,8 @@ Measure-Command { & $exe reloc "C:\Path\To\Old.exe" "C:\Path\To\New.exe" --low-r
 
 **Verify Static CRT on Windows (optional, if `dumpbin` is installed):**
 ```powershell
-dumpbin /dependents .\callscope\callscope.exe
+dumpbin /dependents .\callscope.exe
+dumpbin /dependents .\callscope-decomp.exe
 # Expected: only standard Windows OS DLLs (KERNEL32.dll, bcryptprimitives.dll, etc.) — NO VCRUNTIME140.dll
 ```
 
@@ -171,10 +231,10 @@ gh issue comment 1 --repo fo4sf/callscope --body-file report.md
 ### Report Template (Copy & Fill In)
 
 ```markdown
-### `callscope` Test Report — `v0.1.10`
+### `callscope` Test Report — `v0.2.0`
 
 - **Tester / Agent:** <name or agent model>
-- **Version / Commit:** `v0.1.10` (`callscope --version` output)
+- **CLI and worker versions / source commit:** <actual values>
 - **Platform:** <OS, CPU, RAM, disk, `callscope sysinfo` summary>
 - **Modes Run:** <Mode A / Mode B / Mode C>
 
@@ -182,7 +242,7 @@ gh issue comment 1 --repo fo4sf/callscope --body-file report.md
 - `cargo test --workspace`: <PASS/FAIL + test count>
 - `cargo clippy --workspace --all-targets -- -D warnings`: <PASS/FAIL>
 - `scripts/test_scripts.py`: <PASS/FAIL + test count>
-- `v0.1.10` focus checks (`GFIDS` + gap-leaf discovery, register-loaded non-CFG vcalls, `code_changed` / `update-check` honesty, timestamp-flip `SAFE`, bracketed exact disambiguation, tightened `InlinedIntoCallers`): <PASS/FAIL + notes>
+- Candidate checks and archive test — <PASS, FAIL or UNTESTED for each host, plus notes>
 
 #### Real-Binary / Plugin Benchmarks (if Mode B / C)
 | Command | Profile / Flags | Target (Name / Size) | Elapsed Time | Peak RAM | Exit Code | Notes |
@@ -228,4 +288,4 @@ Steps:
 
 ---
 
-*Maintainer note: Update the `Current Release Under Test` header and `Section 1 (Current Release Focus Areas)` in `TESTING.md` on every tagged release so pointing any agent at the repo always tests the latest changes.*
+*Maintainer note: Update the `Release candidate under test` header and `Section 1 (Current Release Focus Areas)` in `TESTING.md` on every tagged release so pointing any agent at the repo always tests the latest changes.*

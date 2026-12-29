@@ -692,6 +692,17 @@ pub(crate) fn check_safe_db_target(db_path: &Path) -> Result<(), DbError> {
     if !meta.is_file() {
         return Ok(());
     }
+    if meta.len() >= 72 {
+        let mut header = [0; 72];
+        File::open(db_path)
+            .and_then(|mut f| f.read_exact(&mut header))
+            .map_err(|source| DbError::Io { path: db_path.to_owned(), source })?;
+        if crate::work::queue_header(&header) {
+            return Err(DbError::Message(
+                "refusing to overwrite a CallScope work queue with a cache or map".into(),
+            ));
+        }
+    }
     if !has_db_extension(db_path) && starts_with_mz(db_path).unwrap_or(false) {
         return Err(DbError::Message(
             "refusing to overwrite an existing Windows executable or DLL; choose another output path"

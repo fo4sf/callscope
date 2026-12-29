@@ -5,6 +5,7 @@
 pub mod cache;
 pub mod map;
 pub mod progress;
+pub mod work;
 
 pub use cache::{
     ingest_bundle_json, write_cache_db_direct, CacheCallersResult, CacheCalleesResult,

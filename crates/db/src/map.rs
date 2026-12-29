@@ -19,6 +19,8 @@ use serde_json::json;
 
 use crate::cache::{check_safe_db_target, DbError};
 
+mod legacy;
+
 /// Canonical schema tag for clean-room portable map databases.
 pub const MAP_SCHEMA_V1: &str = "callscope.map.v1";
 
@@ -119,6 +121,11 @@ CREATE TABLE IF NOT EXISTS map_meta (
     value TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS skipped_import_batches (
+    batch_id TEXT PRIMARY KEY,
+    skipped_higher_confidence INTEGER NOT NULL CHECK(skipped_higher_confidence > 0)
+);
+
 CREATE TABLE IF NOT EXISTS builds (
     build_id TEXT PRIMARY KEY,
     label TEXT NOT NULL,
@@ -215,6 +222,10 @@ CREATE INDEX IF NOT EXISTS idx_entity_claims_batch ON entity_claims(batch_id);
 CREATE INDEX IF NOT EXISTS idx_claim_history_entity ON claim_history(entity_id);
 CREATE INDEX IF NOT EXISTS idx_claim_history_batch ON claim_history(batch_id);
 CREATE INDEX IF NOT EXISTS idx_anchor_history_batch ON anchor_history(batch_id);
+CREATE INDEX IF NOT EXISTS idx_anchor_history_entity ON anchor_history(entity_id);
+CREATE INDEX IF NOT EXISTS idx_anchor_history_target ON anchor_history(build_id, rva);
+CREATE INDEX IF NOT EXISTS idx_claim_undo ON claim_history(evidence_ref) WHERE action = 'rollback';
+CREATE INDEX IF NOT EXISTS idx_anchor_undo ON anchor_history(evidence_ref) WHERE action = 'rollback';
 CREATE INDEX IF NOT EXISTS idx_notes_entity ON notes(entity_id);
 CREATE INDEX IF NOT EXISTS idx_notes_batch ON notes(batch_id);
 ";
@@ -465,6 +476,9 @@ pub struct EntityDetail {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollbackSummary {
     pub batch_id: String,
+    /// An import was refused in full by the confidence guard.
+    #[serde(default)]
+    pub skipped_import: bool,
     pub claims_reverted: usize,
     pub anchors_reverted: usize,
     pub notes_retracted: usize,
@@ -557,6 +571,9 @@ pub struct ImportSymbolsSummary {
     pub total_input: usize,
     pub inserted: usize,
     pub updated: usize,
+    /// A new batch independently confirmed the existing name.
+    #[serde(default)]
+    pub reconfirmed: usize,
     pub unchanged: usize,
     pub skipped_placeholders: usize,
     pub skipped_higher_confidence: usize,
@@ -570,6 +587,23 @@ pub struct MapDb {
 }
 
 impl MapDb {
+    /// Existing maps only. Keep any compatibility DDL inside the undo
+    /// transaction so even a first refusal preserves the original schema.
+    pub fn open_for_rollback(path: &Path) -> Result<Self, DbError> {
+        check_safe_db_target(path)?;
+        let conn = Connection::open_with_flags(
+            path, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA foreign_keys = ON;")?;
+        let schema: String = conn.query_row(
+            "SELECT value FROM map_meta WHERE key='map_schema'", [], |r| r.get(0),
+        )?;
+        if schema != MAP_SCHEMA_V1 {
+            return Err(DbError::Message("unsupported map schema for rollback".into()));
+        }
+        Ok(Self { conn })
+    }
+
     /// Initialize or open a writable WAL-mode `callscope.map.v1` database.
     pub fn open_or_create(path: &Path) -> Result<Self, DbError> {
         if let Some(parent) = path.parent() {
@@ -609,18 +643,29 @@ impl MapDb {
     }
 
     fn initialize(conn: Connection) -> Result<Self, DbError> {
-        // Always set busy_timeout before journal_mode=WAL for multi-agent open safety.
+        // Set a bounded wait before entering WAL mode. Concurrent batches
+        // on slower disks can hold the single writer slot for over 10s.
         conn.execute_batch(
-            "PRAGMA busy_timeout = 10000;
+            "PRAGMA busy_timeout = 30000;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;",
         )?;
         conn.execute_batch(MAP_SCHEMA_DDL)?;
-        conn.execute(
-            "INSERT OR IGNORE INTO map_meta(key, value) VALUES ('map_schema', ?)",
-            [MAP_SCHEMA_V1],
+        // Even a no-op INSERT OR IGNORE needs SQLite's writer lock. Leave
+        // initialized maps readable while another session is editing them.
+        // Keep OR IGNORE for two openers racing to initialize a new map.
+        let initialized: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM map_meta WHERE key='map_schema')",
+            [],
+            |row| row.get(0),
         )?;
+        if !initialized {
+            conn.execute(
+                "INSERT OR IGNORE INTO map_meta(key, value) VALUES ('map_schema', ?)",
+                [MAP_SCHEMA_V1],
+            )?;
+        }
         Ok(Self { conn })
     }
 
@@ -778,7 +823,7 @@ impl MapDb {
                 params![build.build_id, req.rva as i64],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
-            .ok();
+            .optional()?;
 
         let entity_id = match &existing_anchor {
             Some((eid, _, _)) => *eid,
@@ -797,7 +842,7 @@ impl MapDb {
                 [entity_id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
-            .ok();
+            .optional()?;
 
         let mut claim_action = "create";
         let mut should_write_claim = true;
@@ -887,15 +932,21 @@ impl MapDb {
             )?;
         }
 
-        // Insert or upgrade the build anchor when absent, retracted, or lower confidence.
-        let need_anchor_update = match &existing_anchor {
-            None => true,
-            Some((_, prev_conf_i, prev_status)) => {
-                prev_status != "active"
-                    || req.confidence.as_i64() > *prev_conf_i
-                    || (req.force && should_write_claim)
-            }
-        };
+        // New confirmations are evidence even for a single build. A repeated
+        // request in the same batch remains idempotent.
+        let reconfirm = !should_write_claim
+            && req.confidence == MapConfidence::Confirmed
+            && existing_anchor.as_ref().is_some_and(|(_, conf, status)| {
+                *conf == req.confidence.as_i64() && status == "active"
+            })
+            && Self::new_confirmation(&tx, &build.build_id, req.rva as i64, &req.batch_id, None)?;
+        // A claim can attach to an existing note's anchor without raising its
+        // tier. Record that dependency too, without weakening a stronger anchor.
+        let need_anchor_update = should_write_claim
+            || reconfirm
+            || existing_anchor.as_ref().is_none_or(|(_, conf, status)| {
+                status != "active" || req.confidence.as_i64() > *conf
+            });
         if need_anchor_update {
             let (prev_eid, prev_conf, prev_status) = match &existing_anchor {
                 Some((e, c, st)) => (Some(*e), Some(*c), Some(st.clone())),
@@ -903,8 +954,17 @@ impl MapDb {
             };
             let anchor_action = if existing_anchor.is_none() {
                 "create"
+            } else if !should_write_claim {
+                // Distinguish explicit checks by this writer from old
+                // 'unchanged' rows that may predate a claim-only import.
+                "confirm_existing"
             } else {
                 claim_action
+            };
+            let anchor_conf = if prev_status.as_deref() == Some("active") && !req.force {
+                req.confidence.as_i64().max(prev_conf.unwrap_or_default())
+            } else {
+                req.confidence.as_i64()
             };
             tx.execute(
                 "INSERT INTO build_anchors(
@@ -922,7 +982,7 @@ impl MapDb {
                     build.build_id,
                     req.rva as i64,
                     entity_id,
-                    req.confidence.as_i64(),
+                    anchor_conf,
                     req.agent_id,
                     req.batch_id,
                     req.evidence_ref,
@@ -940,7 +1000,7 @@ impl MapDb {
                     entity_id,
                     prev_eid,
                     prev_conf,
-                    req.confidence.as_i64(),
+                    anchor_conf,
                     prev_status,
                     anchor_action,
                     req.agent_id,
@@ -959,8 +1019,63 @@ impl MapDb {
             rva_hex: format!("0x{:x}", req.rva),
             name: name.to_string(),
             confidence: req.confidence,
-            action: claim_action.to_string(),
+            action: if reconfirm { "reconfirmed" } else { claim_action }.to_string(),
         })
+    }
+
+    fn new_confirmation(
+        tx: &Connection,
+        build_id: &str,
+        rva: i64,
+        batch: &str,
+        import_entry: Option<(usize, &str)>,
+    ) -> Result<bool, DbError> {
+        // An anchor on another build can rename the shared entity without
+        // changing this build's anchor. A retry is idempotent only if its
+        // surviving marker still covers the current claim. Use anchor IDs,
+        // not second-resolution timestamps or unrelated claim IDs.
+        let mut stmt = tx.prepare_cached(
+            "SELECT h.id, h.entity_id FROM anchor_history h
+             WHERE h.build_id = ? AND h.rva = ? AND h.batch_id = ? AND h.action != 'rollback'
+             AND NOT EXISTS (
+                SELECT 1 FROM anchor_history u WHERE u.action = 'rollback'
+                AND u.evidence_ref = 'rollback_of_anchor_history:' || h.id
+                AND u.batch_id = 'rollback:' || h.batch_id
+             ) ORDER BY h.id DESC LIMIT 1",
+        )?;
+        let prior: Option<(i64, i64)> = stmt
+            .query_row(params![build_id, rva, batch], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let Some((id, entity)) = prior else {
+            return Ok(true);
+        };
+        // Appending another marker to a stale batch would make the two
+        // batches depend on each other. Reject the entire transaction.
+        let mut later = tx.prepare_cached(
+            "SELECT EXISTS (
+                SELECT 1 FROM anchor_history h
+                WHERE h.entity_id = ?1 AND h.id > ?2 AND h.batch_id != ?3
+                AND h.action != 'rollback' AND h.new_status = 'active'
+                AND ((h.build_id = ?4 AND h.rva = ?5)
+                     OR h.action IN ('import_claim', 'upgrade', 'replace_forced'))
+                AND NOT EXISTS (
+                    SELECT 1 FROM anchor_history u WHERE u.action = 'rollback'
+                    AND u.evidence_ref = 'rollback_of_anchor_history:' || h.id
+                    AND u.batch_id = 'rollback:' || h.batch_id
+                )
+            )",
+        )?;
+        if later.query_row(params![entity, id, batch, build_id, rva], |r| r.get::<_, bool>(0))? {
+            // The CLI sorts the overlay by RVA. This ordinal refers to the
+            // import slice, which need not match the input file's line order.
+            let context = import_entry.map_or_else(String::new, |(index, name)| {
+                format!("import entry {index} (RVA 0x{rva:x}, name {name:?}): ")
+            });
+            return Err(DbError::Message(format!(
+                "{context}batch {batch:?} predates a later edit of this entry, use a new --batch"
+            )));
+        }
+        Ok(false)
     }
 
     /// Attach a clean-room annotation note to an entity (creating entity+anchor if needed).
@@ -1347,10 +1462,45 @@ impl MapDb {
     }
 
     /// Atomically roll back all claims, anchors, and notes recorded under `batch_id`.
+    /// Already reversed edits are ignored. A newer outstanding edit on the same
+    /// target conflicts with the entire batch, even if the values happen to match.
     pub fn rollback_batch(
         &mut self,
         batch_id: &str,
         agent_id: &str,
+    ) -> Result<RollbackSummary, DbError> {
+        self.rollback_with_replay(batch_id, agent_id, None)
+    }
+
+    /// A separate map from trusted, ordered inputs can supply a missing
+    /// legacy ordering edge. A tie between the two disputed operations
+    /// in the original history requires explicit confirmation.
+    pub fn rollback_with_replay(
+        &mut self,
+        batch_id: &str,
+        agent_id: &str,
+        replay: Option<&Path>,
+    ) -> Result<RollbackSummary, DbError> {
+        self.rollback_inner(batch_id, agent_id, replay.map(|path| (path, false)))
+    }
+
+    /// Use only on a copy after independently checking the exact original
+    /// commands and their order. This acknowledges a tie in the legacy map.
+    /// It cannot override contradictory clocks or incompatible evidence.
+    pub fn rollback_with_confirmed_replay(
+        &mut self,
+        batch_id: &str,
+        agent_id: &str,
+        replay: &Path,
+    ) -> Result<RollbackSummary, DbError> {
+        self.rollback_inner(batch_id, agent_id, Some((replay, true)))
+    }
+
+    fn rollback_inner(
+        &mut self,
+        batch_id: &str,
+        agent_id: &str,
+        replay: Option<(&Path, bool)>,
     ) -> Result<RollbackSummary, DbError> {
         let now = now_utc_iso();
         let rb_batch = format!("rollback:{batch_id}");
@@ -1363,6 +1513,45 @@ impl MapDb {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
+        // Install missing lookup indexes only if the transaction succeeds.
+        tx.execute_batch(MAP_SCHEMA_DDL)?;
+        // Already-reversed edits remain a successful no-op. Only an explicit
+        // skip receipt can distinguish a wholly blocked import from a typo.
+        let known: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM claim_history WHERE batch_id=?1 AND action!='rollback')
+                 OR EXISTS(SELECT 1 FROM anchor_history WHERE batch_id=?1 AND action!='rollback')
+                 OR EXISTS(SELECT 1 FROM notes WHERE batch_id=?1)",
+            [batch_id],
+            |row| row.get(0),
+        )?;
+        if !known {
+            if replay.is_none() && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM skipped_import_batches WHERE batch_id=?1)",
+                [batch_id], |r| r.get::<_, bool>(0),
+            )? {
+                summary.skipped_import = true;
+                return Ok(summary);
+            }
+            return Err(DbError::Message(format!(
+                "unknown map batch {batch_id:?}: no recorded edits to undo"
+            )));
+        }
+        // An undo records the original history ID in evidence_ref. Resolve the
+        // outstanding history by ID, not by the live batch_id (an undo changes
+        // that field too). Recheck each row under the writer lock as we unwind
+        // consecutive changes. Returning early drops the whole transaction.
+        let mut detached = HashSet::new();
+        // Claim and anchor histories have independent sequences. Only an anchor
+        // written with a claim change can order that change against a confirmation.
+        // In particular a batch may also carry the entity before OR after the edit.
+        #[derive(Default)]
+        struct Restore {
+            claims: usize,
+            paired: usize,
+            first: Option<i64>,
+            affects_confirmation: bool,
+        }
+        let mut restored_claims: HashMap<i64, Restore> = HashMap::new();
         // 1. Revert claim_history rows in reverse order.
         type ClaimHistRow = (
             i64,
@@ -1370,14 +1559,21 @@ impl MapDb {
             Option<String>,
             String,
             Option<String>,
+            Option<String>,
             Option<i64>,
             i64,
             Option<String>,
         );
         let claim_hist: Vec<ClaimHistRow> = {
             let mut stmt = tx.prepare_cached(
-                "SELECT id, entity_id, prev_name, new_name, prev_signature, prev_confidence, new_confidence, prev_status \
-                 FROM claim_history WHERE batch_id = ? AND action != 'rollback' ORDER BY id DESC",
+                "SELECT id, entity_id, prev_name, new_name, prev_signature, new_signature,
+                        prev_confidence, new_confidence, prev_status
+                 FROM claim_history h WHERE batch_id = ? AND action != 'rollback'
+                 AND NOT EXISTS (
+                    SELECT 1 FROM claim_history u WHERE u.action = 'rollback'
+                    AND u.evidence_ref = 'rollback_of_claim_history:' || h.id
+                    AND u.batch_id = 'rollback:' || h.batch_id
+                 ) ORDER BY id DESC",
             )?;
             let mapped = stmt.query_map([batch_id], |r| {
                 Ok((
@@ -1389,12 +1585,83 @@ impl MapDb {
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
                 ))
             })?;
             mapped.collect::<Result<Vec<_>, _>>()?
         };
 
+        // Read both sets before validating a replay against the pre-undo state.
+        type AnchorHistRow = (
+            i64,
+            String,
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            i64,
+            Option<String>,
+            String,
+        );
+        let anchor_hist: Vec<AnchorHistRow> = {
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, build_id, rva, entity_id, prev_entity_id, prev_confidence, new_confidence, prev_status, action
+                 FROM anchor_history h WHERE batch_id = ? AND action != 'rollback'
+                 AND NOT EXISTS (
+                    SELECT 1 FROM anchor_history u WHERE u.action = 'rollback'
+                    AND u.evidence_ref = 'rollback_of_anchor_history:' || h.id
+                    AND u.batch_id = 'rollback:' || h.batch_id
+                 ) ORDER BY id DESC",
+            )?;
+            let mapped = stmt.query_map([batch_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        // Replay only proves the claim and anchor edits on one entity. Even a
+        // note-only batch bypasses Legacy::inspect, so check this before it.
+        if replay.is_some() && tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM notes WHERE batch_id=?1 AND status='active')",
+            [batch_id],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(DbError::Message(
+                "rollback conflict: legacy replay does not cover a batch that retracts active notes".into(),
+            ));
+        }
+        let legacy = if claim_hist.is_empty() && anchor_hist.is_empty() {
+            legacy::Legacy::default()
+        } else {
+            legacy::Legacy::inspect(&tx, batch_id, replay)?
+        };
+
         {
+            let mut current_claim = tx.prepare_cached(
+                "SELECT EXISTS (
+                    SELECT 1 FROM claim_history h JOIN entity_claims c USING (entity_id)
+                    WHERE h.id = ? AND c.name = h.new_name AND c.signature IS h.new_signature
+                    AND c.confidence = h.new_confidence AND c.status = h.new_status
+                    AND NOT EXISTS (
+                        SELECT 1 FROM claim_history later
+                        WHERE later.entity_id = h.entity_id AND later.id > h.id
+                        AND later.action != 'rollback' AND NOT EXISTS (
+                            SELECT 1 FROM claim_history u WHERE u.action = 'rollback'
+                            AND u.evidence_ref = 'rollback_of_claim_history:' || later.id
+                            AND u.batch_id = 'rollback:' || later.batch_id
+                        )
+                    )
+                )",
+            )?;
             let mut stmt_retract_claim = tx.prepare_cached(
                 "UPDATE entity_claims SET status = 'retracted', agent_id = ?, batch_id = ?, evidence_ref = ?, updated_at_utc = ? \
                  WHERE entity_id = ?",
@@ -1404,7 +1671,7 @@ impl MapDb {
                     entity_id, prev_name, new_name, prev_signature, new_signature,
                     prev_confidence, new_confidence, prev_status, new_status,
                     action, agent_id, batch_id, evidence_ref, recorded_at_utc
-                ) VALUES (?, ?, ?, NULL, NULL, ?, ?, 'active', 'retracted', 'rollback', ?, ?, ?, ?)",
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 'retracted', 'rollback', ?, ?, ?, ?)",
             )?;
             let mut stmt_restore_claim = tx.prepare_cached(
                 "UPDATE entity_claims SET name = ?, signature = ?, confidence = ?, status = ?, \
@@ -1416,21 +1683,40 @@ impl MapDb {
                     entity_id, prev_name, new_name, prev_signature, new_signature,
                     prev_confidence, new_confidence, prev_status, new_status,
                     action, agent_id, batch_id, evidence_ref, recorded_at_utc
-                ) VALUES (?, ?, ?, NULL, ?, ?, ?, 'active', ?, 'rollback', ?, ?, ?, ?)",
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, 'rollback', ?, ?, ?, ?)",
             )?;
 
-            for (hist_id, eid, prev_name, cur_name, prev_sig, prev_conf, cur_conf, prev_status) in
-                claim_hist
+            for (hist_id, eid, prev_name, cur_name, prev_sig, cur_sig, prev_conf, cur_conf, prev_status)
+                in claim_hist
             {
+                if !current_claim.query_row([hist_id], |r| r.get::<_, bool>(0))? {
+                    return Err(DbError::Message(format!(
+                        "rollback conflict at claim history {hist_id}: newer or incompatible claim, undo later changes first"
+                    )));
+                }
                 let ev = format!("rollback_of_claim_history:{hist_id}");
+                if prev_status.as_deref() != Some("active") {
+                    detached.insert(eid);
+                } else {
+                    let restore = restored_claims.entry(eid).or_default();
+                    restore.claims += 1;
+                    // A legacy forced downgrade may itself be suppressing an
+                    // older confirmation. Reversing that write cannot lower
+                    // a currently confirmed value. A later claim would have
+                    // already failed current_claim above.
+                    restore.affects_confirmation |= cur_conf == MapConfidence::Confirmed.as_i64()
+                        && (prev_name.as_ref() != Some(&cur_name)
+                            || prev_sig != cur_sig
+                            || prev_conf < Some(cur_conf));
+                }
                 match prev_status.as_deref() {
                     None => {
                         stmt_retract_claim.execute(params![
                             agent_id, rb_batch, ev, now, eid
                         ])?;
                         stmt_hist_retract_claim.execute(params![
-                            eid, cur_name, cur_name, cur_conf, cur_conf, agent_id, rb_batch, ev,
-                            now
+                            eid, cur_name, cur_name, cur_sig, cur_sig, cur_conf, cur_conf,
+                            agent_id, rb_batch, ev, now
                         ])?;
                     }
                     Some(pst) => {
@@ -1451,6 +1737,7 @@ impl MapDb {
                             eid,
                             cur_name,
                             restored_name,
+                            cur_sig,
                             prev_sig,
                             cur_conf,
                             restored_conf,
@@ -1467,37 +1754,40 @@ impl MapDb {
         }
 
         // 2. Revert anchor_history rows in reverse order.
-        type AnchorHistRow = (
-            i64,
-            String,
-            i64,
-            i64,
-            Option<i64>,
-            Option<i64>,
-            i64,
-            Option<String>,
-        );
-        let anchor_hist: Vec<AnchorHistRow> = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT id, build_id, rva, entity_id, prev_entity_id, prev_confidence, new_confidence, prev_status \
-                 FROM anchor_history WHERE batch_id = ? AND action != 'rollback' ORDER BY id DESC",
-            )?;
-            let mapped = stmt.query_map([batch_id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            })?;
-            mapped.collect::<Result<Vec<_>, _>>()?
-        };
-
         {
+            let mut current_anchor = tx.prepare_cached(
+                "SELECT EXISTS (
+                    SELECT 1 FROM anchor_history h JOIN build_anchors a USING (build_id, rva)
+                    WHERE h.id = ? AND a.entity_id = h.entity_id
+                    AND a.confidence = h.new_confidence AND a.status = h.new_status
+                    AND NOT EXISTS (
+                        SELECT 1 FROM anchor_history later
+                        WHERE later.build_id = h.build_id AND later.rva = h.rva AND later.id > h.id
+                        AND later.action != 'rollback' AND NOT EXISTS (
+                            SELECT 1 FROM anchor_history u WHERE u.action = 'rollback'
+                            AND u.evidence_ref = 'rollback_of_anchor_history:' || later.id
+                            AND u.batch_id = 'rollback:' || later.batch_id
+                        )
+                    )
+                )",
+            )?;
+            // An anchor-only promotion can be the reason a different
+            // build's later replacement currently appears as confirmed.
+            // Require the replacement to unwind first. Use the common
+            // anchor sequence and exclude changes already reversed.
+            let mut later_replacement = tx.prepare_cached(
+                "SELECT EXISTS (
+                    SELECT 1 FROM anchor_history h
+                    WHERE h.entity_id = ?1 AND h.id > ?2 AND h.batch_id != ?3
+                        AND h.action IN ('import_claim', 'upgrade', 'replace_forced')
+                        AND h.new_confidence = ?4 AND h.new_status = 'active'
+                        AND NOT EXISTS (
+                            SELECT 1 FROM anchor_history u WHERE u.action = 'rollback'
+                            AND u.evidence_ref = 'rollback_of_anchor_history:' || h.id
+                            AND u.batch_id = 'rollback:' || h.batch_id
+                        )
+                 )",
+            )?;
             let mut stmt_delete_anchor = tx.prepare_cached(
                 "DELETE FROM build_anchors WHERE build_id = ? AND rva = ?",
             )?;
@@ -1518,10 +1808,107 @@ impl MapDb {
                     prev_status, new_status, action, agent_id, batch_id, evidence_ref, recorded_at_utc
                 ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, 'rollback', ?, ?, ?, ?)",
             )?;
+            // Old imports and set-name upgrades could change the shared claim
+            // without touching an already confirmed destination. An 'upgrade'
+            // anchor always accompanied a claim, but not vice versa. Count the
+            // whole group because batch, actor and second can all be reused.
+            // Claim rollbacks in this transaction already have their markers.
+            let mut unbound_claim = tx.prepare_cached(
+                "SELECT h.id FROM claim_history h
+                    WHERE h.entity_id = ? AND h.new_confidence = ?
+                    AND (h.action IN ('import_replace', 'import_force', 'import_upgrade')
+                        OR (h.action IN ('upgrade', 'reactivate', 'import_reactivate') AND (
+                            SELECT COUNT(*) FROM claim_history c WHERE c.entity_id = h.entity_id
+                            AND c.action = h.action AND c.batch_id = h.batch_id
+                            AND c.agent_id = h.agent_id AND c.evidence_ref = h.evidence_ref
+                            AND c.recorded_at_utc = h.recorded_at_utc
+                        ) > (
+                            SELECT COUNT(*) FROM anchor_history a WHERE a.entity_id = h.entity_id
+                            AND a.action = h.action AND a.batch_id = h.batch_id
+                            AND a.agent_id = h.agent_id AND a.evidence_ref = h.evidence_ref
+                            AND a.recorded_at_utc = h.recorded_at_utc
+                        )))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM claim_history u WHERE u.action = 'rollback'
+                        AND u.evidence_ref = 'rollback_of_claim_history:' || h.id
+                        AND u.batch_id = 'rollback:' || h.batch_id
+                    )",
+            )?;
 
-            for (hist_id, build_id, rva, eid, prev_eid, prev_conf, cur_conf, prev_status) in
+            for (hist_id, build_id, rva, eid, prev_eid, prev_conf, cur_conf, prev_status, action) in
                 anchor_hist
             {
+                if !current_anchor.query_row([hist_id], |r| r.get::<_, bool>(0))? {
+                    return Err(DbError::Message(format!(
+                        "rollback conflict at anchor history {hist_id}: newer or incompatible anchor, undo later changes first"
+                    )));
+                }
+                if matches!(action.as_str(), "confirm_existing" | "unchanged" | "import_upgrade")
+                    && cur_conf == MapConfidence::Confirmed.as_i64()
+                    && prev_conf < Some(cur_conf)
+                    && later_replacement.query_row(
+                        params![eid, hist_id, batch_id, cur_conf], |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    return Err(DbError::Message(format!(
+                        "rollback conflict: undo the later shared replacement for entity {eid} before lowering its confirmation"
+                    )));
+                }
+                let mut has_unbound = || -> Result<bool, DbError> {
+                    let mut rows = unbound_claim.query([eid, cur_conf])?;
+                    while let Some(row) = rows.next()? {
+                        if legacy.unbound(row.get(0)?, hist_id) {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                };
+                // A legacy confirmation on B and a claim-only import can
+                // produce identical histories in either order. Neither a
+                // timestamp tie nor the IDs of different tables can tell
+                // whether B explicitly confirmed the replacement.
+                if matches!(action.as_str(), "unchanged" | "import_upgrade")
+                    && cur_conf == MapConfidence::Confirmed.as_i64()
+                    && prev_conf < Some(cur_conf)
+                    // A paired claim passed current_claim above. All other
+                    // surviving claim edits necessarily predate this pair.
+                    && !legacy.paired(hist_id)
+                    && has_unbound()?
+                {
+                    return Err(DbError::Message(format!(
+                        "rollback conflict: ambiguous legacy history for entity {eid}. Undo later changes first or restore a trusted backup. Use --legacy-replay only for a documented four-batch, two-build history with known ordered inputs"
+                    )));
+                }
+                if prev_eid != Some(eid) || prev_status.as_deref() != Some("active") {
+                    detached.insert(eid);
+                    if action == "carry_over" && has_unbound()? {
+                        return Err(DbError::Message(format!(
+                            "rollback conflict: undo the legacy import without anchor history for entity {eid} first"
+                        )));
+                    }
+                }
+                // Older maps sometimes attached a name to a note anchor without
+                // writing any anchor history. A surviving carry is not a substitute
+                // for the source anchor that the name was attached to.
+                if action == "create_for_note"
+                    && tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM entity_claims WHERE entity_id = ? AND status = 'active')",
+                        [eid],
+                        |r| r.get::<_, bool>(0),
+                    )?
+                {
+                    return Err(DbError::Message(format!(
+                        "rollback conflict: note anchor still has an active claim for entity {eid}"
+                    )));
+                }
+                if matches!(action.as_str(), "upgrade" | "replace_forced" | "import_claim")
+                    || legacy.paired(hist_id)
+                {
+                    if let Some(restore) = restored_claims.get_mut(&eid) {
+                        restore.paired += 1;
+                        restore.first = Some(hist_id); // newest first
+                    }
+                }
                 let ev = format!("rollback_of_anchor_history:{hist_id}");
                 match prev_status.as_deref() {
                     None => {
@@ -1564,12 +1951,124 @@ impl MapDb {
             }
         }
 
+        // Check the surviving confirmations after unwinding this batch. Use
+        // anchor IDs, since timestamps are rounded to seconds and claim IDs
+        // belong to another sequence. Even for a legacy claim-only import,
+        // creation of the entity necessarily precedes its first replacement.
+        // Surviving anchors paired with claim writes must also precede it:
+        // current_claim has already ruled out any later outstanding write.
+        // Anchor-only confirmations, including legacy 'unchanged', still count.
+        if !restored_claims.is_empty() {
+            let mut confirmed_alias = tx.prepare_cached(
+                "SELECT h.id, h.batch_id FROM build_anchors a
+                    JOIN anchor_history h ON h.build_id = a.build_id AND h.rva = a.rva
+                        AND h.entity_id = a.entity_id
+                    WHERE a.entity_id = ?1 AND a.status = 'active' AND a.confidence = ?2
+                    AND (?4 OR h.action = 'confirm_existing' OR EXISTS (
+                        SELECT 1 FROM build_anchors b WHERE b.entity_id = a.entity_id
+                        AND b.status = 'active' AND (b.build_id != a.build_id OR b.rva != a.rva)
+                    ))
+                        AND h.id > ?3 AND h.new_confidence = ?2 AND h.action != 'rollback'
+                        AND h.action NOT IN ('upgrade', 'replace_forced', 'import_claim')
+                        AND NOT (h.prev_entity_id IS NULL AND h.action IN
+                            ('create', 'create_for_note', 'import_symbols', 'rosetta_seed'))
+                        AND NOT EXISTS (
+                            SELECT 1 FROM anchor_history u WHERE u.action = 'rollback'
+                            AND u.evidence_ref = 'rollback_of_anchor_history:' || h.id
+                            AND u.batch_id = 'rollback:' || h.batch_id
+                        )",
+            )?;
+            for (eid, restore) in restored_claims {
+                if !restore.affects_confirmation {
+                    continue;
+                }
+                // A legacy import may have no paired event. Fail closed for a
+                // shared entity, even if this batch removed its other anchor.
+                let ordered = restore.paired == restore.claims;
+                // Old writers could omit BOTH the anchor for a rename and
+                // a subsequent same-value verification. Removing a carry
+                // in that very batch would change the sole surviving
+                // confirmed name with no way to prove who validated it.
+                if !ordered && detached.contains(&eid) && tx.query_row(
+                    "SELECT (COUNT(*) = 1 AND MAX(confidence) = ?2)
+                     FROM build_anchors WHERE entity_id = ?1 AND status = 'active'",
+                    params![eid, MapConfidence::Confirmed.as_i64()], |r| r.get::<_, bool>(0),
+                )? {
+                    return Err(DbError::Message(format!(
+                        "rollback conflict: missing legacy evidence at the last confirmed anchor for entity {eid}. Restore a trusted backup or reconstruct a fresh map"
+                    )));
+                }
+                let cutoff = if ordered {
+                    restore.first.unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut rows = confirmed_alias.query(params![
+                    eid,
+                    MapConfidence::Confirmed.as_i64(),
+                    cutoff,
+                    ordered || detached.contains(&eid),
+                ])?;
+                while let Some(row) = rows.next()? {
+                    if legacy.independent(row.get(0)?) {
+                        let blocker: String = row.get(1)?;
+                        let advice = if ordered {
+                            "undo the later confirmation first"
+                        } else {
+                            "legacy order unresolved. Restore a trusted backup or use --legacy-replay only for a documented four-batch, two-build history with known ordered inputs"
+                        };
+                        return Err(DbError::Message(format!(
+                            "rollback conflict: restoring the claim could alter a confirmed anchor for entity {eid} in batch {blocker:?}, {advice}"
+                        )));
+                    }
+                }
+            }
+        }
+
         // 3. Retract notes created by batch_id.
         let notes_retracted = tx.execute(
             "UPDATE notes SET status = 'retracted' WHERE batch_id = ? AND status = 'active'",
             [batch_id],
         )?;
         summary.notes_retracted = notes_retracted;
+
+        // An anchor created for a note can acquire a claim without an anchor
+        // update, and a name can acquire notes or be carried to another build.
+        // A note alone needs no name. Carries and explicit confirmations do.
+        if !detached.is_empty() {
+            let mut orphaned = tx.prepare_cached(
+                "SELECT NOT EXISTS (SELECT 1 FROM build_anchors WHERE entity_id = ?1 AND status = 'active')
+                    AND (EXISTS (SELECT 1 FROM entity_claims WHERE entity_id = ?1 AND status = 'active')
+                      OR EXISTS (SELECT 1 FROM notes WHERE entity_id = ?1 AND status = 'active'))",
+            )?;
+            let mut lost_claim = tx.prepare_cached(
+                "SELECT NOT EXISTS (SELECT 1 FROM entity_claims WHERE entity_id = ?1 AND status = 'active')
+                 AND EXISTS (
+                    SELECT 1 FROM build_anchors a WHERE a.entity_id = ?1 AND a.status = 'active'
+                    AND EXISTS (
+                        SELECT 1 FROM anchor_history h
+                        WHERE h.build_id = a.build_id AND h.rva = a.rva AND h.entity_id = a.entity_id
+                        AND h.action IN ('carry_over', 'confirm_existing') AND NOT EXISTS (
+                            SELECT 1 FROM anchor_history u WHERE u.action = 'rollback'
+                            AND u.evidence_ref = 'rollback_of_anchor_history:' || h.id
+                            AND u.batch_id = 'rollback:' || h.batch_id
+                        )
+                    )
+                 )",
+            )?;
+            for eid in detached {
+                if orphaned.query_row([eid], |r| r.get::<_, bool>(0))? {
+                    return Err(DbError::Message(format!(
+                        "rollback conflict: removing the last anchor would orphan an active claim or note for entity {eid}"
+                    )));
+                }
+                if lost_claim.query_row([eid], |r| r.get::<_, bool>(0))? {
+                    return Err(DbError::Message(format!(
+                        "rollback conflict: retracting the claim would hide an active carry-over or confirmation for entity {eid}"
+                    )));
+                }
+            }
+        }
 
         tx.commit()?;
         Ok(summary)
@@ -2046,6 +2545,21 @@ impl MapDb {
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)",
             )?;
 
+            // Force authorizes replacing this anchor, not reducing the
+            // effective confidence of another independently confirmed build.
+            let mut other_confirmed = tx.prepare_cached(
+                "SELECT EXISTS (
+                    SELECT 1 FROM build_anchors
+                    WHERE entity_id = ?1 AND status = 'active' AND confidence = ?2
+                    AND (build_id != ?3 OR rva != ?4)
+                )",
+            )?;
+            let mut blocks_downgrade = |entity_id: i64, rva: i64| {
+                other_confirmed.query_row(
+                    params![entity_id, MapConfidence::Confirmed.as_i64(), build.build_id, rva],
+                    |r| r.get::<_, bool>(0),
+                )
+            };
             let mut seen_rvas: HashSet<u32> = HashSet::with_capacity(symbols.len());
 
             for (rva, raw_name) in symbols {
@@ -2154,7 +2668,9 @@ impl MapDb {
                                     && (!req.force || prev_claim_conf == req.confidence)
                                 {
                                     write_claim = false;
-                                } else if prev_claim_conf > req.confidence && !req.force {
+                                } else if prev_claim_conf > req.confidence
+                                    && (!req.force || blocks_downgrade(entity_id, rva_i)?)
+                                {
                                     summary.skipped_higher_confidence += 1;
                                     continue;
                                 } else {
@@ -2249,7 +2765,14 @@ impl MapDb {
                                 let eff_conf = prev_anchor_conf.min(prev_claim_conf);
                                 let max_conf = prev_anchor_conf.max(prev_claim_conf);
 
-                                if prev_name == name
+                                let reconfirm = prev_name == name
+                                    && req.confidence == MapConfidence::Confirmed
+                                    && eff_conf == req.confidence
+                                    && Self::new_confirmation(
+                                        &tx, &build.build_id, rva_i, batch_id,
+                                        Some((summary.total_input, name)),
+                                    )?;
+                                if !reconfirm && prev_name == name
                                     && eff_conf >= req.confidence
                                     && (!req.force
                                         || (prev_anchor_conf == req.confidence
@@ -2258,20 +2781,28 @@ impl MapDb {
                                     summary.unchanged += 1;
                                     continue;
                                 }
-                                if max_conf > req.confidence && !req.force {
+                                if max_conf > req.confidence
+                                    && (!req.force
+                                        || (prev_claim_conf > req.confidence
+                                            && blocks_downgrade(entity_id, rva_i)?))
+                                {
                                     summary.skipped_higher_confidence += 1;
                                     continue;
                                 }
 
-                                let action = if req.force && max_conf > req.confidence {
-                                    "import_force"
-                                } else if req.confidence > eff_conf {
-                                    "import_upgrade"
-                                } else {
-                                    "import_replace"
-                                };
-
-                                if prev_name != name || prev_claim_conf != req.confidence {
+                                // Distinguish paired changes from legacy imports
+                                // whose history may lack an anchor event.
+                                let forced = req.force && max_conf > req.confidence;
+                                let write_claim =
+                                    prev_name != name || prev_claim_conf != req.confidence;
+                                if write_claim {
+                                    let action = if forced {
+                                        "import_force_anchored"
+                                    } else if req.confidence > eff_conf {
+                                        "import_upgrade_anchored"
+                                    } else {
+                                        "import_replace_anchored"
+                                    };
                                     let new_sig = if prev_name == name {
                                         prev_sig.as_deref()
                                     } else {
@@ -2304,7 +2835,9 @@ impl MapDb {
                                     ])?;
                                 }
 
-                                if prev_anchor_conf != req.confidence {
+                                // Same-tier replacements also need an ordering
+                                // point. An anchor-only import is not such a point.
+                                if write_claim || reconfirm || prev_anchor_conf != req.confidence {
                                     stmt_upsert_anchor.execute(params![
                                         build.build_id.as_str(),
                                         rva_i,
@@ -2323,7 +2856,13 @@ impl MapDb {
                                         Some(prev_anchor_conf_i),
                                         conf_i,
                                         Some(prev_anchor_status.as_str()),
-                                        action,
+                                        if write_claim {
+                                            "import_claim"
+                                        } else if forced {
+                                            "import_force"
+                                        } else {
+                                            "confirm_existing"
+                                        },
                                         agent_id,
                                         batch_id,
                                         evidence_ref,
@@ -2331,7 +2870,11 @@ impl MapDb {
                                     ])?;
                                 }
 
-                                summary.updated += 1;
+                                if reconfirm {
+                                    summary.reconfirmed += 1;
+                                } else {
+                                    summary.updated += 1;
+                                }
                             }
                             other_claim => {
                                 let (prev_name, prev_sig, prev_conf, prev_status, claim_action) =
@@ -2371,12 +2914,13 @@ impl MapDb {
                                     now.as_str(),
                                 ])?;
 
-                                if req.confidence > prev_anchor_conf {
+                                {
+                                    let anchor_conf = conf_i.max(prev_anchor_conf_i);
                                     stmt_upsert_anchor.execute(params![
                                         build.build_id.as_str(),
                                         rva_i,
                                         entity_id,
-                                        conf_i,
+                                        anchor_conf,
                                         agent_id,
                                         batch_id,
                                         evidence_ref,
@@ -2388,9 +2932,9 @@ impl MapDb {
                                         entity_id,
                                         Some(entity_id),
                                         Some(prev_anchor_conf_i),
-                                        conf_i,
+                                        anchor_conf,
                                         Some(prev_anchor_status.as_str()),
-                                        "import_upgrade",
+                                        claim_action,
                                         agent_id,
                                         batch_id,
                                         evidence_ref,
@@ -2409,6 +2953,15 @@ impl MapDb {
         if req.dry_run {
             tx.rollback()?;
         } else {
+            if summary.skipped_higher_confidence > 0
+                && summary.inserted + summary.updated + summary.reconfirmed == 0
+            {
+                tx.execute(
+                    "INSERT OR IGNORE INTO skipped_import_batches(batch_id, skipped_higher_confidence)
+                     VALUES (?1, ?2)",
+                    params![batch_id, summary.skipped_higher_confidence as i64],
+                )?;
+            }
             tx.commit()?;
         }
         Ok(summary)
@@ -2755,7 +3308,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
-        is_placeholder_symbol_name, ImportSymbolsRequest, MapConfidence, MapDb, MapEntityKind,
+        is_placeholder_symbol_name, AddNoteRequest, ImportSymbolsRequest, MapConfidence, MapDb,
+        MapEntityKind, SetNameRequest,
     };
 
     static UNIT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2771,6 +3325,270 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create unit temp dir");
         dir
+    }
+
+    #[test]
+    fn rollback_refuses_interleaved_edits_atomically_and_allows_ordered_undo() {
+        let mut db = MapDb::initialize(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let mut req = SetNameRequest {
+            pe_sha256: "2".repeat(64),
+            build_label: None,
+            image_base: 0,
+            timestamp: 1,
+            size_of_image: 4096,
+            rva: 64,
+            kind: MapEntityKind::Function,
+            name: "First".into(),
+            signature: Some("void()".into()),
+            confidence: MapConfidence::AiGuess,
+            agent_id: "writer".into(),
+            batch_id: "draft".into(),
+            evidence_ref: "review".into(),
+            force: true,
+        };
+        let eid = db.set_name(&req).unwrap().entity_id;
+        req.name = "Second".into();
+        req.signature = Some("int()".into());
+        db.set_name(&req).unwrap();
+        db.set_name(&SetNameRequest {
+            rva: 128,
+            ..req.clone()
+        })
+        .unwrap();
+        db.add_note(&AddNoteRequest {
+            entity_id: Some(eid),
+            pe_sha256: None,
+            build_label: None,
+            image_base: 0,
+            timestamp: 0,
+            size_of_image: 0,
+            rva: None,
+            kind: req.kind,
+            body: "Draft note".into(),
+            confidence: req.confidence,
+            agent_id: req.agent_id.clone(),
+            batch_id: req.batch_id.clone(),
+            evidence_ref: req.evidence_ref.clone(),
+        })
+        .unwrap();
+        req.batch_id = "review".into();
+        req.name = "Verified".into();
+        req.signature = None;
+        req.confidence = MapConfidence::Confirmed;
+        db.set_name(&req).unwrap();
+        // A separate target in a third batch must survive both rollbacks.
+        db.set_name(&SetNameRequest {
+            rva: 192,
+            batch_id: "separate".into(),
+            ..req.clone()
+        })
+        .unwrap();
+
+        let verified = db.show_entity(eid).unwrap();
+        let before = db.change_watermark().unwrap();
+        let error = db.rollback_batch("draft", "undo").unwrap_err();
+        assert!(error.to_string().contains("rollback conflict"));
+        assert_eq!(db.change_watermark().unwrap(), before);
+        assert_eq!(db.show_entity(eid).unwrap(), verified);
+        let other = db.show_by_anchor(&req.pe_sha256, 128).unwrap();
+        assert_eq!(other.status.as_deref(), Some("active"));
+
+        db.rollback_batch("review", "undo").unwrap();
+        let restored = db.show_entity(eid).unwrap();
+        assert_eq!(restored.signature.as_deref(), Some("int()"));
+        assert_eq!(restored.notes.len(), 1);
+        assert_eq!(restored.anchors[0].confidence, MapConfidence::AiGuess);
+        let undone = db.rollback_batch("draft", "undo").unwrap();
+        assert_eq!(undone.claims_reverted, 3);
+        assert_eq!(undone.anchors_reverted, 3);
+        assert_eq!(undone.notes_retracted, 1);
+        assert_eq!(
+            db.symbols_for_build(&req.pe_sha256, MapConfidence::AiGuess)
+                .unwrap(),
+            vec![(192, req.name.clone(), MapConfidence::Confirmed)]
+        );
+        // A fresh entity can reuse the same address. Replaying a completed
+        // rollback must neither delete it nor append history.
+        req.batch_id = "fresh".into();
+        db.set_name(&req).unwrap();
+        let before = db.change_watermark().unwrap();
+        let again = db.rollback_batch("draft", "undo").unwrap();
+        assert_eq!(again.claims_reverted, 0);
+        assert_eq!(again.anchors_reverted, 0);
+        assert_eq!(again.notes_retracted, 0);
+        assert_eq!(db.change_watermark().unwrap(), before);
+        assert!(db.show_by_anchor(&req.pe_sha256, req.rva).is_ok());
+    }
+
+    #[test]
+    fn rollback_protects_note_anchors_and_detects_identical_later_claims() {
+        let mut db = MapDb::initialize(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let note = AddNoteRequest {
+            entity_id: None,
+            pe_sha256: Some("3".repeat(64)),
+            build_label: None,
+            image_base: 0,
+            timestamp: 1,
+            size_of_image: 4096,
+            rva: Some(64),
+            kind: MapEntityKind::Function,
+            body: "Original note".into(),
+            confidence: MapConfidence::AiGuess,
+            agent_id: "writer".into(),
+            batch_id: "origin".into(),
+            evidence_ref: "review".into(),
+        };
+        let eid = db.add_note(&note).unwrap().entity_id;
+        db.add_note(&AddNoteRequest {
+            batch_id: "later-note".into(),
+            ..note.clone()
+        })
+        .unwrap();
+        assert!(db.rollback_batch("origin", "undo").is_err());
+        assert_eq!(db.show_entity(eid).unwrap().notes.len(), 2);
+        db.rollback_batch("later-note", "undo").unwrap();
+
+        // A same-tier claim now records its dependency on the note anchor.
+        let mut req = ImportSymbolsRequest {
+            pe_sha256: note.pe_sha256.unwrap(),
+            build_label: None,
+            image_base: 0,
+            timestamp: 1,
+            size_of_image: 4096,
+            kind: note.kind,
+            confidence: note.confidence,
+            agent_id: note.agent_id,
+            batch_id: "one".into(),
+            evidence_ref: note.evidence_ref,
+            force: true,
+            dry_run: false,
+        };
+        for (batch, name) in [("one", "Original"), ("two", "Other"), ("three", "Original")] {
+            req.batch_id = batch.into();
+            db.import_symbols(&req, &[(64, name.into())]).unwrap();
+        }
+        let before = db.show_entity(eid).unwrap();
+        assert_eq!(before.name.as_deref(), Some("Original"));
+        assert!(db.rollback_batch("one", "undo").is_err());
+        assert!(db.rollback_batch("origin", "undo").is_err());
+        assert_eq!(db.show_entity(eid).unwrap(), before);
+        for batch in ["three", "two", "one", "origin"] {
+            db.rollback_batch(batch, "undo").unwrap();
+        }
+        assert!(db.show_by_anchor(&req.pe_sha256, 64).is_err());
+    }
+
+    #[test]
+    fn rollback_preserves_cross_build_anchor_and_its_claim() {
+        use reloc::{FunctionMatch, MatchWave, RelocReport, RelocStatus};
+
+        let mut db = MapDb::initialize(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+        let mut name = SetNameRequest {
+            pe_sha256: "4".repeat(64),
+            build_label: None,
+            image_base: 0,
+            timestamp: 1,
+            size_of_image: 4096,
+            rva: 64,
+            kind: MapEntityKind::Function,
+            name: "Verified".into(),
+            signature: None,
+            confidence: MapConfidence::Confirmed,
+            agent_id: "writer".into(),
+            batch_id: "initial".into(),
+            evidence_ref: "review".into(),
+            force: false,
+        };
+        let eid = db.set_name(&name).unwrap().entity_id;
+        name.name = "Renamed".into();
+        name.batch_id = "rename".into();
+        name.force = true;
+        db.set_name(&name).unwrap();
+        name.signature = Some("int()".into());
+        name.batch_id = "signature".into();
+        db.set_name(&name).unwrap();
+        name.force = false;
+        let req = super::CarryOverRequest {
+            old_pe_sha256: name.pe_sha256.clone(),
+            new_pe_sha256: "5".repeat(64),
+            new_label: "second".into(),
+            new_image_base: 0,
+            new_timestamp: 2,
+            new_size_of_image: 4096,
+            min_score: 0.9,
+            include_ai_guess: false,
+            agent_id: "carry".into(),
+            batch_id: "carry".into(),
+        };
+        let wave = MatchWave::ExactAnchor;
+        let report = RelocReport {
+            old_image_base: 0,
+            new_image_base: 0,
+            use_export_names: false,
+            matches: vec![FunctionMatch {
+                old_rva: name.rva,
+                new_rva: Some(name.rva),
+                status: RelocStatus::Matched {
+                    new_rva: name.rva,
+                    wave,
+                    anchor: None,
+                },
+                wave: Some(wave),
+                confidence: 1.0,
+                old_size_bytes: 16,
+                new_size_bytes: Some(16),
+                code_changed: false,
+                evidence: vec![],
+            }],
+            vtable_diffs: vec![],
+            unmatched_new_functions: vec![],
+            summary: Default::default(),
+        };
+        let carried = db.apply_reloc_carry_over(&req, &report).unwrap();
+        assert_eq!(carried.carried_over, 1);
+        name.pe_sha256 = req.new_pe_sha256;
+        name.batch_id = "verify-signature".into();
+        // Same global claim. The second build alone gains a confirmed anchor.
+        assert_eq!(db.set_name(&name).unwrap().action, "unchanged");
+        let before = db.show_entity(eid).unwrap();
+        let err = db.rollback_batch("signature", "undo").unwrap_err();
+        assert!(err.to_string().contains("confirmed anchor"));
+        assert_eq!(db.show_entity(eid).unwrap(), before);
+        db.rollback_batch("verify-signature", "undo").unwrap();
+        db.rollback_batch("signature", "undo").unwrap();
+
+        name.signature = None;
+        name.batch_id = "verify-anchor".into();
+        assert_eq!(db.set_name(&name).unwrap().action, "unchanged");
+        // A confirmation preceding a rename must not block undoing that rename.
+        db.set_name(&SetNameRequest {
+            pe_sha256: req.old_pe_sha256,
+            name: "Temporary".into(),
+            force: true,
+            batch_id: "temporary".into(),
+            ..name.clone()
+        })
+        .unwrap();
+        db.rollback_batch("temporary", "undo").unwrap();
+        let before = db.show_entity(eid).unwrap();
+        assert_eq!(before.name.as_deref(), Some("Renamed"));
+        // The later verification wrote only anchor history. Restoring an
+        // earlier global name must not silently relabel that confirmed build.
+        let err = db.rollback_batch("rename", "undo").unwrap_err();
+        assert!(err.to_string().contains("confirmed anchor"));
+        assert_eq!(db.show_entity(eid).unwrap(), before);
+        let err = db.rollback_batch("carry", "undo").unwrap_err();
+        assert!(err.to_string().contains("anchor history"));
+        assert_eq!(db.show_entity(eid).unwrap(), before);
+        db.rollback_batch("verify-anchor", "undo").unwrap();
+        db.rollback_batch("rename", "undo").unwrap();
+        assert_eq!(db.show_entity(eid).unwrap().name.as_deref(), Some("Verified"));
+        let before = db.show_entity(eid).unwrap();
+        let err = db.rollback_batch("initial", "undo").unwrap_err();
+        assert!(err.to_string().contains("active carry-over"));
+        assert_eq!(db.show_entity(eid).unwrap(), before);
+        db.rollback_batch("carry", "undo").unwrap();
+        db.rollback_batch("initial", "undo").unwrap();
     }
 
     #[test]

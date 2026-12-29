@@ -3838,12 +3838,10 @@ fn cmd_reloc(
         (&args.carry_over, old_sha256, new_meta_for_map)
     {
         let mut map_db = MapDb::open_or_create(map_path)?;
-        let old_p: String = old_sha.chars().take(12).collect();
-        let new_p: String = new_sha.chars().take(12).collect();
         let batch_id = args
             .batch
             .clone()
-            .unwrap_or_else(|| format!("reloc:{old_p}->{new_p}"));
+            .unwrap_or_else(|| crate::args::fresh_batch("reloc"));
         let agent_id = args
             .agent
             .clone()
@@ -7799,7 +7797,9 @@ fn cmd_map(
                 force: *force,
             })?;
             if global.json {
-                return Ok(CommandOutcome::ok(to_pretty_json(&outcome)?));
+                let mut reply = serde_json::json!(outcome);
+                reply["batch_id"] = serde_json::json!(batch);
+                return Ok(CommandOutcome::ok(to_pretty_json(&reply)?));
             }
             Ok(CommandOutcome::ok(format!(
                 "[{}] entity {} {} -> `{}` ({}) [build={} batch={}]\n",
@@ -7882,6 +7882,7 @@ fn cmd_map(
             write_kv(&mut out, "Total Input", summary.total_input);
             write_kv(&mut out, "Inserted", summary.inserted);
             write_kv(&mut out, "Updated", summary.updated);
+            write_kv(&mut out, "Reconfirmed", summary.reconfirmed);
             write_kv(&mut out, "Unchanged", summary.unchanged);
             write_kv(
                 &mut out,
@@ -8136,11 +8137,26 @@ fn cmd_map(
             }
             Ok(CommandOutcome::ok(out))
         }
-        MapArgs::Rollback { map, batch, agent } => {
-            let mut db = MapDb::open_or_create(map)?;
-            let summary = db.rollback_batch(batch, agent)?;
+        MapArgs::Rollback { map, batch, agent, legacy_replay, confirm_legacy_order } => {
+            if !map.is_file() {
+                return Err(CommandError::Message("rollback requires an existing map".into()));
+            }
+            let mut db = MapDb::open_for_rollback(map)?;
+            let summary = if *confirm_legacy_order {
+                let path = legacy_replay.as_deref().ok_or_else(|| {
+                    CommandError::Message("--confirm-legacy-order requires --legacy-replay".into())
+                })?;
+                db.rollback_with_confirmed_replay(batch, agent, path)?
+            } else {
+                db.rollback_with_replay(batch, agent, legacy_replay.as_deref())?
+            };
             if global.json {
                 return Ok(CommandOutcome::ok(to_pretty_json(&summary)?));
+            }
+            if summary.skipped_import {
+                return Ok(CommandOutcome::ok(format!(
+                    "No edits to undo for batch `{batch}`: import skipped by the confidence guard.\n"
+                )));
             }
             Ok(CommandOutcome::ok(format!(
                 "Rolled back batch `{}`: claims_reverted={}, anchors_reverted={}, notes_retracted={}\n",
@@ -8825,7 +8841,7 @@ fn cmd_rosetta(
         let batch_id = args
             .batch
             .clone()
-            .unwrap_or_else(|| "rosetta-seed".to_string());
+            .unwrap_or_else(|| crate::args::fresh_batch("rosetta-seed"));
         let agent_id = args
             .agent
             .clone()
