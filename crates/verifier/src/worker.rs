@@ -153,10 +153,15 @@ fn load(path: &Path) -> Result<Bundle> {
     Ok(Bundle {origin:c.origin,project:c.project,tools,targets,pin:format!("{:x}",hash.finalize())})
 }
 
-fn self_test(tools:&sandbox::Tools) -> Result<()> {
+fn self_test(tools:&sandbox::Tools, policy:sandbox::Limits) -> Result<()> {
+    let limits = sandbox::Limits {
+        scratch_volume: policy.scratch_volume,
+        scratch_mib: policy.scratch_mib,
+        ..sandbox::Limits::default()
+    };
     let flags = ["/O2".into(),"/GS-".into(),"/MD".into()];
     let probe = "extern \"C\" int plus_one(int x){return x+1;}";
-    let object = match sandbox::probe(tools, &flags, probe, &sandbox::Limits::default()) {
+    let object = match sandbox::probe(tools, &flags, probe, &limits) {
         Ok(sandbox::Compile::Object(bytes)) => bytes,
         Ok(sandbox::Compile::Error(code) | sandbox::Compile::Unexpected(code)) => {
             eprintln!("preflight compiler exit {code:#x}");
@@ -200,7 +205,7 @@ fn outcome(b:&Bundle,j:&Job,settings:&operator::Settings) -> &'static str {
             Ok(Compile::Wall) => return "handback",
             Ok(Compile::Unexpected(code)) => {
                 eprintln!("unexpected compiler exit {code:#x}, repeating preflight");
-                return if self_test(&b.tools).is_ok() {"unsupported"} else {"worker_error"};
+                return if self_test(&b.tools,settings.limits()).is_ok() {"unsupported"} else {"worker_error"};
             }
             Err(_) => return "worker_error",
         };
@@ -225,7 +230,14 @@ pub fn run() -> Result<()> {
     if pin_only {println!("{}",b.pin);return Ok(())}
     if pin!=b.pin {return Err("private target or toolchain pin mismatch")}
     if cmd=="check" {
-        self_test(&b.tools)?;
+        let path=Path::new(path);
+        let limits=if operator::sidecar(path,".settings.json").try_exists()
+            .map_err(|_|"cannot inspect CONFIG.settings.json")? {
+            operator::Settings::load(path)?.limits()
+        } else {
+            sandbox::Limits::default()
+        };
+        self_test(&b.tools,limits)?;
         println!("isolated compiler and comparator self-test passed");
         return Ok(())
     }

@@ -13,6 +13,12 @@ const BAD:&str="invalid or missing CONFIG.settings.json (configure screening or 
 const POLICY_ERROR:&str="cannot store local screening approval";
 static STOP:AtomicBool=AtomicBool::new(false);
 
+// Omission retains the watchdog-only mode. An explicit null is a bad
+// configuration, never permission to fall back to host temporary storage.
+fn drive<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields,default)]
 pub struct Settings {
@@ -24,6 +30,10 @@ pub struct Settings {
     wall_ms:u64,
     memory_mib:usize,
     scratch_mib:usize,
+    #[serde(deserialize_with="drive")]
+    scratch_volume:Option<String>,
+    #[serde(skip)]
+    pinned_volume:Option<sandbox::Volume>,
 }
 
 impl Default for Settings {
@@ -31,7 +41,7 @@ impl Default for Settings {
         let l=sandbox::Limits::default();
         Self {screen_command:vec![],screening_off:false,screen_timeout_ms:120000,
             pause_programs:vec![],cpu_ms:l.cpu_ms,wall_ms:l.wall_ms,
-            memory_mib:l.memory_mib,scratch_mib:l.scratch_mib}
+            memory_mib:l.memory_mib,scratch_mib:l.scratch_mib,scratch_volume:None,pinned_volume:None}
     }
 }
 pub fn sidecar(path:&Path,suffix:&str)->PathBuf{
@@ -45,7 +55,7 @@ impl Settings {
         File::open(sidecar(path,".settings.json")).map_err(|_|BAD)?
             .take(65537).read_to_end(&mut data).map_err(|_|BAD)?;
         if data.len()>65536{return Err(BAD)}
-        let s:Self=serde_json::from_slice(&data).map_err(|_|BAD)?;
+        let mut s:Self=serde_json::from_slice(&data).map_err(|_|BAD)?;
         if s.screen_command.is_empty()!=s.screening_off ||
             s.screen_command.first().is_some_and(|p| !Path::new(p).is_absolute() ||
                 !p.to_ascii_lowercase().ends_with(".exe") || p.starts_with(r"\\") || !Path::new(p).is_file()) ||
@@ -55,10 +65,13 @@ impl Settings {
             !(8..=8192).contains(&s.memory_mib) || !(1..=4096).contains(&s.scratch_mib) ||
             s.pause_programs.iter().any(|p| p.is_empty() || p.trim()!=p || p.contains(['/', '\\','\0',':']) ||
                 !p.to_ascii_lowercase().ends_with(".exe")) {return Err(BAD)}
+        s.pinned_volume = s.scratch_volume.as_deref()
+            .map(|v| sandbox::bounded_volume(v, s.scratch_mib)).transpose()
+            .map_err(|_|"invalid or unavailable scratch_volume in CONFIG.settings.json")?;
         Ok(s)
     }
     pub fn limits(&self)->sandbox::Limits {
-        sandbox::Limits{cpu_ms:self.cpu_ms,wall_ms:self.wall_ms,memory_mib:self.memory_mib,scratch_mib:self.scratch_mib}
+        sandbox::Limits{cpu_ms:self.cpu_ms,wall_ms:self.wall_ms,memory_mib:self.memory_mib,scratch_mib:self.scratch_mib,scratch_volume:self.pinned_volume}
     }
 
     pub fn busy(&self)->bool {
@@ -129,6 +142,13 @@ pub fn verdict(output:&[u8],hash:&str)->Option<&'static str>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scratch_policy_rejects_null_and_preserves_omission() {
+        assert!(serde_json::from_str::<Settings>(r#"{"scratch_volume":null}"#).is_err());
+        assert!(serde_json::from_str::<Settings>("{}").unwrap().scratch_volume.is_none());
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"scratch_volume":"X:"}"#)
+            .unwrap().scratch_volume.as_deref(),Some("X:"));
+    }
     #[test]
     fn screen_result_is_exactly_one_bound_line(){
         assert_eq!(verdict(b"pass abc\r\n","abc"),Some("pass"));

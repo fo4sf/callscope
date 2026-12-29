@@ -19,6 +19,10 @@ use windows_sys::Win32::{
     },
 };
 
+#[path = "scratch.rs"]
+mod scratch;
+pub use scratch::{bounded_volume, Volume};
+
 pub type Tools = Vec<(&'static str,Vec<u8>)>;
 type Result<T> = io::Result<T>;
 
@@ -28,11 +32,12 @@ pub struct Limits {
     pub wall_ms: u64,
     pub memory_mib: usize,
     pub scratch_mib: usize,
+    pub scratch_volume: Option<Volume>,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { cpu_ms: 15_000, wall_ms: 90_000, memory_mib: 512, scratch_mib: 64 }
+        Self { cpu_ms: 15_000, wall_ms: 90_000, memory_mib: 512, scratch_mib: 64, scratch_volume: None }
     }
 }
 
@@ -129,6 +134,7 @@ fn owner_sid()->Result<String>{
 }
 const COMPILER: &str = "CallScope.Verifier.";
 const SCREEN: &str = "CallScope.Screen.";
+const BOUNDED: &str = "CallScope.Scratch.";
 
 // The marker outlives a hard kill. Its exclusive handle prevents another
 // checker starting up at the same time from removing a live job.
@@ -140,10 +146,13 @@ struct Owner {
 
 impl Owner {
     fn claim(prefix: &str) -> Result<Self> {
+        Self::claim_at(prefix, &std::env::temp_dir())
+    }
+    fn claim_at(prefix: &str, dir: &Path) -> Result<Self> {
         let mut random=[0u8;16];
         getrandom::fill(&mut random).map_err(|_|io::Error::other("random unavailable"))?;
         let name=format!("{prefix}{:032x}",u128::from_le_bytes(random));
-        let marker=std::env::temp_dir().join(format!("{name}.owner"));
+        let marker=dir.join(format!("{name}.owner"));
         let mut lock=fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&marker)?;
         lock.write_all(format!("v1\n{}\n{name}", owner_sid()?).as_bytes())?;
         lock.sync_data()?;
@@ -159,14 +168,39 @@ impl Owner {
 }
 
 pub fn cleanup_abandoned()->Result<usize>{
+    cleanup_in(&std::env::temp_dir(), false)
+}
+
+impl Limits {
+    fn scratch_root(&self) -> Result<Option<PathBuf>> {
+        self.scratch_volume.map(|v| v.root(self.scratch_mib)).transpose()
+    }
+
+    pub fn check_scratch(&self) -> Result<()> {
+        self.scratch_root().map(|_| ())
+    }
+
+    pub fn cleanup_bounded(&self) -> Result<()> {
+        if let Some(root) = self.scratch_root()? {
+            cleanup_in(&root, true)?;
+        }
+        Ok(())
+    }
+}
+
+fn cleanup_in(temp: &Path, bounded: bool) -> Result<usize> {
     let mut count=0;
-    let temp=std::env::temp_dir();
     let sid=owner_sid()?;
-    for item in fs::read_dir(&temp)? {
+    for item in fs::read_dir(temp)? {
         let item=item?;
         let file=item.file_name();
         let Some(name)=file.to_str().and_then(|s|s.strip_suffix(".owner")) else {continue};
-        let Some(suffix)=name.strip_prefix(COMPILER).or_else(||name.strip_prefix(SCREEN)) else {continue};
+        let suffix = if bounded {
+            name.strip_prefix(BOUNDED)
+        } else {
+            name.strip_prefix(COMPILER).or_else(||name.strip_prefix(SCREEN))
+        };
+        let Some(suffix) = suffix else {continue};
         if suffix.len()!=32 || !suffix.bytes().all(|b|b.is_ascii_digit() || matches!(b,b'a'..=b'f')) {continue}
         let marker=item.path();
         let lock=match fs::OpenOptions::new().read(true).share_mode(0)
@@ -620,13 +654,22 @@ fn read_object(work:&Path)->Result<Compile> {
 }
 
 fn compile_inner(tools:&Tools,flags:&[String],source:&str,limits:&Limits,diagnose:bool)->Result<Compile>{
+    let bounded = stage("bounded scratch validation", limits.scratch_root())?;
     let owner=stage("compiler workspace", Owner::claim(COMPILER))?;
     let mut sid=Sid::new(&owner.name)?;
     let root=std::env::temp_dir().join(&owner.name);
     stage("tool directory ACL",sid.directory(&root,false))?;
     let mut guard=Scratch(root.clone());
-    let work=root.join("work");
+    // Keep the read-only tools outside the compiler's allocation budget.
+    // The owned marker and writable directory share the pinned volume.
+    let external = stage("bounded scratch claim", bounded.as_deref()
+        .map(|dir| Owner::claim_at(BOUNDED, dir)).transpose())?;
+    let work = match &external {
+        Some(o) => o.marker.with_extension(""),
+        None => root.join("work"),
+    };
     stage("work directory ACL",sid.directory(&work,true))?;
+    let mut work_guard = external.as_ref().map(|_| Scratch(work.clone()));
     stage("resource directory",fs::create_dir(root.join("1033")))?;
     for (name,data) in tools {stage("compiler staging",fs::write(root.join(name),data))?;}
     stage("source staging",fs::write(work.join("candidate.cpp"),source))?;
@@ -644,6 +687,10 @@ fn compile_inner(tools:&Tools,flags:&[String],source:&str,limits:&Limits,diagnos
         Exit::Wall => Compile::Wall,
     };
     // Surface cleanup failures on the normal path. Drop also covers early exits.
+    if let (Some(mut dir), Some(marker)) = (work_guard.take(), external) {
+        stage("bounded scratch cleanup", dir.cleanup())?;
+        stage("bounded scratch marker cleanup", marker.finish())?;
+    }
     stage("scratch cleanup",guard.cleanup())?;
     sid.cleanup()?;
     stage("workspace marker cleanup",owner.finish())?;

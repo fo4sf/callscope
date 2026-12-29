@@ -102,12 +102,14 @@ impl Checker<'_>{
                 continue
             }
             if !checked {
-                self_test(&self.bundle.tools)?;
+                self_test(&self.bundle.tools,self.settings.limits())?;
                 checked=true;
                 continue
             }
             if cmd=="run" && !skip.is_empty() && Instant::now()>=retry_at {skip.clear()}
             let result=(||->Result<_>{
+                self.settings.limits().check_scratch()
+                    .map_err(|_|"bounded scratch volume changed or unavailable")?;
                 let response=self.poll(&skip)?;
                 let Some(j)=response.job else{return Ok((0,if response.leased>0 {"leased"}else{"idle"}))};
                 self.process(&j).map(|out|(j.token,out))
@@ -170,6 +172,8 @@ pub(super) fn start(b:&Bundle,cmd:&str,path:&Path,extra:&[String])->Result<()>{
     }
     let settings=Settings::load(path)?;
     let _lock=operator::start(path)?;
+    settings.limits().cleanup_bounded()
+        .map_err(|_|"could not reclaim abandoned bounded scratch")?;
     let checker=Checker{bundle:b,key,config:path,settings};
     let mut counts=BTreeMap::new();
     let result=checker.work(cmd,&mut counts);

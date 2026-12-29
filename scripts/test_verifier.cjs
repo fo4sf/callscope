@@ -59,7 +59,13 @@ test("private worker compiles and replays matches, gates review and keeps receip
   write(config);
   assert.match(run("check","config.json",pin),/self-test passed/);
   assert.throws(()=>run("once","config.json",pin),/settings/);
-  writeFileSync(join(cwd,"config.json.settings.json"),JSON.stringify({screening_off:true}));
+  const policy = join(cwd,"config.json.settings.json");
+  for (const scratch_volume of [null,"","invalid:", "X:/dir"]) {
+    writeFileSync(policy,JSON.stringify({screening_off:true,scratch_volume}));
+    for (const op of ["check","once"]) assert.throws(()=>run(op,"config.json",pin),/settings/);
+    assert.equal(run("pin","config.json"),pin);
+  }
+  writeFileSync(policy,JSON.stringify({screening_off:true}));
   assert.equal(run("pin","config.json"),pin);
   assert.equal(run("once","config.json",pin),"idle");
   await api("import",admin,{functions:[...functions,{id:"unknown",bytes:4}].map(({id,bytes})=>({id,bytes}))});

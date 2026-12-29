@@ -123,6 +123,29 @@ jobs:
           python3 -I -B scripts/test_release_archive_cases.py
           python3 -I -B scripts/package_release.py --cli target/release/callscope --worker target/worker-build/callscope-decomp --sleigh target/worker-build/sleigh --fixture fixtures/build/fixture_v1.dll
 
+  scratch-windows:
+    name: Bounded compiler workspace (disposable Windows)
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env:
+      RUSTFLAGS: "-C target-feature=+crt-static"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.101.0
+      - name: Prepare synthetic compiler test
+        run: cargo test --locked -p callscope-verifier --test sandbox_windows --no-run
+      - name: Require disk-full on a single oversized write
+        shell: pwsh
+        run: |
+          $env:RUNNER_ENVIRONMENT = '${{ runner.environment }}'
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $version = (Get-Content "$vs\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt" -Raw).Trim()
+          $env:CALLSCOPE_MSVC_BIN = "$vs\VC\Tools\MSVC\$version\bin\Hostx64\x64"
+          ./scripts/test_scratch_volume.ps1
+
   verify-windows:
     needs: fixtures
     name: Build, unit tests, clippy & scripts (Windows)

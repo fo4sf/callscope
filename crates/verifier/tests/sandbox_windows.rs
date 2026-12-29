@@ -1,5 +1,6 @@
 //! A test binary doubles as the *benign* substitute compiler. Its fixture
-//! instructions are generated below. No candidate C++ is compiled or run.
+//! instructions are generated below. The opt-in volume test also compiles
+//! the checker's built-in known answer. No candidate code runs.
 #[cfg(windows)]
 #[allow(dead_code)]
 #[path = "../src/sandbox.rs"]
@@ -10,14 +11,24 @@ fn main() {}
 
 #[cfg(windows)]
 fn main() -> std::io::Result<()> {
-    match std::env::args().nth(1).as_deref() {
+    // This target runs without libtest. Keep the volume test ignored unless
+    // explicitly selected, independent of the order of Cargo's test flags.
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "bounded_volume_ci") {
+        for required in ["--ignored", "--exact", "--nocapture"] {
+            assert!(args.iter().any(|arg| arg == required), "bounded_volume_ci requires {required}");
+        }
+        return proof::bounded_volume_ci();
+    }
+    if args.iter().any(|arg| arg == "--ignored") { return Ok(()); }
+    match args.first().map(String::as_str) {
         Some("/nologo") => proof::fixture(),
         Some("--child") => Ok(()),
         Some("--screen") => proof::screen_fixture(),
         Some("--long-child") => proof::long_child(),
         Some("--abandoned") => proof::abandoned(),
         Some("--reap") => {
-            assert_eq!(sandbox::cleanup_abandoned()?,std::env::args().nth(2).unwrap().parse().unwrap());
+            assert_eq!(sandbox::cleanup_abandoned()?,std::env::args().nth(2).unwrap().parse::<usize>().unwrap());
             Ok(())
         }
         _ => proof::exercise(),
@@ -83,6 +94,7 @@ mod proof {
     pub fn fixture() -> io::Result<()> {
         let request = fs::read_to_string("candidate.cpp")?;
         let (op, arg) = request.split_once('\n').expect("controlled test case");
+        if op == "volume-once" { return one_shot_write(arg); }
         let code = match attempt(op,arg) {
             Ok(()) => 0,
             Err(error) if error.kind()==io::ErrorKind::TimedOut => -2,
@@ -182,6 +194,129 @@ mod proof {
             println!("{label} outside=success inside={reason} blocked={blocked}");
             Ok(blocked)
         }
+    }
+
+    // Only an actual failed write may report this exit code. Setup errors,
+    // partial writes and a watchdog kill must all fail the CI proof.
+    const DISK_FULL: i32 = 112;
+    const SINGLE_WRITE: usize = 65 << 20;
+
+    fn require_hosted_windows() {
+        for (var, expected) in [
+            ("GITHUB_ACTIONS", "true"),
+            ("RUNNER_ENVIRONMENT", "github-hosted"),
+            ("RUNNER_OS", "Windows"),
+        ] {
+            assert_eq!(env::var(var).as_deref(), Ok(expected), "hosted Windows CI only");
+        }
+    }
+
+    fn one_shot_write(mode: &str) -> io::Result<()> {
+        let inside = match mode {
+            "inside" => true,
+            "outside" => { require_hosted_windows(); false }
+            _ => panic!("unknown one-shot fixture"),
+        };
+        let work = env::current_dir()?;
+        let bounded = work.ancestors().any(|p| p.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("CallScopeScratch")));
+        assert_eq!(bounded, inside, "unexpected fixture directory");
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open("one-shot.dat")?;
+        let bytes = vec![0x5au8; SINGLE_WRITE];
+        match file.write(&bytes) {
+            Err(e) if inside && e.raw_os_error() == Some(DISK_FULL) => {
+                drop(file);
+                std::process::exit(DISK_FULL);
+            }
+            Err(e) => Err(e),
+            Ok(n) if n == bytes.len() => file.sync_all(),
+            Ok(_) => Err(io::Error::other("partial single write")),
+        }
+    }
+
+    // Go through the real manifest, sidecar, pinned compiler and known-answer
+    // object comparison, without a Hub, network credentials or a second tool list.
+    fn ci_preflight(drive: &str) -> io::Result<()> {
+        let bin = PathBuf::from(env::var_os("CALLSCOPE_MSVC_BIN").expect("MSVC tools required"));
+        assert!(bin.is_absolute());
+        let folder = Folder::new(&env::temp_dir())?;
+        let cli = || {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_callscope-verifier"));
+            c.current_dir(&folder.0);
+            c
+        };
+        fs::write(folder.0.join("placeholder"), [0])?;
+        let manifest = serde_json::json!({
+            "origin":"https://board.example", "project":"demo",
+            "compiler_dir":bin, "reference_file":"placeholder",
+            "functions":[{"id":"test","bytes":1,"offset":0,"address":0,"symbol":"demo","flags":["/O2"]}]
+        });
+        fs::write(folder.0.join("ci.json"), manifest.to_string())?;
+        let pin = cli().args(["pin","ci.json"]).output()?;
+        assert!(pin.status.success(), "synthetic manifest pin failed");
+        let pin = std::str::from_utf8(&pin.stdout).unwrap().trim();
+        assert_eq!(pin.len(),64);
+        for mib in [2,64] {
+            let policy = serde_json::json!({"screening_off":true,"scratch_volume":drive,"scratch_mib":mib});
+            fs::write(folder.0.join("ci.json.settings.json"),policy.to_string())?;
+            let out = cli().args(["check","ci.json",pin]).output()?;
+            let err = String::from_utf8_lossy(&out.stderr);
+            if mib == 2 {
+                assert!(!out.status.success() && err.contains("scratch_volume"), "wanted capacity refusal, got {err}");
+            } else {
+                assert!(out.status.success(), "ordinary compiler preflight failed: {err}");
+                assert!(String::from_utf8_lossy(&out.stdout).contains("self-test passed"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn bounded_volume_ci() -> io::Result<()> {
+        require_hosted_windows();
+        let drive = env::var("CALLSCOPE_TEST_VOLUME").expect("disposable scratch volume required");
+        assert!(drive.len() == 2 && drive.as_bytes()[0].is_ascii_alphabetic() && drive.ends_with(':'));
+        assert!(sandbox::bounded_volume(&drive, 2).is_err(), "2 MiB budget must refuse this volume");
+        let limits = Limits {
+            scratch_mib: 64,
+            scratch_volume: Some(sandbox::bounded_volume(&drive, 64)?),
+            ..Limits::default()
+        };
+        let root = PathBuf::from(format!(r"{drive}\CallScopeScratch"));
+        let empty = || -> io::Result<()> {
+            assert!(fs::read_dir(&root)?.next().is_none(), "scratch volume not clean");
+            Ok(())
+        };
+        empty()?;
+        ci_preflight(&drive)?;
+        empty()?;
+        println!("bounded_volume_ci rejected 2 MiB and compiled x64 COFF at 64 MiB");
+
+        // Same test image and single write, once on normal temporary storage
+        // and once through the actual AppContainer compiler launch path.
+        let program = env::current_exe()?;
+        {
+            let control = Folder::new(&env::temp_dir())?;
+            fs::write(control.0.join("candidate.cpp"), "volume-once\noutside")?;
+            let status = Command::new(&program).arg("/nologo").current_dir(&control.0)
+                .creation_flags(CREATE_NO_WINDOW).status()?;
+            assert!(status.success(), "positive control failed");
+            let path = control.0.join("one-shot.dat");
+            assert_eq!(fs::metadata(&path)?.len(), SINGLE_WRITE as u64);
+            fs::remove_file(path)?;
+        }
+        let tools = vec![("cl.exe", fs::read(program)?)];
+        let result = sandbox::compile(&tools, &[], "volume-once\ninside", &limits)?;
+        empty()?;
+        match result {
+            Compile::Unexpected(n) if n == DISK_FULL as u32 => (),
+            Compile::Unsupported => panic!("watchdog or resource limit masked filesystem result"),
+            Compile::Error(n) | Compile::Unexpected(n) => panic!("unexpected fixture exit {n}"),
+            Compile::Wall => panic!("unexpected wall limit"),
+            Compile::Object(_) => panic!("oversized write unexpectedly succeeded"),
+        }
+        println!("bounded_volume_ci 65 MiB single write outside=success inside=OS 112 cleanup=empty");
+        println!("bounded_volume_ci OK");
+        Ok(())
     }
 
     pub fn long_child()->io::Result<()> {
