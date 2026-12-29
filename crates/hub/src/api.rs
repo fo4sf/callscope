@@ -216,6 +216,8 @@ async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Byt
             }
             if review {row["independent"]=json!(allowed);}
         }
+        let (held,limit)=quota::claims(&db,&viewer.id,now).map_err(|_|DATABASE)?;
+        value["claims"]=json!({"held":held,"limit":limit});
         value["account"]=profile;
         value["returns"]=store::returns(&db,&viewer.id,review,None)?;
         value["project"] = json!(state.project);
@@ -279,6 +281,9 @@ async fn change(State(state):State<Shared>, Path(op):Path<String>, request:Reque
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NextTask { #[serde(default)] another: bool }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DevicePoll { flow:String, visible:bool }
@@ -382,8 +387,7 @@ fn apply(db:&mut Connection, me:db::Member, now:i64, lease:i64, op:&str, body:&[
             return Ok(Json(json!({"added":added})));
         }
         "next" => {
-            parse::<Empty>(body)?;
-            Action::Next
+            if parse::<NextTask>(body)?.another {Action::Another} else {Action::Next}
         }
         "claim" => {
             id = parse::<Id>(body)?;

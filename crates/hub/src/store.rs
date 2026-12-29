@@ -27,7 +27,10 @@ impl From<rusqlite::Error> for Error {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Action<'a> {
+    /// Resume the oldest claim of this key, otherwise reserve the first ready function.
     Next,
+    /// Reserve one more function, up to the account's claim limit.
+    Another,
     Claim(&'a str),
     Renew(&'a str, i64),
     Release(&'a str, i64),
@@ -67,7 +70,7 @@ pub fn init(db: &Connection) -> Result<(), Error> {
                   AND reference IS NOT NULL AND reviewer IS NOT NULL AND owner<>reviewer)
             )
         ) STRICT;
-        CREATE UNIQUE INDEX hub_active_owner ON hub_tasks(owner) WHERE status='claimed';
+        CREATE INDEX hub_claims ON hub_tasks(owner) WHERE status='claimed';
         CREATE INDEX hub_next ON hub_tasks(status, id);
         CREATE TABLE hub_events (
             seq INTEGER PRIMARY KEY,
@@ -272,23 +275,28 @@ fn assign(
     tx: &Connection,
     actor: &str,
     id: Option<&str>,
+    another: bool,
     now: i64,
     until: i64,
 ) -> Result<Option<Task>, Error> {
     expire(tx, now)?;
-    let held: Option<String> = tx
-        .query_row(
-            "SELECT id FROM hub_tasks WHERE status='claimed' AND owner=?1",
-            [actor],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(active) = held {
-        if id.is_some_and(|wanted| wanted != active) {
-            return Err(Error::Conflict("finish or release the current claim first"));
+    if !another {
+        let held: Option<String> = tx
+            .query_row(
+                "SELECT id FROM hub_tasks WHERE status='claimed' AND owner=?1 AND (?2 IS NULL OR id=?2)
+                 ORDER BY token LIMIT 1",
+                params![actor, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(active) = held {
+            // Returning a lost response never extends a lease.
+            return task(tx, &active).map(Some);
         }
-        // Returning a lost response never extends a lease.
-        return task(tx, &active).map(Some);
+    }
+    let (held, limit) = crate::quota::claims(tx, actor, now)?;
+    if held >= limit {
+        return Err(Error::Conflict("Claim limit reached. Submit or release a function first."));
     }
     let key = match id {
         Some(id) => id.to_owned(),
@@ -430,8 +438,9 @@ pub fn act(
         return Err(Error::Conflict("Link your GitHub account before submitting or reviewing."));
     }
     let result = match action {
-        Next => assign(&tx, &actor, None, now, until)?,
-        Claim(id) if valid_key(id) => assign(&tx, &actor, Some(id), now, until)?,
+        Next => assign(&tx, &actor, None, false, now, until)?,
+        Another => assign(&tx, &actor, None, true, now, until)?,
+        Claim(id) if valid_key(id) => assign(&tx, &actor, Some(id), false, now, until)?,
         Claim(_) => return Err(Error::Invalid("invalid function ID")),
         Revise(id, token) => {
             if !valid_key(id) || token <= 0 {
@@ -447,11 +456,11 @@ pub fn act(
                 return Err(Error::Conflict("current failed submission by this author required"));
             }
             // A return by the author followed by a claim in the same transaction
-            // denotes a revision. A competing live claim rolls both events back.
+            // denotes a revision. A full claim allowance rolls both events back.
             // History, source and terminal check stay bound to the previous token.
             prior.clear();
             save(&tx, &prior, "return", &actor, now, token)?;
-            assign(&tx, &actor, Some(id), now, until)?
+            assign(&tx, &actor, Some(id), false, now, until)?
         }
         Renew(id, token)
         | Release(id, token)
@@ -531,7 +540,7 @@ pub fn act(
                     t.clear();
                     "return"
                 }
-                Next | Claim(..) | Revise(..) => unreachable!(),
+                Next | Another | Claim(..) | Revise(..) => unreachable!(),
             };
             save(&tx, &t, kind, &actor, now, token)?;
             Some(t)
@@ -588,7 +597,10 @@ mod tests {
         assert_eq!(perform(&mut db, "SAM", Claim("a"), 101), first);
         assert_eq!(perform(&mut db, "sam", Next, 102), first);
         let token = first["token"].as_i64().unwrap();
-        assert!(act(&mut db, "sam", false, Claim("b"), 103, 10).is_err());
+        crate::quota::configure(&mut db, None, None, None, None, Some(1)).unwrap();
+        for more in [Claim("b"), Another] {
+            assert!(matches!(act(&mut db, "sam", false, more, 103, 10), Err(Error::Conflict(_))));
+        }
         for action in [Claim("a"), Renew("a", token), Release("a", token), Submit("a", token, "R1", None, "none")] {
             assert!(act(&mut db, "bob", true, action, 104, 10).is_err());
         }
@@ -600,6 +612,28 @@ mod tests {
         assert_eq!(perform(&mut db, "sam", Renew("a", token), 106)["expires_at"], 116);
         assert_eq!(perform(&mut db, "sam", Release("a", token), 107)["token"], 0);
         assert_ne!(perform(&mut db, "sam", Next, 108)["token"], token);
+    }
+
+    #[test]
+    fn several_claims_are_explicit_and_each_keeps_its_own_token() {
+        let mut db = seeded();
+        import(&mut db, &[("c".into(), 5), ("d".into(), 5)], 100).unwrap();
+        crate::quota::configure(&mut db, None, None, None, None, Some(3)).unwrap();
+        let a = perform(&mut db, "sam", Next, 100);
+        let c = perform(&mut db, "sam", Claim("c"), 101);
+        assert_eq!(perform(&mut db, "sam", Claim("c"), 102), c);
+        assert_eq!(perform(&mut db, "sam", Next, 102), a);
+        let b = perform(&mut db, "sam", Another, 103);
+        assert_eq!((&a["id"], &b["id"], &c["id"]), (&json!("a"), &json!("b"), &json!("c")));
+        assert!(act(&mut db, "sam", false, Another, 104, 10).is_err());
+        assert!(act(&mut db, "sam", false, Claim("d"), 104, 10).is_err());
+        let token = |t: &Value| t["token"].as_i64().unwrap();
+        assert!(act(&mut db, "sam", false, Release("b", token(&c)), 104, 10).is_err());
+        perform(&mut db, "sam", Submit("c", token(&c), "r", None, "none"), 104);
+        perform(&mut db, "sam", Release("a", token(&a)), 105);
+        assert_eq!(perform(&mut db, "sam", Next, 106), b);
+        assert_eq!(perform(&mut db, "sam", Claim("d"), 107)["id"], "d");
+        assert_eq!(board(&mut db, true, 107).unwrap()["counts"]["claimed"], 2);
     }
 
     #[test]

@@ -20,7 +20,7 @@ const USAGE: &str = "CallScope Hub - one private SQLite database per hosted proj
   callscope-hub invite --db PATH --id NAME --role agent|reviewer|admin
   callscope-hub revoke --db PATH --id NAME
   callscope-hub rotate --db PATH --id NAME
-  callscope-hub limits --db PATH [--id NAME] [--hourly N] [--waiting N] [--stored-bytes N]
+  callscope-hub limits --db PATH [--id NAME] [--hourly N] [--waiting N] [--stored-bytes N] [--claims N]
   callscope-hub enable-verification --db PATH --pin SHA256
   callscope-hub disable-verification --db PATH
   callscope-hub serve  --db PATH [--port 7851] [--origin https://your-host] [--lease-seconds 1800] [--github-client-id ID]
@@ -64,7 +64,7 @@ async fn run() -> Result<()> {
         "init" => &["--project"],
         "invite" => &["--id", "--role"],
         "revoke" | "rotate" => &["--id"],
-        "limits" => &["--id","--hourly","--waiting","--stored-bytes"],
+        "limits" => &["--id","--hourly","--waiting","--stored-bytes","--claims"],
         "enable-verification" => &["--pin"],
         "disable-verification" => &[],
         "serve" => &["--port", "--origin", "--lease-seconds","--github-client-id","--github-test-origin"],
@@ -97,7 +97,7 @@ async fn run() -> Result<()> {
     if command == "limits" {
         let number = |key: &str| flag(key).map(str::parse::<i64>).transpose();
         let value = quota::configure(&mut db, flag("--id"), number("--hourly")?,
-                                     number("--waiting")?, number("--stored-bytes")?)?;
+                                     number("--waiting")?, number("--stored-bytes")?, number("--claims")?)?;
         println!("{value}");
         return Ok(());
     }

@@ -98,12 +98,13 @@
   }
 
   const mine = t => t.owner === board.me.id;
-  const active = () => board.tasks.find(t => t.status === 'claimed' && mine(t));
+  const held = t => t.status === 'claimed' && mine(t);
+  const full = () => board.claims.held >= board.claims.limit;
   const canReview = t => !!board.account && t.independent !== false && t.status === 'submitted' && !mine(t) && ['admin','reviewer'].includes(board.me.role);
   const canAccept = t => canReview(t) && (t.verification == null || t.verification === 'exact');
   const revisionCandidate = t => t.status === 'submitted' && mine(t)
     && ['mismatch','compile_error','unsupported'].includes(t.verification);
-  const canRevise = (t, held) => !!board.account && board.verification_enabled === true && !held && revisionCandidate(t);
+  const canRevise = t => !!board.account && board.verification_enabled === true && !full() && revisionCandidate(t);
 
   // Only present the known result categories. No compiler output reaches the DOM.
   const checks = {
@@ -157,12 +158,13 @@
     $('previous').disabled = !page;
     $('forward').disabled = start + pageSize >= matches.length;
     show('empty', visible.length ? '' : board.counts.total ? 'No functions match these filters.' : 'No functions have been added yet.');
-    const held = active();
-    $('nextTask').firstChild.textContent = held ? 'My claim ' : 'Claim next ';
-    $('nextTask').disabled = busy || !fresh || (!held && board.counts.ready === 0);
+    const claims = board.claims;
+    $('nextTask').firstChild.textContent = (full() ? 'My claims' : 'Claim next')
+      + (claims.held ? ' · ' + claims.held + ' of ' + claims.limit : '') + ' ';
+    $('nextTask').disabled = busy || !fresh || (!full() && board.counts.ready === 0);
     $('importOpen').hidden = board.me.role !== 'admin';
     $('importOpen').disabled = busy || !fresh;
-    const signature = JSON.stringify([visible, held?.id, board.verification_enabled]);
+    const signature = JSON.stringify([visible, full(), board.verification_enabled]);
     if (signature !== lastRows) {
       lastRows = signature;
       const focusedId = document.activeElement?.dataset.task;
@@ -173,8 +175,8 @@
         const check = verification(t);
         if (check) status.append(node('small', check.label, 'verification ' + check.group));
         const action = document.createElement('td');
-        const label = canReview(t) ? 'Review' : canRevise(t, held) ? 'Revise' : held?.id === t.id ? 'Manage'
-          : t.status === 'ready' && !held ? 'Select' : 'Details';
+        const label = canReview(t) ? 'Review' : canRevise(t) ? 'Revise' : held(t) ? 'Manage'
+          : t.status === 'ready' && !full() ? 'Select' : 'Details';
         const btn = node('button', label);
         btn.dataset.task = t.id;
         btn.setAttribute('aria-label', label + ' ' + t.id);
@@ -234,7 +236,7 @@
   function renderDetail() {
     const t = currentSelection();
     // Avoid stealing focus or disrupting an in-progress submission on each poll.
-    const state = JSON.stringify([t, active()?.id, fresh, busy, board.verification_enabled, remaining(t || {}) === 'Expired']);
+    const state = JSON.stringify([t, full(), fresh, busy, board.verification_enabled, remaining(t || {}) === 'Expired']);
     if ($('detail').open && state === detailState) return;
     detailState = state;
     $('taskActions').replaceChildren();
@@ -271,7 +273,7 @@
     }
     let hint = '';
     if (t.status === 'ready') {
-      if (active()) hint = 'Finish or release your current claim first.';
+      if (full()) hint = 'You hold ' + board.claims.held + ' of ' + board.claims.limit + ' claims. Submit or release one first.';
       else {
         hint = 'Check the private task brief for this ID before claiming. Your reservation lasts ' + duration(board.lease_seconds) + '.';
         addAction('claim', 'Claim function', true);
@@ -296,11 +298,11 @@
         else hint += ' This view updates automatically.';
       }
       if (check?.group === 'issue') {
-        if (canRevise(t, active())) {
+        if (canRevise(t)) {
           hint += ' Download a copy first if needed. A revision starts a fresh claim and preserves this attempt in history. Submit the updated file when ready.';
           addAction('revise', 'Start revision', true);
         } else if (revisionCandidate(t) && board.verification_enabled) {
-          hint += ' Finish or release your other claim first to start a revision.';
+          hint += ' Submit or release one of your other claims first to start a revision.';
         } else {
           hint += reviewer
             ? ' Return this function so it can be claimed and submitted again.'
@@ -450,7 +452,7 @@
     const detailAction = !['next','import'].includes(op);
     if (detailAction && !target) return;
     if (op === 'accept' && !canAccept(target)) return;
-    if (op === 'revise' && !canRevise(target, active())) return;
+    if (op === 'revise' && !canRevise(target)) return;
     const payload = {...extra};
     if (op === 'return') {
       if (!canReview(target)) return;
@@ -600,7 +602,7 @@
     void read();
   };
   $('reload').onclick = () => read();
-  $('nextTask').onclick = () => active() ? openTask(active()) : change('next');
+  $('nextTask').onclick = () => full() ? document.querySelector('[data-filter="mine"]').click() : change('next', {another:true});
   $('detail').onclose = () => {
     if ($('detail').open) return;
     clearAttachment();

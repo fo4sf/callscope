@@ -39,7 +39,7 @@ async function setup(role = 'reviewer', id = 'peer') {
     verification:'queued'
   };
   const board = {
-    project:'fixture', me:{role,id}, account:{login:'demo',visible:false}, now:20, lease_seconds:60, tasks:[task], verification_enabled:true,
+    project:'fixture', me:{role,id}, account:{login:'demo',visible:false}, now:20, lease_seconds:60, tasks:[task], verification_enabled:true, claims:{held:0,limit:2},
     counts:{total:1, ready:0, claimed:0, submitted:1, accepted:0, bytes:48, accepted_bytes:0}
   };
   const posts = [];
@@ -152,7 +152,7 @@ test('unrelated agent sees no private verification status or source access', asy
   assert.equal($('list').children.length, 0);
 });
 
-test('revision requires a failed author attempt, no active claim and an enabled verifier', async () => {
+test('revision requires a failed author attempt, room for a claim and an enabled verifier', async () => {
   const {$, open, refresh, board, revise, posts} = await setup('agent', 'author');
   open();
   for (const verification of [null,'queued','running','worker_error','exact','unknown']) {
@@ -168,12 +168,17 @@ test('revision requires a failed author attempt, no active claim and an enabled 
   await stale.onclick();
   board.verification_enabled = true;
   board.tasks.push({id:'other',token:8,owner:'author',status:'claimed',bytes:2,expires_at:70});
+  board.claims.held = 1;
+  await refresh({});
+  assert.ok(revise());
+  board.claims.held = 2;
   await refresh({});
   assert.equal(revise(), undefined);
   assert.match($('taskHint').textContent, /other claim/);
   await stale.onclick();
   assert.deepEqual(posts, []);
   board.tasks.pop();
+  board.claims.held = 0;
   await refresh({verification:'unsupported'});
   assert.ok(revise());
   await refresh({verification:'compile_error'});
@@ -194,6 +199,24 @@ test('another reviewer can return a mismatch but cannot take the author revision
   await refresh({verification:'mismatch'});
   assert.equal(revise(), undefined);
   assert.match($('taskActions').textContent, /Return to queue/);
+});
+
+test('claim next asks for one more function until the account is full, then shows the claims', async () => {
+  const {$, open, refresh, board, posts} = await setup('agent', 'author');
+  Object.assign(board.counts, {ready:1});
+  await refresh({status:'ready', owner:null, token:0, verification:null, source_sha256:null});
+  board.claims.held = 1;
+  await refresh({});
+  assert.match($('nextTask').firstChild.textContent, /Claim next · 1 of 2/);
+  assert.match($('list').textContent, /Select/);
+  await $('nextTask').onclick();
+  assert.deepEqual(posts, [{url:'/work/api/next', body:{another:true}}]);
+  board.claims.held = 2;
+  await refresh({});
+  assert.match($('nextTask').firstChild.textContent, /My claims · 2 of 2/);
+  assert.doesNotMatch($('list').textContent, /Select/);
+  open();
+  assert.match($('taskHint').textContent, /2 of 2 claims/);
 });
 
 async function claimForm(enabled) {
