@@ -14,6 +14,8 @@ pub struct GlobalOpts {
     pub addrlib: Option<PathBuf>,
     /// Clean-room portable annotation map DB (`--map <game>.map.sqlite3`) overlaid onto symbols.
     pub map: Option<PathBuf>,
+    /// Pre-built `callmap.sqlite.v1` analysis cache (`--cache <cache.sqlite3>`) reused after SHA-256 check.
+    pub cache: Option<PathBuf>,
     /// Optional cooperative memory ceiling (`--max-ram auto|8G|4096M|50%|unlimited`; falls back to `CALLSCOPE_MAX_RAM`, then `auto`).
     pub max_ram: Option<MemoryLimitSpec>,
     /// Optional output storage cap (`--max-disk` / `--max-storage unlimited|500M|2G|50%`; falls back to `CALLSCOPE_MAX_DISK` / `CALLSCOPE_MAX_STORAGE`).
@@ -616,6 +618,11 @@ fn try_parse_global_flag(
         "--map" => {
             let val = cur.take_value("--map", inline)?;
             global.map = Some(PathBuf::from(val));
+            Ok(true)
+        }
+        "--cache" => {
+            let val = cur.take_value("--cache", inline)?;
+            global.cache = Some(PathBuf::from(val));
             Ok(true)
         }
         "--max-ram" => {
@@ -3444,6 +3451,7 @@ USAGE:
 GLOBAL OPTIONS:
   --symbols <file>           Load symbol overlay (JSON/JSONL/CSV/TSV/c2builds; repeatable)
   --map <map.sqlite3>        Overlay active names/notes from a callscope.map.v1 SQLite map
+  --cache <cache.sqlite3>    Reuse a callmap.sqlite.v1 cache after verifying PE SHA-256 (skips rebuild)
   --addrlib <versionlib.bin> Load Address Library v1/v2/v5 for id:<N> target resolution
   --max-ram <budget>         Memory target/cap: auto (default), 16G, 4096M, 75%, unlimited
                              (cooperative RSS cap checked during decode batches & stages; exit code 3; CALLSCOPE_MAX_RAM)
@@ -4322,5 +4330,18 @@ mod tests {
         assert!(parse(&["--legacy-replay", "a", "--confirm-legacy-order", "--confirm-legacy-order"]).is_err());
         assert!(parse_args(["map", "history", "--map", "a", "--confirm-legacy-order"]).is_err());
         assert!(format_help(Some("map")).contains("--confirm-legacy-order"));
+    }
+
+    #[test]
+    fn global_cache_flag_parses_before_and_after_subcommand() {
+        for argv in [
+            vec!["--cache", "bin.sqlite3", "info", "a.dll"],
+            vec!["info", "a.dll", "--cache", "bin.sqlite3"],
+            vec!["funcs", "a.dll", "--cache=bin.sqlite3", "--leaf-only"],
+        ] {
+            let CliAction::Run { global, .. } = parse_args(argv).unwrap() else { panic!() };
+            assert_eq!(global.cache, Some(PathBuf::from("bin.sqlite3")));
+        }
+        assert!(format_help(None).contains("--cache <cache.sqlite3>"));
     }
 }

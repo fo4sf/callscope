@@ -1,11 +1,11 @@
 //! Annotated Intel-syntax Win64 disassembly backed by `iced-x86`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
 use graph::{CallEdge, CallGraph, CallKind, DataXref, IndirectCallSite, XrefKind};
-use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, IntelFormatter, Instruction};
-use pe64::{EhKind, Pe64, SymbolTable, UnwindInfo};
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Formatter, IntelFormatter, Instruction, Mnemonic};
+use pe64::{AddrRange, EhKind, Pe64, SymbolTable, UnwindInfo};
 use rtti::{RttiIndex, VcallResolution, VtableSlotRef};
 use serde::{Deserialize, Serialize};
 
@@ -477,6 +477,305 @@ pub fn disassemble_function(
         callers_count: graph.callers(primary_rva).len(),
         callees_count: graph.calls_from(primary_rva).len(),
         vtable_slots,
+        notes: Vec::new(),
+        chunks,
+    })
+}
+
+/// Cached call annotation supplied to [`disassemble_cached_function`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedCallAnnotation {
+    pub target_label: String,
+    pub is_tail: bool,
+    pub via_thunk: bool,
+}
+
+/// Cached indirect call annotation supplied to [`disassemble_cached_function`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedIndirectAnnotation {
+    pub kind: String,
+    pub base_reg: Option<String>,
+    pub slot_offset: Option<u32>,
+    pub is_tail: bool,
+}
+
+/// Single-function inputs loaded from `callmap.sqlite.v1` for [`disassemble_cached_function`].
+#[derive(Debug, Clone)]
+pub struct CachedFuncDisasmInput {
+    pub primary_rva: u32,
+    pub name: String,
+    pub provenance: String,
+    pub size_bytes: u32,
+    pub insn_count: u32,
+    pub has_cold_chunks: bool,
+    pub prolog_size: u8,
+    pub stack_alloc_bytes: u64,
+    pub eh_kind: String,
+    pub callers_count: usize,
+    pub callees_count: usize,
+    pub chunks: Vec<AddrRange>,
+    pub vtable_slots: Vec<String>,
+    pub calls_by_site: HashMap<u32, Vec<CachedCallAnnotation>>,
+    pub indirect_by_site: HashMap<u32, Vec<CachedIndirectAnnotation>>,
+    pub vcalls_by_site: HashMap<u32, String>,
+    pub known_functions: HashSet<u32>,
+    pub vtable_labels: HashMap<u32, String>,
+    pub symbol_labels: HashMap<u32, String>,
+    pub code_labels: HashMap<u32, String>,
+}
+
+/// Collect deduplicated RIP-relative target RVAs referenced by non-NOP instructions in `chunks`.
+pub fn collect_rip_rel_targets(pe: &Pe64, chunks: &[AddrRange]) -> Vec<u32> {
+    let mut seen = BTreeSet::new();
+    for chunk in chunks {
+        let len = chunk.end.saturating_sub(chunk.start) as usize;
+        let Some(bytes) = pe.slice_rva(chunk.start, len) else {
+            continue;
+        };
+        let mut decoder = Decoder::with_ip(64, bytes, pe.rva_to_va(chunk.start), DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        while decoder.can_decode() {
+            decoder.decode_out(&mut insn);
+            if insn.is_ip_rel_memory_operand() && insn.mnemonic() != Mnemonic::Nop {
+                if let Some(tgt_rva) = pe.va_to_rva(insn.ip_rel_memory_address()) {
+                    seen.insert(tgt_rva);
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+/// Disassemble one function using slice-only `Pe64` reads and cached metadata annotations,
+/// matching [`disassemble_function`]'s output shape and comment ordering.
+pub fn disassemble_cached_function(
+    pe: &Pe64,
+    input: &CachedFuncDisasmInput,
+    opts: &DumpOptions,
+) -> Result<DisassembledFunction, DumpError> {
+    if input.chunks.is_empty() {
+        return Err(DumpError::FunctionNotFound(input.primary_rva));
+    }
+    for chunk in &input.chunks {
+        check_target_unpacked(pe, chunk.start, opts.force_packed)?;
+    }
+
+    let primary_rva = input.primary_rva;
+    let va = pe.rva_to_va(primary_rva);
+    let contains_rva = |rva: u32| input.chunks.iter().any(|c| c.start <= rva && rva < c.end);
+
+    let unwind: Option<&UnwindInfo> = pe
+        .func_by_primary(primary_rva)
+        .and_then(|rec| rec.unwind.as_ref());
+    let prolog_size = unwind.map_or(input.prolog_size, |u| u.prolog_size);
+    let stack_alloc_bytes = unwind.map_or(input.stack_alloc_bytes, UnwindInfo::stack_alloc_bytes);
+    let frame_reg = unwind
+        .filter(|u| u.frame_reg != 0)
+        .map(|u| pe64::reg_name(u.frame_reg).to_string());
+    let eh_kind = unwind
+        .map(|u| eh_kind_name(u.eh_kind))
+        .unwrap_or_else(|| input.eh_kind.clone());
+
+    // Pass 1: discover all intra-function branch targets for `loc_<rva>:` labels.
+    let mut labels = BTreeSet::new();
+    for chunk in &input.chunks {
+        let len = chunk.end.saturating_sub(chunk.start) as usize;
+        let Some(bytes) = pe.slice_rva(chunk.start, len) else {
+            continue;
+        };
+        let mut decoder = Decoder::with_ip(64, bytes, pe.rva_to_va(chunk.start), DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        while decoder.can_decode() {
+            decoder.decode_out(&mut insn);
+            if matches!(
+                insn.flow_control(),
+                FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+            ) {
+                if let Some(tgt_rva) = pe.va_to_rva(insn.near_branch_target()) {
+                    if tgt_rva != primary_rva && contains_rva(tgt_rva) {
+                        labels.insert(tgt_rva);
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: format instructions with IntelFormatter + cached semantic comments.
+    let mut formatter = IntelFormatter::new();
+    formatter.options_mut().set_hex_prefix("0x");
+    formatter.options_mut().set_hex_suffix("");
+    formatter.options_mut().set_uppercase_hex(false);
+
+    let mut chunks = Vec::with_capacity(input.chunks.len());
+    let mut emitted_insns = 0usize;
+    let mut truncated = false;
+    let mut text_buf = String::new();
+
+    for (chunk_idx, chunk) in input.chunks.iter().enumerate() {
+        let len = chunk.end.saturating_sub(chunk.start) as usize;
+        let bytes = pe.slice_rva(chunk.start, len).unwrap_or(&[]);
+        let mut decoder = Decoder::with_ip(64, bytes, pe.rva_to_va(chunk.start), DecoderOptions::NONE);
+        let mut insn = Instruction::default();
+        let mut insns = Vec::new();
+
+        while decoder.can_decode() {
+            if let Some(max) = opts.max_insns {
+                if emitted_insns >= max {
+                    truncated = true;
+                    break;
+                }
+            }
+            decoder.decode_out(&mut insn);
+            let insn_va = insn.ip();
+            let insn_rva = pe.va_to_rva(insn_va).unwrap_or(chunk.start);
+            let insn_len = insn.len();
+            let rel_off = insn_rva.saturating_sub(chunk.start) as usize;
+            let raw_bytes = if opts.include_raw_bytes {
+                bytes
+                    .get(rel_off..rel_off.saturating_add(insn_len))
+                    .map(format_bytes_hex)
+            } else {
+                None
+            };
+
+            text_buf.clear();
+            formatter.format(&insn, &mut text_buf);
+
+            let mut comments = Vec::new();
+
+            if let Some(edges) = input.calls_by_site.get(&insn_rva) {
+                for e in edges {
+                    let mut tags = Vec::new();
+                    if e.is_tail {
+                        tags.push("tail");
+                    }
+                    if e.via_thunk {
+                        tags.push("via thunk");
+                    }
+                    if tags.is_empty() {
+                        comments.push(e.target_label.clone());
+                    } else {
+                        comments.push(format!("{} [{}]", e.target_label, tags.join(", ")));
+                    }
+                }
+            }
+
+            if let Some(vc_comment) = input.vcalls_by_site.get(&insn_rva) {
+                comments.push(vc_comment.clone());
+            } else if let Some(ics) = input.indirect_by_site.get(&insn_rva) {
+                for ic in ics {
+                    let tail = if ic.is_tail { " [tail]" } else { "" };
+                    let extra = match (ic.base_reg.as_deref(), ic.slot_offset) {
+                        (Some(reg), Some(off)) => format!(" ({reg}+0x{off:x})"),
+                        (Some(reg), None) => format!(" ({reg})"),
+                        _ => String::new(),
+                    };
+                    comments.push(format!("indirect {}{extra}{tail}", ic.kind));
+                }
+            }
+
+            if insn.is_ip_rel_memory_operand() && insn.mnemonic() != Mnemonic::Nop {
+                if let Some(tgt_rva) = pe.va_to_rva(insn.ip_rel_memory_address()) {
+                    let flow = insn.flow_control();
+                    if matches!(flow, FlowControl::IndirectCall | FlowControl::IndirectBranch) {
+                        if pe.import_at_iat(tgt_rva).is_none() {
+                            if let Some(vt) = input.vtable_labels.get(&tgt_rva) {
+                                comments.push(vt.clone());
+                            } else if let Some(sym) = input.symbol_labels.get(&tgt_rva) {
+                                comments.push(sym.clone());
+                            }
+                        }
+                    } else if !matches!(
+                        flow,
+                        FlowControl::Call
+                            | FlowControl::ConditionalBranch
+                            | FlowControl::UnconditionalBranch
+                    ) {
+                        if let Some(lit) = pe.string_at(tgt_rva) {
+                            comments.push(format!("\"{}\"", escape_preview(&lit.value, 64)));
+                        } else if input.known_functions.contains(&tgt_rva)
+                            || (insn.mnemonic() == Mnemonic::Lea && pe.is_exec_rva(tgt_rva))
+                        {
+                            let lbl = input
+                                .code_labels
+                                .get(&tgt_rva)
+                                .cloned()
+                                .unwrap_or_else(|| format!("sub_{tgt_rva:x}"));
+                            comments.push(format!("&{lbl}"));
+                        } else if let Some(vt) = input.vtable_labels.get(&tgt_rva) {
+                            comments.push(vt.clone());
+                        } else if let Some(sym) = input.symbol_labels.get(&tgt_rva) {
+                            comments.push(sym.clone());
+                        }
+                    }
+                }
+            }
+
+            if matches!(
+                insn.flow_control(),
+                FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch
+            ) {
+                if let Some(tgt_rva) = pe.va_to_rva(insn.near_branch_target()) {
+                    if tgt_rva != primary_rva && contains_rva(tgt_rva) {
+                        comments.push(format!("-> loc_{tgt_rva:x}"));
+                    }
+                }
+            }
+
+            let comment = if comments.is_empty() {
+                None
+            } else {
+                Some(comments.join(" | "))
+            };
+            let label = labels.contains(&insn_rva).then(|| format!("loc_{insn_rva:x}"));
+
+            insns.push(DisassembledInsn {
+                rva: insn_rva,
+                rva_hex: format!("0x{insn_rva:x}"),
+                va: insn_va,
+                va_hex: format!("0x{insn_va:x}"),
+                len: insn_len,
+                raw_bytes,
+                label,
+                text: text_buf.clone(),
+                comment,
+            });
+            emitted_insns += 1;
+        }
+
+        chunks.push(DisassembledChunk {
+            chunk_index: chunk_idx,
+            is_cold: chunk_idx > 0,
+            start_rva: chunk.start,
+            end_rva: chunk.end,
+            start_rva_hex: format!("0x{:x}", chunk.start),
+            end_rva_hex: format!("0x{:x}", chunk.end),
+            insns,
+        });
+        if truncated {
+            break;
+        }
+    }
+
+    Ok(DisassembledFunction {
+        primary_rva,
+        primary_rva_hex: format!("0x{primary_rva:x}"),
+        va,
+        va_hex: format!("0x{va:x}"),
+        name: input.name.clone(),
+        provenance: input.provenance.clone(),
+        size_bytes: input.size_bytes,
+        insn_count: input.insn_count,
+        emitted_insns,
+        truncated,
+        has_cold_chunks: input.has_cold_chunks,
+        prolog_size,
+        stack_alloc_bytes,
+        frame_reg,
+        eh_kind,
+        callers_count: input.callers_count,
+        callees_count: input.callees_count,
+        vtable_slots: input.vtable_slots.clone(),
         notes: Vec::new(),
         chunks,
     })

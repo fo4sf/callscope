@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
 use std::mem::ManuallyDrop;
@@ -23,10 +23,11 @@ use db::{
     SetNameRequest,
 };
 use decomp::{
-    check_target_unpacked, disassemble_function, filter_discovered_functions, locate_worker,
-    render_disasm_text, DecompBatchSummary, DecompError, DecompPool, DecompPoolConfig,
-    DecompStatus, DecompiledFunction, DisassembledFunction, DiscoveredFunctionCandidate,
-    DumpError, DumpOptions,
+    check_target_unpacked, collect_rip_rel_targets, disassemble_cached_function,
+    disassemble_function, filter_discovered_functions, locate_worker, render_disasm_text,
+    CachedCallAnnotation, CachedFuncDisasmInput, CachedIndirectAnnotation, DecompBatchSummary,
+    DecompError, DecompPool, DecompPoolConfig, DecompStatus, DecompiledFunction,
+    DisassembledFunction, DiscoveredFunctionCandidate, DumpError, DumpOptions,
 };
 use export::{
     check_clean_room_leaks, export_dot, export_html, export_mermaid_calls, export_mermaid_rtti,
@@ -1050,11 +1051,41 @@ struct InfoOutput {
     memory: MemoryBudgetSnapshot,
 }
 
+fn validate_cache_sha(actual_sha: &str, cache_path: &Path) -> Result<CacheDb, CommandError> {
+    let cache = CacheDb::open_readonly(cache_path)
+        .map_err(|e| format!("failed to open cache `{}`: {e}", cache_path.display()))?;
+    match cache.pe_sha256()? {
+        Some(stored) if stored.eq_ignore_ascii_case(actual_sha) => Ok(cache),
+        Some(stored) => Err(CommandError::Message(format!(
+            "cache `{}` PE SHA-256 mismatch (expected {actual_sha}, cache has {stored}); rebuild with `callscope export --sqlite`",
+            cache_path.display()
+        ))),
+        None => Err(CommandError::Message(format!(
+            "cache `{}` has no `pe_sha256` metadata; rebuild with `callscope export --sqlite`",
+            cache_path.display()
+        ))),
+    }
+}
+
+fn open_validated_cache(pe_path: &Path, cache_path: &Path) -> Result<CacheDb, CommandError> {
+    let bytes = fs::read(pe_path)
+        .map_err(|e| format!("failed to read PE `{}` for cache check: {e}", pe_path.display()))?;
+    let actual_sha = pe64::sha256_hex(&bytes);
+    drop(bytes);
+    validate_cache_sha(&actual_sha, cache_path)
+}
+
 fn cmd_info(
     args: &InfoArgs,
     global: &GlobalOpts,
     guard: &MemoryGuard,
 ) -> Result<CommandOutcome, CommandError> {
+    if let Some(cache_path) = &global.cache {
+        if global.symbols.is_empty() && global.map.is_none() && global.addrlib.is_none() {
+            let _ = open_validated_cache(&args.pe, cache_path)?;
+            return cmd_db(&DbArgs::Stats { db: cache_path.clone() }, global, guard);
+        }
+    }
     let ctx = AnalysisContext::load(&args.pe, global, guard)?;
     let pe_sum = ctx.pe.summary();
     let graph_sum = ctx.graph.summary();
@@ -1310,6 +1341,49 @@ fn cmd_funcs(
     global: &GlobalOpts,
     guard: &MemoryGuard,
 ) -> Result<CommandOutcome, CommandError> {
+    if let Some(cache_path) = &global.cache {
+        if global.symbols.is_empty() && global.map.is_none() && global.addrlib.is_none() {
+            let cache = open_validated_cache(&args.pe, cache_path)?;
+            let rows = cache.funcs(
+                args.filter.as_deref(),
+                args.cold_only,
+                args.leaf_only,
+                args.icf_only,
+                args.limit,
+            )?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&serde_json::json!({
+                    "cached": true,
+                    "functions": rows,
+                }))?));
+            }
+            let mut tbl = Table::new(&[
+                ("RVA", Align::Left),
+                ("Name", Align::Left),
+                ("Size", Align::Right),
+                ("Insns", Align::Right),
+                ("Callers", Align::Right),
+                ("Callees", Align::Right),
+                ("EH", Align::Left),
+            ]);
+            for f in &rows {
+                tbl.push_row([
+                    f.rva_hex.clone(),
+                    f.display_name.clone(),
+                    f.size_bytes.to_string(),
+                    f.insn_count.to_string(),
+                    f.callers_count.to_string(),
+                    f.callees_count.to_string(),
+                    f.eh_kind.clone(),
+                ]);
+            }
+            return Ok(CommandOutcome::ok(format!(
+                "Functions ({}, cached):\n{}",
+                rows.len(),
+                tbl.render()
+            )));
+        }
+    }
     let ctx = AnalysisContext::load_without_vcalls(&args.pe, global, guard)?;
     let filter_lower = args.filter.as_ref().map(|f| f.to_ascii_lowercase());
 
@@ -1505,6 +1579,19 @@ fn cmd_callers(
     global: &GlobalOpts,
     guard: &MemoryGuard,
 ) -> Result<CommandOutcome, CommandError> {
+    if let Some(cache_path) = &global.cache {
+        if global.symbols.is_empty() && global.map.is_none() && global.addrlib.is_none() {
+            let _ = open_validated_cache(&args.pe, cache_path)?;
+            return cmd_db(
+                &DbArgs::Callers {
+                    target: args.target.clone(),
+                    db: cache_path.clone(),
+                },
+                global,
+                guard,
+            );
+        }
+    }
     let ctx = AnalysisContext::load_without_vcalls(&args.pe, global, guard)?;
     let target_rva = ctx.resolve(&args.target)?;
 
@@ -1724,6 +1811,20 @@ fn cmd_callees(
     global: &GlobalOpts,
     guard: &MemoryGuard,
 ) -> Result<CommandOutcome, CommandError> {
+    if let Some(cache_path) = &global.cache {
+        if global.symbols.is_empty() && global.map.is_none() && global.addrlib.is_none() {
+            let _ = open_validated_cache(&args.pe, cache_path)?;
+            return cmd_db(
+                &DbArgs::Callees {
+                    target: args.target.clone(),
+                    db: cache_path.clone(),
+                    depth: args.depth,
+                },
+                global,
+                guard,
+            );
+        }
+    }
     let ctx = AnalysisContext::load(&args.pe, global, guard)?;
     let target_rva = ctx.resolve(&args.target)?;
 
@@ -2219,6 +2320,34 @@ fn cmd_xrefs(
     global: &GlobalOpts,
     guard: &MemoryGuard,
 ) -> Result<CommandOutcome, CommandError> {
+    if let (Some(cache_path), Some(substr)) = (&global.cache, &args.string_substr) {
+        if global.symbols.is_empty() && global.map.is_none() && global.addrlib.is_none() {
+            let cache = open_validated_cache(&args.pe, cache_path)?;
+            let hits = cache.strings_matching(substr)?;
+            if global.json {
+                return Ok(CommandOutcome::ok(to_pretty_json(&serde_json::json!({
+                    "mode": "string",
+                    "cached": true,
+                    "query": substr,
+                    "matches": hits,
+                }))?));
+            }
+            let mut tbl = Table::new(&[
+                ("Func RVA", Align::Left),
+                ("Function", Align::Left),
+                ("String", Align::Left),
+            ]);
+            for h in &hits {
+                tbl.push_row([h.func_rva_hex.clone(), h.func_name.clone(), h.value.clone()]);
+            }
+            return Ok(CommandOutcome::ok(format!(
+                "String xrefs matching {:?} ({}, cached):\n{}",
+                substr,
+                hits.len(),
+                tbl.render()
+            )));
+        }
+    }
     let ctx = AnalysisContext::load_without_vcalls(&args.pe, global, guard)?;
 
     if let Some(substr) = &args.string_substr {
@@ -2484,6 +2613,25 @@ fn cmd_rtti(
     global: &GlobalOpts,
     guard: &MemoryGuard,
 ) -> Result<CommandOutcome, CommandError> {
+    if let (Some(cache_path), Some(cls_pat)) = (&global.cache, &args.class_pat) {
+        if args.vtable.is_none()
+            && args.overrides.is_none()
+            && args.subobject_offset.is_none()
+            && global.symbols.is_empty()
+            && global.map.is_none()
+            && global.addrlib.is_none()
+        {
+            let _ = open_validated_cache(&args.pe, cache_path)?;
+            return cmd_db(
+                &DbArgs::Class {
+                    pattern: cls_pat.clone(),
+                    db: cache_path.clone(),
+                },
+                global,
+                guard,
+            );
+        }
+    }
     let ctx = AnalysisContext::load_without_vcalls(&args.pe, global, guard)?;
 
     // Mode 1: --overrides <class> <slot>
@@ -3678,6 +3826,7 @@ fn cmd_reloc(
     let new_global = GlobalOpts {
         symbols: args.new_symbols.clone(),
         map: global.map.clone(),
+        cache: None,
         addrlib: None,
         max_ram: global.max_ram,
         max_disk: global.max_disk,
@@ -5504,6 +5653,7 @@ fn cmd_update_check(
     let new_global = GlobalOpts {
         symbols: args.new_symbols.clone(),
         map: global.map.clone(),
+        cache: None,
         addrlib: args.new_addrlib.clone(),
         max_ram: global.max_ram,
         max_disk: global.max_disk,
@@ -8281,6 +8431,300 @@ fn format_decomp_text(
     out
 }
 
+fn cmd_dump_cached(
+    args: &DumpArgs,
+    global: &GlobalOpts,
+    guard: &MemoryGuard,
+    cache_path: &Path,
+) -> Result<CommandOutcome, CommandError> {
+    guard.check(&format!("before loading PE `{}`", args.pe.display()))?;
+    let pe = Pe64::open(&args.pe)
+        .map_err(|e| format!("failed to load PE `{}`: {e}", args.pe.display()))?;
+    guard.check(&format!("after loading PE `{}`", args.pe.display()))?;
+    let pe_sha = pe.sha256_hex();
+    let cache = validate_cache_sha(&pe_sha, cache_path)?;
+
+    let mut symbols = pe.symbol_table();
+    let map_info = match &global.map {
+        Some(map_path) => {
+            let db = MapDb::open_readonly(map_path).map_err(|e| {
+                format!("failed to open map DB `{}`: {e}", map_path.display())
+            })?;
+            for (rva, name, _) in db
+                .symbols_for_build(&pe_sha, MapConfidence::AiGuess)
+                .map_err(|e| format!("failed to read map DB `{}`: {e}", map_path.display()))?
+            {
+                symbols.insert(rva, name);
+            }
+            Some((db, pe_sha.clone()))
+        }
+        None => None,
+    };
+    for sym_path in &global.symbols {
+        symbols.load_file(sym_path).map_err(|e| {
+            format!(
+                "failed to load symbol overlay `{}`: {e}",
+                sym_path.display()
+            )
+        })?;
+    }
+
+    let mut target_rvas = Vec::new();
+    let mut seen_rvas = BTreeSet::new();
+    for target in &args.targets {
+        let rva = if let Some(sym_rva) = symbols.rva_by_name(target) {
+            cache
+                .function_dump(sym_rva)?
+                .map_or(sym_rva, |f| f.primary_rva)
+        } else {
+            cache.resolve_function_rva(target)?
+        };
+        if seen_rvas.insert(rva) {
+            target_rvas.push(rva);
+        }
+    }
+    if args.all || args.filter.is_some() {
+        let filter_lc = args.filter.as_deref().map(str::to_ascii_lowercase);
+        for row in cache.funcs(None, false, false, false, None)? {
+            if let Some(pat) = &filter_lc {
+                let lbl = symbols
+                    .name_at(row.primary_rva)
+                    .unwrap_or(&row.display_name)
+                    .to_ascii_lowercase();
+                let rva_hex = format!("0x{:x}", row.primary_rva);
+                if !lbl.contains(pat) && !rva_hex.contains(pat) {
+                    continue;
+                }
+            }
+            if seen_rvas.insert(row.primary_rva) {
+                target_rvas.push(row.primary_rva);
+            }
+        }
+    }
+    if let Some(lim) = args.limit {
+        target_rvas.truncate(lim);
+    }
+
+    let mut dumps = Vec::with_capacity(target_rvas.len());
+    for &rva in &target_rvas {
+        let dump = cache
+            .function_dump(rva)?
+            .ok_or_else(|| CommandError::Message(DumpError::FunctionNotFound(rva).to_string()))?;
+        for chunk in &dump.chunks {
+            check_target_unpacked(&pe, chunk.start, args.force_packed)
+                .map_err(|e: DumpError| CommandError::Message(e.to_string()))?;
+        }
+        dumps.push(dump);
+    }
+
+    let collect_notes = |primary_rva: u32| -> Result<Vec<String>, CommandError> {
+        let mut out = Vec::new();
+        if let Some((db, sha)) = &map_info {
+            let notes = db.notes_for_anchor(sha, primary_rva)?;
+            for n in notes {
+                out.push(format!("[{} | {}] {}", n.confidence, n.agent_id, n.body));
+            }
+        }
+        Ok(out)
+    };
+
+    let resolve_label = |rva: u32| -> Result<String, CommandError> {
+        if let Some(name) = symbols.name_at(rva) {
+            return Ok(name.to_string());
+        }
+        if let Some(imp) = pe.import_at_iat(rva) {
+            return Ok(imp.display_name());
+        }
+        if let Some(lbl) = cache.label_at(rva)? {
+            return Ok(lbl);
+        }
+        Ok(format!("sub_{rva:x}"))
+    };
+
+    let dump_opts = DumpOptions {
+        max_insns: args.max_insns,
+        include_raw_bytes: args.raw_bytes,
+        force_packed: args.force_packed,
+    };
+
+    let mut log = match &args.progress_log {
+        Some(path) => Some(ProgressLogWriter::open(path)?),
+        None => None,
+    };
+    let mut functions = Vec::with_capacity(dumps.len());
+    for dump in dumps {
+        let t0 = std::time::Instant::now();
+        let name = resolve_label(dump.primary_rva)?;
+        let vtable_slots = dump
+            .vtable_slots
+            .iter()
+            .map(|sr| {
+                let base = if sr.subobject_offset > 0 {
+                    format!("{}[+0x{:x}]", sr.class_name, sr.subobject_offset)
+                } else {
+                    sr.class_name.clone()
+                };
+                let mut suffix = String::new();
+                if sr.is_pure_stub {
+                    suffix.push_str(" pure");
+                }
+                if let Some(d) = sr.adjustor_delta {
+                    let _ = write!(suffix, " this{d:+}");
+                }
+                format!("{base}::slot_{} (+0x{:x}){suffix}", sr.slot_index, sr.byte_offset)
+            })
+            .collect();
+
+        let mut calls_by_site: HashMap<u32, Vec<CachedCallAnnotation>> = HashMap::new();
+        for e in &dump.call_edges {
+            let target_label = match &e.import_display {
+                Some(imp) => imp.clone(),
+                None => resolve_label(e.callee_rva)?,
+            };
+            calls_by_site
+                .entry(e.site_rva)
+                .or_default()
+                .push(CachedCallAnnotation {
+                    target_label,
+                    is_tail: matches!(e.kind.as_str(), "TailCall" | "ImportTail"),
+                    via_thunk: e.via_thunk,
+                });
+        }
+
+        let mut indirect_by_site: HashMap<u32, Vec<CachedIndirectAnnotation>> = HashMap::new();
+        for ic in &dump.indirect_calls {
+            indirect_by_site
+                .entry(ic.site_rva)
+                .or_default()
+                .push(CachedIndirectAnnotation {
+                    kind: ic.kind.clone(),
+                    base_reg: ic.base_reg.clone(),
+                    slot_offset: ic.slot_offset,
+                    is_tail: ic.is_tail,
+                });
+        }
+
+        let mut vcalls_by_site = HashMap::new();
+        for vc in &dump.vcalls {
+            let roots = if !vc.narrowed_classes.is_empty() {
+                format!(" [{}]", vc.narrowed_classes.join(", "))
+            } else if let Some(nc) = &vc.narrowed_class {
+                format!(" [{nc}]")
+            } else {
+                String::new()
+            };
+            let total = vc.candidate_count.max(vc.candidates.len());
+            let mut sample = Vec::new();
+            for c in vc.candidates.iter().take(3) {
+                sample.push(format!(
+                    "{}->{}",
+                    c.class_name,
+                    resolve_label(c.resolved_target_rva)?
+                ));
+            }
+            let cand_str = if sample.is_empty() {
+                format!("{total} candidate(s)")
+            } else if total > sample.len() {
+                format!("{} (+{} more)", sample.join(", "), total - sample.len())
+            } else {
+                sample.join(", ")
+            };
+            vcalls_by_site.insert(
+                vc.site_rva,
+                format!(
+                    "vcall [{}{roots}] slot {} (+0x{:x}): {cand_str}",
+                    vc.confidence, vc.slot_index, vc.slot_offset
+                ),
+            );
+        }
+
+        let mut known_functions = HashSet::new();
+        let mut vtable_labels = HashMap::new();
+        let mut symbol_labels = HashMap::new();
+        let mut code_labels = HashMap::new();
+        for tgt_rva in collect_rip_rel_targets(&pe, &dump.chunks) {
+            if cache.has_function(tgt_rva)? {
+                known_functions.insert(tgt_rva);
+            }
+            if let Some(vt) = cache.vtable_label_at(tgt_rva)? {
+                vtable_labels.insert(tgt_rva, vt);
+            }
+            if let Some(sym) = symbols.name_at(tgt_rva) {
+                let s = sym.to_string();
+                symbol_labels.insert(tgt_rva, s.clone());
+                code_labels.insert(tgt_rva, s);
+            } else if let Some(imp) = pe.import_at_iat(tgt_rva) {
+                code_labels.insert(tgt_rva, imp.display_name());
+            } else if let Some(lbl) = cache.label_at(tgt_rva)? {
+                if !vtable_labels.contains_key(&tgt_rva) {
+                    symbol_labels.insert(tgt_rva, lbl.clone());
+                }
+                code_labels.insert(tgt_rva, lbl);
+            }
+        }
+
+        let size_bytes = dump.size_bytes;
+        let input = CachedFuncDisasmInput {
+            primary_rva: dump.primary_rva,
+            name,
+            provenance: dump.provenance,
+            size_bytes: dump.size_bytes,
+            insn_count: dump.insn_count,
+            has_cold_chunks: dump.has_cold_chunks,
+            prolog_size: dump.prolog_size,
+            stack_alloc_bytes: dump.stack_alloc_bytes,
+            eh_kind: dump.eh_kind,
+            callers_count: dump.callers_count,
+            callees_count: dump.callees_count,
+            chunks: dump.chunks,
+            vtable_slots,
+            calls_by_site,
+            indirect_by_site,
+            vcalls_by_site,
+            known_functions,
+            vtable_labels,
+            symbol_labels,
+            code_labels,
+        };
+        let mut dis = disassemble_cached_function(&pe, &input, &dump_opts)
+            .map_err(|e: DumpError| CommandError::Message(e.to_string()))?;
+        let elapsed_ms = t0.elapsed().as_millis() as u64;
+        dis.notes = collect_notes(dis.primary_rva)?;
+        if let Some(log) = &mut log {
+            let status = if dis.emitted_insns > 0 {
+                FinishStatus::Disassembled
+            } else {
+                FinishStatus::Failed
+            };
+            let mut ev = ProgressEvent::new(dis.primary_rva, status);
+            ev.name = Some(dis.name.clone());
+            ev.size_bytes = Some(size_bytes);
+            ev.tool = Some("callscope-disasm".to_string());
+            ev.elapsed_ms = Some(elapsed_ms);
+            ev.note = Some(format!("emitted {} instructions (asm mode)", dis.emitted_insns));
+            log.append(&ev)?;
+        }
+        functions.push(dis);
+    }
+
+    if global.json {
+        let payload = DumpCommandOutput {
+            mode: "asm".to_string(),
+            count: functions.len(),
+            functions,
+        };
+        return Ok(CommandOutcome::ok(to_pretty_json(&payload)?));
+    }
+    let mut out = String::new();
+    for (i, f) in functions.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&render_disasm_text(f));
+    }
+    Ok(CommandOutcome::ok(out))
+}
+
 fn cmd_dump(
     args: &DumpArgs,
     global: &GlobalOpts,
@@ -8291,6 +8735,12 @@ fn cmd_dump(
         return Err(CommandError::Message(format!(
             "invalid `--mode` value `{mode}` for `dump` (supported: asm, c, both)"
         )));
+    }
+    if let Some(cache_path) = &global.cache {
+        if mode == "asm" && global.addrlib.is_none() {
+            return cmd_dump_cached(args, global, guard, cache_path);
+        }
+        let _ = open_validated_cache(&args.pe, cache_path)?;
     }
 
     let ctx = AnalysisContext::load(&args.pe, global, guard)?;
@@ -8711,6 +9161,7 @@ fn run_rosetta_pair(
     let target_global = GlobalOpts {
         symbols: spec.target_symbols.to_vec(),
         map: None,
+        cache: None,
         addrlib: None,
         max_ram: global.max_ram,
         max_disk: global.max_disk,
@@ -9451,6 +9902,7 @@ fn cmd_papyrus(
     let target_global = GlobalOpts {
         symbols: vec![],
         map: None,
+        cache: None,
         addrlib: None,
         max_ram: global.max_ram,
         max_disk: global.max_disk,

@@ -70,7 +70,12 @@ pub(super) fn run(args: &[String], guard: &MemoryGuard, replay: bool) -> Result<
     if record > 1 || (record == 1 && !replay) {
         return Err(invalid("--record is only valid once on a replay"));
     }
-    let rest: Vec<_> = args.iter().filter(|arg| *arg != "--record").cloned().collect();
+    let fresh_count = args.iter().filter(|arg| *arg == "--fresh").count();
+    if fresh_count > 1 || (fresh_count == 1 && replay) {
+        return Err(invalid("--fresh is only valid once on verify (replay is always fresh)"));
+    }
+    let fresh = fresh_count == 1;
+    let rest: Vec<_> = args.iter().filter(|arg| *arg != "--record" && *arg != "--fresh").cloned().collect();
     let mut opts=flags(&rest)?;
     let agent=opts.remove("--agent").ok_or_else(||invalid("missing --agent"))?;
     if !work::identifier(agent) || !export::check_clean_room_leaks(agent).is_empty() {
@@ -130,6 +135,21 @@ pub(super) fn run(args: &[String], guard: &MemoryGuard, replay: bool) -> Result<
     }
     let compiler_label=format!("{} {}", compiler.file_name().unwrap_or_default().to_string_lossy(),
         &compiler_sha[..12]);
+    if !replay && !fresh {
+        if let Some((dup_id, dup_status)) = work::find_duplicate_request(
+            &queue, task, &source_sha, &compiler_sha, backend_sha.as_deref(),
+            &checker_sha, &adapter_sha, &flags, guard,
+        )? {
+            return Ok(json!({
+                "op": "verify",
+                "status": dup_status,
+                "skipped_compile": true,
+                "duplicate_of_check_id": dup_id,
+                "duplicate_kind": "identical_source",
+                "source_sha256": source_sha,
+            }));
+        }
+    }
     let req=json!({"pe":pe,"source":source,"compiler":compiler,"checker":checker,"flags":flags,
         "source_sha256":source_sha,"checker_sha256":checker_sha,"sha256":f.sha256,
         "rva":f.rva,"size":f.size,"span_sha256":span_sha});
@@ -157,9 +177,17 @@ pub(super) fn run(args: &[String], guard: &MemoryGuard, replay: bool) -> Result<
         return Ok(json!({"op":"replay","status":status,"receipt":receipt,
                          "recorded":replay_id.is_some(),"replay_id":replay_id}));
     }
-    work::record_check(&queue,work::Check{function:&f,agent,token,source_sha256:&source_sha,
+    let check_id = work::record_check_id(&queue,work::Check{function:&f,agent,token,source_sha256:&source_sha,
         compiler:&compiler_label,status,diffs,receipt:&receipt},guard)?;
-    Ok(json!({"op":"verify","status":status,"receipt":receipt}))
+    let mut out = json!({"op":"verify","status":status,"check_id":check_id,"receipt":receipt});
+    if let Some(fp) = result["compiled_sha256"].as_str() {
+        if let Some((dup_id, dup_status, _)) = work::find_duplicate_compiled(&queue, task, fp, check_id, guard)? {
+            out["duplicate_of_check_id"] = json!(dup_id);
+            out["duplicate_of_status"] = json!(dup_status);
+            out["duplicate_kind"] = json!("identical_compiled_output");
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

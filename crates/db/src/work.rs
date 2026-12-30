@@ -15,8 +15,9 @@ mod catalog;
 mod next;
 pub use next::next_task;
 pub use catalog::{
-    board, checks, record_check, replay_target, seed_functions, verification_target, BoardQuery,
-    record_replay, replay_target_for_recording, upgrade_queue, Check, Function,
+    board, checks, find_duplicate_compiled, find_duplicate_request, record_check, record_check_id,
+    replay_target, seed_functions, verification_target, BoardQuery, record_replay,
+    replay_target_for_recording, upgrade_queue, Check, Function,
 };
 
 const APP_ID: i64 = 0x43535731; // CSW1

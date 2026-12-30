@@ -8,8 +8,10 @@ pub mod types;
 pub mod worker;
 
 pub use disasm::{
-    check_target_unpacked, disassemble_function, render_disasm_text, DisassembledChunk,
-    DisassembledFunction, DisassembledInsn, DumpError, DumpOptions,
+    check_target_unpacked, collect_rip_rel_targets, disassemble_cached_function,
+    disassemble_function, render_disasm_text, CachedCallAnnotation, CachedFuncDisasmInput,
+    CachedIndirectAnnotation, DisassembledChunk, DisassembledFunction, DisassembledInsn, DumpError,
+    DumpOptions,
 };
 pub use discovery::{filter_discovered_functions, DiscoveredFunctionCandidate};
 pub use pool::{
