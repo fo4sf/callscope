@@ -242,6 +242,10 @@ async fn dispatch(state:Shared, hash:Option<[u8;32]>, command:Option<(String,Byt
         }
         let (held,limit)=quota::claims(&db,&viewer.id,now).map_err(|_|DATABASE)?;
         value["claims"]=json!({"held":held,"limit":limit});
+        let exact=jobs::machine_exact(&db,&viewer.id).map_err(|_|DATABASE)?;
+        if exact["functions"].as_i64().unwrap_or(0) > 0 {
+            value["machine_exact"]=exact;
+        }
         value["account"]=profile;
         value["agents"]=agents;
         value["returns"]=store::returns(&db,&viewer.id,review,None)?;
