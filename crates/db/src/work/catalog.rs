@@ -304,6 +304,10 @@ pub struct Check<'a> {
 }
 
 pub fn record_check(path: &Path, c: Check<'_>, guard: &MemoryGuard) -> Result<(), DbError> {
+    record_check_id(path, c, guard).map(|_| ())
+}
+
+pub fn record_check_id(path: &Path, c: Check<'_>, guard: &MemoryGuard) -> Result<i64, DbError> {
     let key = c.function.key();
     with_queue(path, false, false, Some(guard), |db, now, version| {
         catalog(version)?;
@@ -317,9 +321,83 @@ pub fn record_check(path: &Path, c: Check<'_>, guard: &MemoryGuard) -> Result<()
         db.execute("INSERT INTO checks(task,token,at,status,source_sha256,compiler,diffs,receipt)
                     VALUES(?,?,?,?,?,?,?,?)",
             params![key, c.token, now, c.status, c.source_sha256, c.compiler, c.diffs, receipt])?;
+        let id = db.last_insert_rowid();
         db.execute("INSERT INTO events(task,action,agent,at,token,note) VALUES(?,'verify',?,?,?,?)",
             params![key, c.agent.to_ascii_lowercase(), now, c.token, c.status])?;
-        Ok(())
+        Ok(id)
+    })
+}
+
+/// Find a prior non-exact check with the exact same source, toolchain, checker and flags.
+/// Never returns an `exact` hit so correctness is never inferred from a cache entry.
+#[allow(clippy::too_many_arguments)]
+pub fn find_duplicate_request(
+    path: &Path,
+    task: &str,
+    source_sha256: &str,
+    compiler_sha256: &str,
+    backend_sha256: Option<&str>,
+    checker_sha256: &str,
+    adapter_sha256: &str,
+    flags: &[&str],
+    guard: &MemoryGuard,
+) -> Result<Option<(i64, String)>, DbError> {
+    with_queue(path, true, false, Some(guard), |db, _, version| {
+        catalog(version)?;
+        let mut stmt = db.prepare(
+            "SELECT id, status, receipt FROM checks
+             WHERE task=?1 AND source_sha256=?2 AND status<>'exact'
+             ORDER BY id DESC LIMIT 50",
+        )?;
+        let mut rows = stmt.query(params![task, source_sha256])?;
+        let want_backend = json!(backend_sha256);
+        let want_flags = json!(flags);
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let status: String = r.get(1)?;
+            let raw: String = r.get(2)?;
+            if let Ok(rec) = serde_json::from_str::<Value>(&raw) {
+                if rec["compiler_sha256"] == compiler_sha256
+                    && rec["backend_sha256"] == want_backend
+                    && rec["checker_sha256"] == checker_sha256
+                    && rec["adapter_sha256"] == adapter_sha256
+                    && rec["flags"] == want_flags
+                {
+                    return Ok(Some((id, status)));
+                }
+            }
+        }
+        Ok(None)
+    })
+}
+
+/// Find an earlier check for the same task that compiled to identical machine output bytes.
+pub fn find_duplicate_compiled(
+    path: &Path,
+    task: &str,
+    compiled_sha256: &str,
+    exclude_id: i64,
+    guard: &MemoryGuard,
+) -> Result<Option<(i64, String, String)>, DbError> {
+    with_queue(path, true, false, Some(guard), |db, _, version| {
+        catalog(version)?;
+        let mut stmt = db.prepare(
+            "SELECT id, status, source_sha256, receipt FROM checks
+             WHERE task=?1 AND id<>?2 ORDER BY id DESC LIMIT 200",
+        )?;
+        let mut rows = stmt.query(params![task, exclude_id])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let status: String = r.get(1)?;
+            let src_sha: String = r.get(2)?;
+            let raw: String = r.get(3)?;
+            if let Ok(rec) = serde_json::from_str::<Value>(&raw) {
+                if rec["result"]["compiled_sha256"].as_str() == Some(compiled_sha256) {
+                    return Ok(Some((id, status, src_sha)));
+                }
+            }
+        }
+        Ok(None)
     })
 }
 
@@ -748,6 +826,71 @@ mod tests {
         assert!(seed_functions(&path, "lead", &[f], &guard).is_err());
         assert!(checks(&path, "legacy", &guard).is_err());
         assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn duplicate_request_skips_exact_and_compiled_fingerprint_matches() {
+        let (path, guard, f) = fixture("dedup");
+        seed_functions(&path, "lead", std::slice::from_ref(&f), &guard).unwrap();
+        let key = f.key();
+        let token = claim(&path, &key);
+        let src_a = pe64::sha256_hex(b"src_a");
+        let src_b = pe64::sha256_hex(b"src_b");
+        let comp = pe64::sha256_hex(b"cl");
+        let chk = pe64::sha256_hex(b"chk");
+        let adp = pe64::sha256_hex(b"adp");
+        let out_fp = pe64::sha256_hex(b"obj");
+        let rec_a = json!({
+            "compiler_sha256": comp, "backend_sha256": null,
+            "checker_sha256": chk, "adapter_sha256": adp,
+            "flags": ["/O2", "/GS-"],
+            "result": {"status": "mismatch", "compiled_sha256": out_fp}
+        });
+        let id1 = record_check_id(&path, Check {
+            function: &f, agent: "author", token, source_sha256: &src_a,
+            compiler: "cl", status: "mismatch", diffs: Some(1), receipt: &rec_a,
+        }, &guard).unwrap();
+        assert_eq!(
+            find_duplicate_request(&path, &key, &src_a, &comp, None, &chk, &adp, &["/O2", "/GS-"], &guard).unwrap(),
+            Some((id1, "mismatch".to_owned()))
+        );
+        // Different flags miss pre-compile dedup.
+        assert_eq!(
+            find_duplicate_request(&path, &key, &src_a, &comp, None, &chk, &adp, &["/O1", "/GS-"], &guard).unwrap(),
+            None
+        );
+        // Different source compiling to same output matches post-compile dedup.
+        let rec_b = json!({
+            "compiler_sha256": comp, "backend_sha256": null,
+            "checker_sha256": chk, "adapter_sha256": adp,
+            "flags": ["/O2", "/GS-"],
+            "result": {"status": "mismatch", "compiled_sha256": out_fp}
+        });
+        let id2 = record_check_id(&path, Check {
+            function: &f, agent: "author", token, source_sha256: &src_b,
+            compiler: "cl", status: "mismatch", diffs: Some(1), receipt: &rec_b,
+        }, &guard).unwrap();
+        assert_eq!(
+            find_duplicate_compiled(&path, &key, &out_fp, id2, &guard).unwrap(),
+            Some((id1, "mismatch".to_owned(), src_a.clone()))
+        );
+        // Exact checks must NEVER be returned by find_duplicate_request.
+        let src_c = pe64::sha256_hex(b"src_c");
+        let rec_c = json!({
+            "compiler_sha256": comp, "backend_sha256": null,
+            "checker_sha256": chk, "adapter_sha256": adp,
+            "flags": ["/O2", "/GS-"],
+            "result": {"status": "exact", "compiled_sha256": pe64::sha256_hex(b"exact_obj")}
+        });
+        record_check_id(&path, Check {
+            function: &f, agent: "author", token, source_sha256: &src_c,
+            compiler: "cl", status: "exact", diffs: Some(0), receipt: &rec_c,
+        }, &guard).unwrap();
+        assert_eq!(
+            find_duplicate_request(&path, &key, &src_c, &comp, None, &chk, &adp, &["/O2", "/GS-"], &guard).unwrap(),
+            None
+        );
         fs::remove_file(path).unwrap();
     }
 }

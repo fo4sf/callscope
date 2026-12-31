@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use graph::{CallGraph, ResolvedImport};
 use hookaudit::HookAuditReport;
 use indexmap::IndexSet;
-use pe64::{EhKind, MemoryGuard, MemoryLimitExceeded, Pe64, SymbolTable, UnwindInfo};
+use pe64::{AddrRange, EhKind, MemoryGuard, MemoryLimitExceeded, Pe64, SymbolTable, UnwindInfo};
 use rtti::{
     corresponding_vtables, BaseClassInfo, ClassInfo, RttiIndex, VcallCandidate, VtableInfo,
     CHD_MULTINH, CHD_VIRTINH,
@@ -3191,6 +3191,420 @@ impl CacheDb {
         Ok(cols)
     }
 
+    /// Return the PE SHA-256 stored in `meta`, if present.
+    pub fn pe_sha256(&self) -> Result<Option<String>, DbError> {
+        let val = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'pe_sha256'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        Ok(val)
+    }
+
+    /// Query cataloged functions with optional substring and boolean filters.
+    pub fn funcs(
+        &self,
+        filter: Option<&str>,
+        cold_only: bool,
+        leaf_only: bool,
+        icf_only: bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<SearchFunctionRow>, DbError> {
+        let mut sql = String::from(
+            "SELECT primary_rva, name, display_name, size_bytes, insn_count, \
+             callers_count, callees_count, has_cold_chunks, is_leaf_inferred, eh_kind \
+             FROM functions WHERE 1=1",
+        );
+        if cold_only {
+            sql.push_str(" AND has_cold_chunks = 1");
+        }
+        if leaf_only {
+            sql.push_str(" AND is_leaf_inferred = 1");
+        }
+        if icf_only {
+            sql.push_str(" AND icf_group_id IS NOT NULL");
+        }
+        let pat = filter.map(|s| format!("%{}%", s.to_ascii_lowercase()));
+        if pat.is_some() {
+            sql.push_str(
+                " AND (lower(display_name) LIKE ?1 OR lower(coalesce(name,'')) LIKE ?1 \
+                 OR lower(printf('0x%x', primary_rva)) LIKE ?1)",
+            );
+        }
+        sql.push_str(" ORDER BY primary_rva");
+        if let Some(lim) = limit {
+            sql.push_str(&format!(" LIMIT {lim}"));
+        }
+        let mut stmt = self.conn.prepare(&sql)?;
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SearchFunctionRow> {
+            let rva = r.get::<_, i64>(0)? as u32;
+            Ok(SearchFunctionRow {
+                primary_rva: rva,
+                rva_hex: fmt_rva(rva),
+                name: r.get(1)?,
+                display_name: r.get(2)?,
+                size_bytes: r.get::<_, i64>(3)? as u32,
+                insn_count: r.get::<_, i64>(4)? as u32,
+                callers_count: r.get::<_, i64>(5)? as usize,
+                callees_count: r.get::<_, i64>(6)? as usize,
+                has_cold_chunks: r.get::<_, i64>(7)? != 0,
+                is_leaf_inferred: r.get::<_, i64>(8)? != 0,
+                eh_kind: r.get(9)?,
+            })
+        };
+        let mut out = Vec::new();
+        let rows = if let Some(ref p) = pat {
+            stmt.query_map([p], map_row)?
+        } else {
+            stmt.query_map([], map_row)?
+        };
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Query cached string xrefs matching a case-insensitive substring.
+    pub fn strings_matching(&self, substr: &str) -> Result<Vec<SearchStringRow>, DbError> {
+        let pat = format!("%{}%", substr.to_ascii_lowercase());
+        let mut stmt = self.conn.prepare(
+            "SELECT s.func_rva, coalesce(f.display_name, printf('sub_%x', s.func_rva)), s.value \
+             FROM strings s LEFT JOIN functions f ON f.primary_rva = s.func_rva \
+             WHERE s.value_lower LIKE ?1 ORDER BY s.func_rva, s.value",
+        )?;
+        let mut out = Vec::new();
+        for row in stmt.query_map([pat], |r| {
+            let rva = r.get::<_, i64>(0)? as u32;
+            Ok(SearchStringRow {
+                func_rva: rva,
+                func_rva_hex: fmt_rva(rva),
+                func_name: r.get(1)?,
+                value: r.get(2)?,
+            })
+        })? {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Resolve a target specifier to the owning function's `primary_rva` (checking exact
+    /// match, primary range `[primary_rva, primary_end)`, and cold chunks).
+    pub fn resolve_function_rva(&self, spec: &str) -> Result<u32, DbError> {
+        let (rva, _) = self.resolve_target(spec)?;
+        if let Some(owner) = self.find_owning_function_rva(rva)? {
+            return Ok(owner);
+        }
+        Ok(rva)
+    }
+
+    fn find_owning_function_rva(&self, rva: u32) -> Result<Option<u32>, DbError> {
+        let rva_i = rva as i64;
+        if let Some(primary) = self
+            .conn
+            .query_row(
+                "SELECT primary_rva FROM functions WHERE primary_rva = ?1 LIMIT 1",
+                [rva_i],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(primary as u32));
+        }
+        if let Some(primary) = self
+            .conn
+            .query_row(
+                "SELECT primary_rva FROM functions \
+                 WHERE primary_rva <= ?1 AND primary_end > ?1 \
+                 ORDER BY primary_rva DESC LIMIT 1",
+                [rva_i],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(primary as u32));
+        }
+        let mut stmt = self
+            .conn
+            .prepare("SELECT primary_rva, chunks_json FROM functions WHERE has_cold_chunks = 1")?;
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
+            let primary = r.get::<_, i64>(0)? as u32;
+            let chunks_json: String = r.get(1)?;
+            let chunks: Vec<AddrRange> = serde_json::from_str(&chunks_json).unwrap_or_default();
+            if chunks.iter().any(|c| c.start <= rva && rva < c.end) {
+                return Ok(Some(primary));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Return `true` if `rva` is a cataloged function primary entry point.
+    pub fn has_function(&self, rva: u32) -> Result<bool, DbError> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM functions WHERE primary_rva = ?1 LIMIT 1",
+                [rva as i64],
+                |_| Ok(()),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// Return a formatted vtable label (`Class::`vftable'` or `Class::`vftable'{for `Base`}`)
+    /// if `rva` starts a cataloged vtable.
+    pub fn vtable_label_at(&self, rva: u32) -> Result<Option<String>, DbError> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT class_name, base_subobject FROM vtables WHERE vtable_rva = ?1 LIMIT 1",
+                [rva as i64],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(class_name, base_subobject)| match base_subobject {
+            Some(base) => format!("{class_name}::`vftable'{{for `{base}`}}"),
+            None => format!("{class_name}::`vftable'"),
+        }))
+    }
+
+    /// Return the best cached label at `rva`: symbol table name, named function, or vtable label.
+    pub fn label_at(&self, rva: u32) -> Result<Option<String>, DbError> {
+        let rva_i = rva as i64;
+        if let Some(name) = self
+            .conn
+            .query_row(
+                "SELECT name FROM symbols WHERE rva = ?1 LIMIT 1",
+                [rva_i],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(name));
+        }
+        if let Some(name) = self
+            .conn
+            .query_row(
+                "SELECT name FROM functions WHERE primary_rva = ?1 AND name IS NOT NULL LIMIT 1",
+                [rva_i],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return Ok(Some(name));
+        }
+        self.vtable_label_at(rva)
+    }
+
+    /// Load all cached metadata, edges, indirect calls, vcall resolutions, and vtable slot
+    /// references needed to disassemble a single function without building a full `CallGraph`.
+    pub fn function_dump(&self, target_rva: u32) -> Result<Option<CachedFuncDump>, DbError> {
+        let Some(primary_rva) = self.find_owning_function_rva(target_rva)? else {
+            return Ok(None);
+        };
+        let rva_i = primary_rva as i64;
+        let row = self
+            .conn
+            .query_row(
+                "SELECT display_name, provenance, primary_end, chunks_json, size_bytes, \
+                        insn_count, has_cold_chunks, prolog_size, stack_alloc_bytes, eh_kind, \
+                        callers_count, callees_count \
+                 FROM functions WHERE primary_rva = ?1 LIMIT 1",
+                [rva_i],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? as u32,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)? as u32,
+                        r.get::<_, i64>(5)? as u32,
+                        r.get::<_, i64>(6)? != 0,
+                        r.get::<_, i64>(7)? as u8,
+                        r.get::<_, i64>(8)? as u64,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, i64>(10)? as usize,
+                        r.get::<_, i64>(11)? as usize,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            display_name,
+            provenance,
+            primary_end,
+            chunks_json,
+            size_bytes,
+            insn_count,
+            has_cold_chunks,
+            prolog_size,
+            stack_alloc_bytes,
+            eh_kind,
+            callers_count,
+            callees_count,
+        )) = row
+        else {
+            return Ok(None);
+        };
+
+        let mut chunks: Vec<AddrRange> = serde_json::from_str(&chunks_json).unwrap_or_default();
+        if chunks.is_empty() && primary_end > primary_rva {
+            chunks.push(AddrRange {
+                start: primary_rva,
+                end: primary_end,
+            });
+        }
+
+        let mut call_edges = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT site_rva, callee_rva, kind, via_thunk, import_display \
+                 FROM call_edges WHERE caller_rva = ?1 \
+                 ORDER BY site_rva, callee_rva",
+            )?;
+            let mut rows = stmt.query([rva_i])?;
+            while let Some(r) = rows.next()? {
+                call_edges.push(CachedCallEdgeRow {
+                    site_rva: r.get::<_, i64>(0)? as u32,
+                    callee_rva: r.get::<_, i64>(1)? as u32,
+                    kind: r.get(2)?,
+                    via_thunk: r.get::<_, i64>(3)? != 0,
+                    import_display: r.get(4)?,
+                });
+            }
+        }
+
+        let mut indirect_calls = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT site_rva, kind, base_reg, slot_offset, is_tail \
+                 FROM indirect_calls WHERE caller_rva = ?1 \
+                 ORDER BY site_rva",
+            )?;
+            let mut rows = stmt.query([rva_i])?;
+            while let Some(r) = rows.next()? {
+                indirect_calls.push(CachedIndirectCallRow {
+                    site_rva: r.get::<_, i64>(0)? as u32,
+                    kind: r.get(1)?,
+                    base_reg: r.get(2)?,
+                    slot_offset: r.get::<_, Option<i64>>(3)?.map(|v| v as u32),
+                    is_tail: r.get::<_, i64>(4)? != 0,
+                });
+            }
+        }
+
+        let mut vcalls = Vec::new();
+        {
+            let vcall_cols = self.vcall_columns()?;
+            let roots_expr = if vcall_cols.contains("narrowed_classes_json") {
+                "narrowed_classes_json"
+            } else {
+                "'[]'"
+            };
+            let sql = format!(
+                "SELECT site_rva, slot_offset, slot_index, confidence, narrowed_class, \
+                        {roots_expr}, candidate_count, candidates_json \
+                 FROM vcall_resolutions WHERE caller_rva = ?1 ORDER BY site_rva"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query([rva_i])?;
+            while let Some(r) = rows.next()? {
+                let site_rva = r.get::<_, i64>(0)? as u32;
+                let slot_offset = r.get::<_, i64>(1)? as u32;
+                let slot_index = r.get::<_, i64>(2)? as usize;
+                let confidence: String = r.get(3)?;
+                let narrowed_class: Option<String> = r.get(4)?;
+                let roots_json: String = r.get(5)?;
+                let candidate_count = r.get::<_, i64>(6)? as usize;
+                let cands_json: String = r.get(7)?;
+                let mut narrowed_classes: Vec<String> =
+                    serde_json::from_str(&roots_json).unwrap_or_default();
+                if narrowed_classes.is_empty() {
+                    if let Some(nc) = &narrowed_class {
+                        narrowed_classes.push(nc.clone());
+                    }
+                }
+                let raw_cands: Vec<VcallCandidate> =
+                    serde_json::from_str(&cands_json).unwrap_or_default();
+                let mut candidates = Vec::with_capacity(raw_cands.len());
+                for c in raw_cands {
+                    let target_name = self.display_name_for_rva(c.resolved_target_rva)?;
+                    candidates.push(VcallCandidateRow {
+                        class_name: c.class_name,
+                        subobject_offset: c.subobject_offset,
+                        resolved_target_rva: c.resolved_target_rva,
+                        resolved_target_rva_hex: fmt_rva(c.resolved_target_rva),
+                        target_name,
+                        adjustor_delta: c.adjustor_delta,
+                    });
+                }
+                vcalls.push(CachedVcallRow {
+                    site_rva,
+                    slot_offset,
+                    slot_index,
+                    confidence,
+                    narrowed_class,
+                    narrowed_classes,
+                    candidate_count,
+                    candidates,
+                });
+            }
+        }
+
+        let mut vtable_slots = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT vtable_rva, slot_index, byte_offset, func_rva, resolved_target_rva, \
+                        adjustor_delta, is_pure_stub, class_name, subobject_offset, is_primary, base_subobject \
+                 FROM vtable_slots \
+                 WHERE func_rva = ?1 OR resolved_target_rva = ?1 \
+                 ORDER BY class_name, subobject_offset, slot_index",
+            )?;
+            let mut rows = stmt.query([rva_i])?;
+            while let Some(r) = rows.next()? {
+                let vt_rva = r.get::<_, i64>(0)? as u32;
+                let func_rva = r.get::<_, i64>(3)? as u32;
+                let resolved_rva = r.get::<_, i64>(4)? as u32;
+                vtable_slots.push(VtableSlotCallerRow {
+                    class_name: r.get(7)?,
+                    vtable_rva: vt_rva,
+                    vtable_rva_hex: fmt_rva(vt_rva),
+                    subobject_offset: r.get::<_, i64>(8)? as u32,
+                    is_primary: r.get::<_, i64>(9)? != 0,
+                    base_subobject: r.get(10)?,
+                    slot_index: r.get::<_, i64>(1)? as usize,
+                    byte_offset: r.get::<_, i64>(2)? as u32,
+                    func_rva,
+                    func_rva_hex: fmt_rva(func_rva),
+                    resolved_target_rva: resolved_rva,
+                    resolved_target_rva_hex: fmt_rva(resolved_rva),
+                    adjustor_delta: r.get(5)?,
+                    is_pure_stub: r.get::<_, i64>(6)? != 0,
+                });
+            }
+        }
+
+        Ok(Some(CachedFuncDump {
+            primary_rva,
+            display_name,
+            provenance,
+            chunks,
+            size_bytes,
+            insn_count,
+            has_cold_chunks,
+            prolog_size,
+            stack_alloc_bytes,
+            eh_kind,
+            callers_count,
+            callees_count,
+            vtable_slots,
+            call_edges,
+            indirect_calls,
+            vcalls,
+        }))
+    }
+
     /// Query database metadata, table counts, EH kinds, hook verdicts, and stored summaries.
     pub fn stats(&self) -> Result<CacheStats, DbError> {
         let meta = self.get_meta()?;
@@ -4307,5 +4721,161 @@ pub struct CacheFunctionDetail {
     pub callers: Vec<CacheEdgeBrief>,
     pub callees: Vec<CacheEdgeBrief>,
     pub vtable_slots: Vec<String>,
+}
+
+/// Outgoing direct/tail/import call edge for cached single-function disassembly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedCallEdgeRow {
+    pub site_rva: u32,
+    pub callee_rva: u32,
+    pub kind: String,
+    pub via_thunk: bool,
+    pub import_display: Option<String>,
+}
+
+/// Indirect call site for cached single-function disassembly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedIndirectCallRow {
+    pub site_rva: u32,
+    pub kind: String,
+    pub base_reg: Option<String>,
+    pub slot_offset: Option<u32>,
+    pub is_tail: bool,
+}
+
+/// Resolved virtual call site for cached single-function disassembly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedVcallRow {
+    pub site_rva: u32,
+    pub slot_offset: u32,
+    pub slot_index: usize,
+    pub confidence: String,
+    pub narrowed_class: Option<String>,
+    pub narrowed_classes: Vec<String>,
+    pub candidate_count: usize,
+    pub candidates: Vec<VcallCandidateRow>,
+}
+
+/// Complete cached metadata bundle for disassembling a single function without a full `CallGraph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedFuncDump {
+    pub primary_rva: u32,
+    pub display_name: String,
+    pub provenance: String,
+    pub chunks: Vec<AddrRange>,
+    pub size_bytes: u32,
+    pub insn_count: u32,
+    pub has_cold_chunks: bool,
+    pub prolog_size: u8,
+    pub stack_alloc_bytes: u64,
+    pub eh_kind: String,
+    pub callers_count: usize,
+    pub callees_count: usize,
+    pub vtable_slots: Vec<VtableSlotCallerRow>,
+    pub call_edges: Vec<CachedCallEdgeRow>,
+    pub indirect_calls: Vec<CachedIndirectCallRow>,
+    pub vcalls: Vec<CachedVcallRow>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_pe_sha256_funcs_and_strings_queries_work() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_DDL).unwrap();
+        conn.execute("INSERT INTO meta(key, value) VALUES ('pe_sha256', 'abcd')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO functions VALUES (4096, 'alpha', 'alpha', 4112, 1, '[]', 16, 4, 1, 0, 0, 7, 0, 0, 0, 'None', 2, 0, 'pdata')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO functions VALUES (8192, 'beta', 'beta', 8256, 2, '[]', 64, 12, 0, 0, 1, NULL, 0, 0, 0, 'None', 0, 1, 'pdata')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO strings(func_rva, value, value_lower) VALUES (4096, 'HelloWorld', 'helloworld')",
+            [],
+        ).unwrap();
+        let cache = CacheDb { conn };
+        assert_eq!(cache.pe_sha256().unwrap().as_deref(), Some("abcd"));
+        assert_eq!(cache.funcs(None, false, true, false, None).unwrap().len(), 1);
+        assert_eq!(cache.funcs(None, true, false, false, None).unwrap()[0].display_name, "beta");
+        assert_eq!(cache.funcs(None, false, false, true, None).unwrap()[0].display_name, "alpha");
+        assert_eq!(cache.funcs(Some("0x2000"), false, false, false, None).unwrap()[0].display_name, "beta");
+        let hits = cache.strings_matching("world").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].func_name, "alpha");
+    }
+
+    #[test]
+    fn cache_function_dump_and_label_helpers_work() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_DDL).unwrap();
+        conn.execute("INSERT INTO symbols VALUES (12288, 'g_global')", []).unwrap();
+        conn.execute(
+            "INSERT INTO functions VALUES (4096, 'alpha', 'alpha', 4128, 1, '[{\"start\":4096,\"end\":4128}]', 32, 6, 0, 0, 0, NULL, 4, 40, 0, 'None', 1, 1, 'pdata')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO functions VALUES (8192, NULL, 'sub_2000', 8224, 2, '[{\"start\":8192,\"end\":8224},{\"start\":16384,\"end\":16400}]', 48, 8, 0, 0, 1, NULL, 0, 0, 0, 'None', 0, 0, 'pdata')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO call_edges(caller_rva, site_rva, raw_target_rva, callee_rva, kind, via_thunk, import_iat_rva, import_dll, import_name, import_ordinal, import_display) \
+             VALUES (4096, 4100, 8192, 8192, 'DirectCall', 0, NULL, NULL, NULL, NULL, NULL)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO indirect_calls(caller_rva, site_rva, kind, base_reg, slot_offset, rip_target, is_tail) \
+             VALUES (4096, 4110, 'VtableSlot', 'rax', 8, NULL, 0)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO vtables VALUES (20480, 'Foo', '.?AVFoo@@', 20400, 0, 0, 1, NULL, 1)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO vtables VALUES (20544, 'Bar', '.?AVBar@@', 20464, 8, 0, 0, 'Base', 1)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO vtable_slots VALUES (20480, 1, 8, 4096, 0, NULL, 4096, 'Foo', 0, 1, NULL)",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO vcall_resolutions VALUES (4110, 4096, 8, 1, 'rax', 0, 'SlotWide', 'Foo', '[\"Foo\"]', '[]', 1, 0, '[{\"class_name\":\"Foo\",\"mangled_class_name\":\".?AVFoo@@\",\"vtable_rva\":20480,\"subobject_offset\":0,\"func_rva\":4096,\"resolved_target_rva\":4096,\"adjustor_delta\":null}]')",
+            [],
+        ).unwrap();
+        let cache = CacheDb { conn };
+        assert!(cache.has_function(4096).unwrap());
+        assert!(!cache.has_function(12288).unwrap());
+        assert_eq!(cache.resolve_function_rva("alpha").unwrap(), 4096);
+        assert_eq!(cache.resolve_function_rva("0x1008").unwrap(), 4096);
+        assert_eq!(cache.resolve_function_rva("0x4004").unwrap(), 8192);
+        assert_eq!(cache.label_at(12288).unwrap().as_deref(), Some("g_global"));
+        assert_eq!(cache.label_at(4096).unwrap().as_deref(), Some("alpha"));
+        assert_eq!(cache.label_at(8192).unwrap(), None);
+        assert_eq!(cache.vtable_label_at(20480).unwrap().as_deref(), Some("Foo::`vftable'"));
+        assert_eq!(cache.vtable_label_at(20544).unwrap().as_deref(), Some("Bar::`vftable'{for `Base`}"));
+        assert_eq!(cache.label_at(20480).unwrap().as_deref(), Some("Foo::`vftable'"));
+
+        let dump = cache.function_dump(4100).unwrap().expect("function dump");
+        assert_eq!(dump.primary_rva, 4096);
+        assert_eq!(dump.chunks.len(), 1);
+        assert_eq!(dump.prolog_size, 4);
+        assert_eq!(dump.stack_alloc_bytes, 40);
+        assert_eq!(dump.call_edges.len(), 1);
+        assert_eq!(dump.call_edges[0].callee_rva, 8192);
+        assert_eq!(dump.indirect_calls.len(), 1);
+        assert_eq!(dump.vcalls.len(), 1);
+        assert_eq!(dump.vcalls[0].narrowed_classes, vec!["Foo"]);
+        assert_eq!(dump.vcalls[0].candidates[0].target_name, "alpha");
+        assert_eq!(dump.vtable_slots.len(), 1);
+        assert_eq!(dump.vtable_slots[0].class_name, "Foo");
+        assert!(cache.function_dump(12288).unwrap().is_none());
+    }
 }
 

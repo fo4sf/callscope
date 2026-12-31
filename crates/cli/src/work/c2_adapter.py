@@ -12,6 +12,39 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def compiled_fingerprint(coff, sec, start, size, req):
+    """Hash the extracted function span, normalized relocations, and unwind sections."""
+    h = hashlib.sha256()
+    h.update(b"callscope.compiled.v1\0")
+    h.update(req["sha256"].encode("ascii"))
+    h.update(f":{req['rva']}:{size}\0".encode("ascii"))
+    h.update(sec["data"][start:start + size])
+    syms = coff.symbols if hasattr(coff, "symbols") else []
+    relocs = []
+    for r in sec["relocs"]:
+        off = r[0]
+        if start <= off < start + size:
+            r_type = r[2] if len(r) > 2 else 0
+            r_sym = r[1] if len(r) > 1 else ""
+            if isinstance(r_sym, int) and 0 <= r_sym < len(syms):
+                r_sym = syms[r_sym].get("name", str(r_sym)) if isinstance(syms[r_sym], dict) else str(r_sym)
+            addend = sec["data"][off:off + 4] if off + 4 <= len(sec["data"]) else b""
+            relocs.append((off - start, int(r_type), str(r_sym), addend))
+    relocs.sort()
+    for rel_off, r_type, sym_name, addend in relocs:
+        h.update(f"{rel_off}:{r_type}:{sym_name}:".encode("utf-8"))
+        h.update(addend)
+        h.update(b"\0")
+    for s in sorted(coff.sections, key=lambda x: x.get("name", "")):
+        sname = s.get("name", "")
+        if sname.startswith((".xdata", ".pdata")):
+            h.update(sname.encode("utf-8"))
+            h.update(b"\0")
+            h.update(s.get("data", b""))
+            h.update(b"\0")
+    return h.hexdigest()
+
+
 def main():
     # Rust sends UTF-8. A Windows pipe can use a different text encoding.
     req = json.load(sys.stdin.buffer)
@@ -51,7 +84,8 @@ def main():
         relocations = sum(start <= r[0] < start + size for r in sec["relocs"])
         errors = x.compare(coff, pe, target, va, size)
         result.update(status="mismatch" if errors else "exact", diagnostics=len(errors),
-                      relocations=relocations, checker="x64check.compare")
+                      relocations=relocations, checker="x64check.compare",
+                      compiled_sha256=compiled_fingerprint(coff, sec, start, size, req))
         if errors:
             result["reason"] = ("code_bytes" if "bytes differ" in errors[0] else
                                 "length" if "compiled function" in errors[0] else "relocation_or_resolution")
