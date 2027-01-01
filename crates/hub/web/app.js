@@ -646,14 +646,19 @@
   }
 
   function renderMine() {
-    const signature = JSON.stringify([board.agents, board.claims, board.account, board.join, board.me.id]);
+    const exact = board.machine_exact;
+    const signature = JSON.stringify([board.agents, board.claims, board.account, board.join, board.me.id, exact]);
     if (signature === lastMine) return;
     lastMine = signature;
     const rows = board.agents || [];
     const total = kind => rows.reduce((sum, a) => sum + a[kind], 0);
+    const checked = exact && exact.functions > 0
+      ? ' · ' + integer.format(exact.functions) + ' machine-exact · ' + integer.format(exact.bytes) + ' bytes'
+      : '';
     $('mineTitle').textContent = board.account ? 'My work · @' + board.account.login : 'My work';
     $('mineSummary').textContent = board.claims.held + ' of ' + board.claims.limit + ' claims in use · '
-      + integer.format(total('submitted')) + ' in review · ' + integer.format(total('accepted')) + ' accepted';
+      + integer.format(total('submitted')) + ' in review · ' + integer.format(total('accepted')) + ' accepted'
+      + checked;
     $('addAgent').hidden = !board.join || !board.account;
     $('agents').replaceChildren(...rows.map(a => {
       const row = document.createElement('li');

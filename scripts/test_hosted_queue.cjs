@@ -312,9 +312,15 @@ test("worker-only leases bind exact source and gate independent review without p
       assert.equal(board.tasks[0].verification, null);
       assert.ok(!serialized.includes(reference) && !serialized.includes(source_sha256));
       assert.ok(!serialized.includes("exact"));
+      assert.equal(board.machine_exact, undefined);
     } else {
       assert.equal(board.tasks[0].verification, "exact");
       assert.equal(board.tasks[0].source_sha256, source_sha256);
+      if (identity === worker) {
+        assert.deepEqual(board.machine_exact, {functions: 1, bytes: first.bytes});
+      } else {
+        assert.equal(board.machine_exact, undefined);
+      }
     }
   }
   assert.equal((await api("accept", peer, claim)).task.verification, "exact");

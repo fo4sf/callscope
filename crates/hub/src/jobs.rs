@@ -186,6 +186,26 @@ pub fn status(db:&Connection, now:i64) -> rusqlite::Result<Value> {
                   })))
 }
 
+/// Current machine-exact results for every key of this member's account.
+/// A replaced or returned attempt stays on its old token and is not counted.
+/// Other accounts are never included. Callers omit a zero result so a member
+/// who cannot see someone else's check never receives the outcome word.
+pub fn machine_exact(db: &Connection, member: &str) -> rusqlite::Result<Value> {
+    let (functions, bytes): (i64, i64) = db.query_row(
+        "SELECT count(*), coalesce(sum(t.bytes),0)
+         FROM hub_tasks t
+         JOIN hub_checks c ON c.token=t.token
+         WHERE c.state='exact' AND t.owner IN (
+            SELECT ?1
+            UNION
+            SELECT member FROM hub_accounts
+            WHERE github_id=(SELECT github_id FROM hub_accounts WHERE member=?1))",
+        [member],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(json!({"functions": functions, "bytes": bytes}))
+}
+
 pub fn contact(tx:&Transaction<'_>, pin:&str, now:i64, paused:bool) -> Result<Value,Error> {
     check_pin(tx,pin)?;
     heartbeat(tx,now,paused)?;
@@ -468,6 +488,36 @@ mod tests {
         assert!(store::act(&mut db,"alice",true,Accept("fn1",token),12,30).is_err());
         store::act(&mut db,"peer",true,Accept("fn1",token),13,30).unwrap();
         assert_eq!(store::board(&mut db,false,14).unwrap()["counts"]["accepted"],1);
+    }
+
+    #[test]
+    fn machine_exact_counts_only_the_viewers_current_account() {
+        let mut db = board();
+        store::import(&mut db, &[("fn2".into(), 20), ("fn3".into(), 7)], 1).unwrap();
+        db.execute("INSERT INTO hub_members(id,role) VALUES('alias','agent')", []).unwrap();
+        crate::accounts::link(&db, "alias", 1, "alice", true).unwrap();
+        let submit = |db: &mut Connection, actor: &str, id: &str| {
+            let task = store::act(db, actor, false, Claim(id), 2, 30).unwrap().unwrap();
+            let token = task["token"].as_i64().unwrap();
+            store::act(db, actor, false, Submit(id, token, "result", Some(CPP), "none"), 3, 30).unwrap();
+            token
+        };
+        let alice = submit(&mut db, "alice", "fn1");
+        let alias = submit(&mut db, "alias", "fn2");
+        submit(&mut db, "bob", "fn3");
+        for _ in 0..3 {
+            let job = acquire(&mut db, 4);
+            let outcome = if job["id"] == "fn3" { "mismatch" } else { "exact" };
+            complete(&mut db, report(&job, outcome), 5).unwrap();
+        }
+        assert_eq!(machine_exact(&db, "alice").unwrap(), json!({"functions": 2, "bytes": 32}));
+        assert_eq!(machine_exact(&db, "alias").unwrap(), json!({"functions": 2, "bytes": 32}));
+        assert_eq!(machine_exact(&db, "bob").unwrap(), json!({"functions": 0, "bytes": 0}));
+        store::act(&mut db, "peer", true, Return("fn1", alice, "revise"), 6, 30).unwrap();
+        assert_eq!(machine_exact(&db, "alice").unwrap(), json!({"functions": 1, "bytes": 20}));
+        store::act(&mut db, "peer", true, Accept("fn2", alias), 7, 30).unwrap();
+        assert_eq!(machine_exact(&db, "alias").unwrap(), json!({"functions": 1, "bytes": 20}));
+        assert!(store::board(&mut db, false, 8).unwrap().get("machine_exact").is_none());
     }
 
     #[test]

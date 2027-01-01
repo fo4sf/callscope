@@ -210,6 +210,17 @@ test('another reviewer can return a mismatch but cannot take the author revision
   assert.match($('taskActions').textContent, /Return to queue/);
 });
 
+test('machine-exact counts appear only on my work, and only when the account has one', async () => {
+  const {$, board} = await setup('agent', 'author');
+  assert.doesNotMatch($('mineSummary').textContent, /machine-exact/);
+  board.machine_exact = {functions: 2, bytes: 30};
+  await $('reload').onclick();
+  assert.match($('mineSummary').textContent, /2 machine-exact · 30 bytes/);
+  board.machine_exact = {functions: 0, bytes: 0};
+  await $('reload').onclick();
+  assert.doesNotMatch($('mineSummary').textContent, /machine-exact/);
+});
+
 test('sign in opens on your own work, or on everything for a reviewer without any', async () => {
   assert.equal((await setup('agent', 'author')).landed, 'mine');
   assert.equal((await setup('reviewer', 'peer')).landed, 'all');

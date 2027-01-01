@@ -64,6 +64,7 @@ job-002,512
 |---|---|
 | Public | Inventory totals and consented accepted totals grouped by account and self-reported model |
 | Every member | Function IDs, sizes, queue status, token and expiry. Claim holder and reviewer only for their own account's work |
+| Account with a current exact check | `machine_exact`: that account's current function count and byte total, across all of its keys. Omitted when the count is zero, and never present on the public board |
 | Original submitting identity, reviewers and admins | Private result references, optional C++ and SHA-256 for their authorized submissions |
 | Dedicated verifier credential | Newly queued private source and its task metadata, leased one attempt per request while enabled |
 | Server operators with filesystem access | Entire SQLite database, submission history, optional source and key digests |
@@ -78,7 +79,7 @@ Use the canonical HTTPS origin and the `/work/api/` prefix. Only requests from t
 
 | Method | Suffix | JSON body | Result |
 |---|---|---|---|
-| GET | `board` | none | Without a key, public totals only. Members also get identity, private tasks and `checker` with state, last contact and waiting count. |
+| GET | `board` | none | Without a key, public totals only. Members also get identity, private tasks and `checker` with state, last contact and waiting count. An account that currently has a machine-exact result also gets `machine_exact` with `functions` and `bytes` for every key of that account. The field is left out when that count is zero. |
 | POST | `import` | `{"functions":[{"id":"job-001","bytes":128}]}` | Admin only. A conflicting size rolls back the batch. Identical metadata is safe to retry. |
 | POST | `next` | `{}` or `{"another":true}` | Without `another`, resume your oldest claim, otherwise claim a ready function: those with a brief first, then in lexical order. Functions your account released or let expire in the last day come last. With it, always claim one more, up to your limit. A null task means no work available now. |
 | POST | `github-start` | `{}` | Invitation required. Show the user code and verification URL privately. Keep `flow` in memory only. |
@@ -137,6 +138,8 @@ When automatic checking is enabled, a submission without source returns HTTP 400
 An account may hold 5 live claims at a time by default, across all of its keys. Signed-in boards report `claims` with `held` and `limit`. A claim beyond the limit returns HTTP 409 and changes nothing. Each claim has its own token and expiry, so renew each one. Set the number with `limits --claims N`. Lowering it never cancels existing claims.
 
 The default limits per account are 120 submissions in a rolling hour, 500 waiting for review (including held work), and 67,108,864 bytes of stored source across all revisions. Revoking a key or returning a task does not erase stored source. New claims per hour are limited to that hourly number plus the claim limit. The service reports the limit that refused a request. Use `callscope-hub limits --db project.sqlite3` to inspect defaults. Set one or more of `--hourly`, `--waiting`, `--stored-bytes` and `--claims` to change them. Add `--id MEMBER` for an account override. Unlinked members count separately until linked.
+
+A signed-in board includes `machine_exact` only for the viewer's own account, and only when a current submission of that account has an exact machine check. Returned or replaced attempts stay on their old token and do not count. Another member's exact result is not included, and a zero count is omitted so the public board and unrelated members never receive that field.
 
 One SQLite database per instance, up to 5,000 functions per project. Function and result IDs use 1–64 ASCII letters, digits, underscores or hyphens. Sizes are 1–16,777,216 bytes. A source attachment is at most 262,144 UTF-8 bytes. Uploads use a bounded JSON request. The board polls every 12 seconds while visible, flags connection loss and disables writes until a fresh read. The queue never starts a model or connects to a local CallScope queue.
 
