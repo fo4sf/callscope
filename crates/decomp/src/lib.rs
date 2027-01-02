@@ -3,6 +3,7 @@
 
 pub mod disasm;
 pub mod discovery;
+pub mod distance;
 pub mod pool;
 pub mod types;
 pub mod worker;
@@ -14,6 +15,7 @@ pub use disasm::{
     DumpOptions,
 };
 pub use discovery::{filter_discovered_functions, DiscoveredFunctionCandidate};
+pub use distance::{compute_x64_distance, DistanceReport, DistanceTuple};
 pub use pool::{
     DecompBatchSummary, DecompPool, DecompPoolConfig, DecompStatus, DecompiledFunction,
     ProgressCallback, SwitchTableInfo,

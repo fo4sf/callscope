@@ -12,6 +12,9 @@ use serde_json::json;
 use crate::commands::CommandError;
 mod board;
 mod discover;
+mod keep;
+mod search;
+mod suggest;
 mod verify;
 
 pub const HELP: &str = "\
@@ -35,9 +38,20 @@ Only verification of trusted local source compiles code. No fixture is run.
   verify  --agent ID --task K --token T --pe FILE --source FILE.cpp
           --checker PATH/x64check.py --python PATH --compiler PATH/cl.exe
           [--flags /O2,/GS-,/MT]                     Check a claimed function
+          [--distance] [--suggest-symbols]           Emit DISTANCE and RVA hints
+          [--candidate-obj FILE.obj | --candidate-bytes FILE.bin]
           Optional /arch:AVX and /GA are per target. Replay with the identical flags in order.
   replay  Same options as verify, as a reviewer      Read-only unless --record is supplied
           [--record]                                Record a pending review for acceptance
+  keep    --queue FILE --task K --agent ID [--source FILE.cpp] [--evidence REF]
+          [--order O --size S --slots L --regs-local R --regs-eval E --bytes B | --exact |
+           --target-bin FILE.bin (--candidate-obj FILE.obj | --candidate-bytes FILE.bin)]
+          [--json]                                  Ratchet-keep only strictly closer drafts
+  score   --queue FILE [--limit N] [--json]         List open kept tasks nearest-first
+  search  <source.cpp> --list [--shard I/N] [--max N] [--out-dir DIR] [--json]
+          Generate deterministic, sharded source rewrites (zero binary execution)
+          [--target-bin FILE.bin --cand-bytes-dir DIR]
+          Rank precompiled candidate bytes strictly by DISTANCE (never promotes non-exact)
 
   add     --task K --note BRIEF                      Create or seed a task
   claim   [--task K] [--lease-seconds N]             Claim a key or oldest available
@@ -85,6 +99,9 @@ fn request(args: &[String], guard: &MemoryGuard) -> Result<serde_json::Value, Db
         "discover" => return discover::run(rest,guard),
         "board" | "snapshot" => return board::run(rest,guard,op=="board"),
         "verify" | "replay" => return verify::run(rest, guard, op == "replay"),
+        "keep" => return keep::run_keep(rest, guard),
+        "score" => return keep::run_score(rest, guard),
+        "search" => return search::run(rest),
         _ => {}
     }
     let mut flags=flags(rest)?;
