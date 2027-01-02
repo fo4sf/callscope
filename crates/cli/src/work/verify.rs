@@ -33,6 +33,81 @@ fn options(s:&str) -> Result<Vec<&str>,DbError> {
     Ok(args)
 }
 
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let bytes = hex.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+fn load_candidate_code(
+    cand_obj: Option<&Path>,
+    cand_bytes_file: Option<&Path>,
+    result: &Value,
+) -> Option<(Vec<u8>, Vec<usize>)> {
+    if let Some(obj_path) = cand_obj {
+        let data = std::fs::read(obj_path).ok()?;
+        let slice = super::suggest::extract_coff_code_and_relocs(&data)?;
+        return Some((slice.code, slice.reloc_mask));
+    }
+    if let Some(bin_path) = cand_bytes_file {
+        let data = std::fs::read(bin_path).ok()?;
+        return Some((data, Vec::new()));
+    }
+    let hex = result["candidate_bytes_hex"].as_str()?;
+    let code = decode_hex_bytes(hex)?;
+    let relocs = result["reloc_offsets"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_u64().and_then(|n| usize::try_from(n).ok()))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((code, relocs))
+}
+
+fn attach_velocity_metrics(
+    out: &mut Value,
+    func_rva: u32,
+    target_bytes: &[u8],
+    result: &Value,
+    cand_obj: Option<&Path>,
+    cand_bytes_file: Option<&Path>,
+    want_distance: bool,
+    want_suggest: bool,
+) {
+    let loaded = load_candidate_code(cand_obj, cand_bytes_file, result);
+    if let Some((cand_code, reloc_mask)) = loaded {
+        let report = decomp::distance::compute_x64_distance(target_bytes, &cand_code, &reloc_mask);
+        out["distance_available"] = json!(true);
+        out["distance"] = json!(report.distance);
+        out["distance_line"] = json!(report.distance.display_line());
+        if want_suggest && result["status"] != "exact" {
+            let hints = super::suggest::suggest_symbols(
+                func_rva,
+                target_bytes,
+                &cand_code,
+                &reloc_mask,
+            );
+            out["symbol_suggestions"] = json!(hints);
+        }
+    } else if want_distance || want_suggest {
+        out["distance_available"] = json!(false);
+        out["distance_reason"] = json!("candidate_bytes_unavailable");
+        if want_suggest {
+            out["symbol_suggestions"] = json!([]);
+        }
+    }
+}
+
 fn check(python:&Path, req:&Value) -> Result<Value, DbError> {
     let mut child=Command::new(python)
         .args(["-I","-B","-c",ADAPTER])
@@ -74,8 +149,27 @@ pub(super) fn run(args: &[String], guard: &MemoryGuard, replay: bool) -> Result<
     if fresh_count > 1 || (fresh_count == 1 && replay) {
         return Err(invalid("--fresh is only valid once on verify (replay is always fresh)"));
     }
+    let distance_count = args.iter().filter(|arg| *arg == "--distance").count();
+    if distance_count > 1 {
+        return Err(invalid("--distance may only be specified once"));
+    }
+    let suggest_count = args.iter().filter(|arg| *arg == "--suggest-symbols").count();
+    if suggest_count > 1 {
+        return Err(invalid("--suggest-symbols may only be specified once"));
+    }
     let fresh = fresh_count == 1;
-    let rest: Vec<_> = args.iter().filter(|arg| *arg != "--record" && *arg != "--fresh").cloned().collect();
+    let want_distance = distance_count == 1;
+    let want_suggest = suggest_count == 1;
+    let rest: Vec<_> = args
+        .iter()
+        .filter(|arg| {
+            !matches!(
+                arg.as_str(),
+                "--record" | "--fresh" | "--distance" | "--suggest-symbols"
+            )
+        })
+        .cloned()
+        .collect();
     let mut opts=flags(&rest)?;
     let agent=opts.remove("--agent").ok_or_else(||invalid("missing --agent"))?;
     if !work::identifier(agent) || !export::check_clean_room_leaks(agent).is_empty() {
@@ -107,6 +201,19 @@ pub(super) fn run(args: &[String], guard: &MemoryGuard, replay: bool) -> Result<
         return Err(invalid("use the trusted local C2Scope tools/x64check.py"));
     }
     let flags=options(opts.remove("--flags").unwrap_or("/O2,/GS-,/MT"))?;
+    let cand_obj = if opts.contains_key("--candidate-obj") {
+        Some(file(&mut opts, "--candidate-obj")?)
+    } else {
+        None
+    };
+    let cand_bytes_file = if opts.contains_key("--candidate-bytes") {
+        Some(file(&mut opts, "--candidate-bytes")?)
+    } else {
+        None
+    };
+    if cand_obj.is_some() && cand_bytes_file.is_some() {
+        return Err(invalid("use either --candidate-obj or --candidate-bytes, not both"));
+    }
     if !opts.is_empty() {return Err(invalid("unexpected verification option"));}
     let image=Pe64::open(&pe).map_err(|_|invalid("invalid PE image"))?;
     guard.check("reading the verification image")?;
@@ -114,8 +221,8 @@ pub(super) fn run(args: &[String], guard: &MemoryGuard, replay: bool) -> Result<
         || !image.functions.iter().any(|r|r.primary_rva==f.rva && r.primary_size()==f.size && !r.has_cold_chunks()) {
         return Err(invalid("target image, address or extent does not match discovery"));
     }
-    let bytes=image.slice_rva(f.rva,f.size as usize).ok_or_else(||invalid("missing target bytes"))?;
-    let span_sha=sha256_hex(bytes);
+    let target_bytes=image.slice_rva(f.rva,f.size as usize).ok_or_else(||invalid("missing target bytes"))?.to_vec();
+    let span_sha=sha256_hex(&target_bytes);
     drop(image);
     let source_sha=digest(&source)?;
     let compiler_sha=digest(&compiler)?;
@@ -174,12 +281,33 @@ pub(super) fn run(args: &[String], guard: &MemoryGuard, replay: bool) -> Result<
         let replay_id = if record == 1 {
             Some(work::record_replay(&queue, agent, &submitted, &receipt, guard)?)
         } else { None };
-        return Ok(json!({"op":"replay","status":status,"receipt":receipt,
-                         "recorded":replay_id.is_some(),"replay_id":replay_id}));
+        let mut out = json!({"op":"replay","status":status,"receipt":receipt,
+                         "recorded":replay_id.is_some(),"replay_id":replay_id});
+        attach_velocity_metrics(
+            &mut out,
+            f.rva,
+            &target_bytes,
+            &result,
+            cand_obj.as_deref(),
+            cand_bytes_file.as_deref(),
+            want_distance,
+            want_suggest,
+        );
+        return Ok(out);
     }
     let check_id = work::record_check_id(&queue,work::Check{function:&f,agent,token,source_sha256:&source_sha,
         compiler:&compiler_label,status,diffs,receipt:&receipt},guard)?;
     let mut out = json!({"op":"verify","status":status,"check_id":check_id,"receipt":receipt});
+    attach_velocity_metrics(
+        &mut out,
+        f.rva,
+        &target_bytes,
+        &result,
+        cand_obj.as_deref(),
+        cand_bytes_file.as_deref(),
+        want_distance,
+        want_suggest,
+    );
     if let Some(fp) = result["compiled_sha256"].as_str() {
         if let Some((dup_id, dup_status, _)) = work::find_duplicate_compiled(&queue, task, fp, check_id, guard)? {
             out["duplicate_of_check_id"] = json!(dup_id);
@@ -221,5 +349,47 @@ mod tests {
         for s in ["/O2,@file","/Fomine.obj","/link","/c","/O2,/DTEST","/O2 & echo"] {
             assert!(super::options(s).is_err());
         }
+    }
+
+    #[test]
+    fn attach_velocity_metrics_reports_distance_and_suggestions() {
+        use serde_json::json;
+        let target = [0xE8u8, 0x10, 0x00, 0x00, 0x00, 0xC3];
+        let mut out_missing = json!({"status": "mismatch"});
+        super::attach_velocity_metrics(
+            &mut out_missing,
+            0x1000,
+            &target,
+            &json!({"status": "mismatch"}),
+            None,
+            None,
+            true,
+            true,
+        );
+        assert_eq!(out_missing["distance_available"], false);
+        assert_eq!(out_missing["symbol_suggestions"], json!([]));
+
+        let mut out_mismatch = json!({"status": "mismatch"});
+        let res_mismatch = json!({
+            "status": "mismatch",
+            "candidate_bytes_hex": "e800000000c3",
+            "reloc_offsets": [1, 2, 3, 4]
+        });
+        super::attach_velocity_metrics(
+            &mut out_mismatch,
+            0x1000,
+            &target,
+            &res_mismatch,
+            None,
+            None,
+            true,
+            true,
+        );
+        assert_eq!(out_mismatch["distance_available"], true);
+        assert_eq!(
+            out_mismatch["distance_line"],
+            "DISTANCE order=0 size=0 slots=0 regs_local=0 regs_eval=0 bytes=0"
+        );
+        assert_eq!(out_mismatch["symbol_suggestions"][0]["implied_target_rva"], 0x1015);
     }
 }

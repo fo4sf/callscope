@@ -15,9 +15,11 @@ mod catalog;
 mod next;
 pub use next::next_task;
 pub use catalog::{
-    board, checks, find_duplicate_compiled, find_duplicate_request, record_check, record_check_id,
-    replay_target, seed_functions, verification_target, BoardQuery, record_replay,
-    replay_target_for_recording, upgrade_queue, Check, Function,
+    board, checks, evaluate_keep, find_duplicate_compiled, find_duplicate_request, get_keep_state,
+    record_check, record_check_id, record_keep_candidate, record_replay, replay_target,
+    replay_target_for_recording, score_open_keeps, seed_functions, upgrade_queue,
+    verification_target, BoardQuery, Check, Function, KeepDecision, KeepOutcome, KeepScoreEntry,
+    WorkDistance,
 };
 
 const APP_ID: i64 = 0x43535731; // CSW1
@@ -427,6 +429,7 @@ fn with_queue<T>(
                       AND name IN ('tasks','events'))=2
                  AND NOT EXISTS (SELECT 1 FROM sqlite_schema
                      WHERE sql IS NOT NULL AND name NOT IN ('tasks','events')
+                       AND NOT (type='table' AND name='work_keep')
                        AND ((SELECT user_version FROM pragma_user_version)=1 OR
                             (name NOT IN ('functions','checks','latest_check','task_events','by_owner')
                              AND ((SELECT user_version FROM pragma_user_version)<>3 OR

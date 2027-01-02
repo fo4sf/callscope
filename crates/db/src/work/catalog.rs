@@ -1,5 +1,6 @@
 //! Machine-local discovery metadata and verification receipts. Never part of a map export.
 use super::*;
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub(super) const EXTENSION: &str = "
@@ -27,12 +28,31 @@ CREATE TABLE replays(
 CREATE INDEX latest_replay ON replays(check_id,id DESC);
 ";
 
+const WORK_KEEP: &str = "
+CREATE TABLE IF NOT EXISTS work_keep(
+    task TEXT PRIMARY KEY,
+    order_d INTEGER NOT NULL,
+    size_d INTEGER NOT NULL,
+    slots_d INTEGER NOT NULL,
+    regs_local_d INTEGER NOT NULL,
+    regs_eval_d INTEGER NOT NULL,
+    bytes_d INTEGER NOT NULL,
+    exact INTEGER NOT NULL CHECK(exact IN (0,1)),
+    source_sha256 TEXT,
+    evidence TEXT,
+    agent TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+";
+
 /// Only an explicit upgrade can add tables to an existing queue. Names alone
 /// cannot distinguish a complete queue from a partial or altered schema.
 fn validate_upgrade_schema(db: &Connection, version: i64) -> Result<(), DbError> {
     fn definitions(conn: &Connection) -> rusqlite::Result<Vec<String>> {
         let mut stmt = conn.prepare(
-            "SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name",
+            "SELECT sql FROM sqlite_schema
+             WHERE sql IS NOT NULL AND NOT (type='table' AND name='work_keep')
+             ORDER BY type,name",
         )?;
         let rows = stmt.query_map([], |row| {
             // Preserve token boundaries when comparing DDL from different hosts.
@@ -398,6 +418,323 @@ pub fn find_duplicate_compiled(
             }
         }
         Ok(None)
+    })
+}
+
+/// Lexicographic distance tuple stored in the queue's optional `work_keep` table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct WorkDistance {
+    pub order: u32,
+    pub size: u32,
+    pub slots: u32,
+    pub regs_local: u32,
+    pub regs_eval: u32,
+    pub bytes: u32,
+}
+
+impl WorkDistance {
+    pub const ZERO: Self = Self {
+        order: 0,
+        size: 0,
+        slots: 0,
+        regs_local: 0,
+        regs_eval: 0,
+        bytes: 0,
+    };
+
+    pub fn is_exact(&self) -> bool {
+        *self == Self::ZERO
+    }
+
+    pub fn display_line(&self) -> String {
+        format!(
+            "DISTANCE order={} size={} slots={} regs_local={} regs_eval={} bytes={}",
+            self.order, self.size, self.slots, self.regs_local, self.regs_eval, self.bytes
+        )
+    }
+}
+
+impl std::fmt::Display for WorkDistance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "DISTANCE order={} size={} slots={} regs_local={} regs_eval={} bytes={}",
+            self.order, self.size, self.slots, self.regs_local, self.regs_eval, self.bytes
+        )
+    }
+}
+
+/// Decision produced by the keep ratchet when evaluating a candidate distance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepDecision {
+    KeptExact,
+    KeptCloser,
+    KeptFirst,
+    RefusedAlreadyExact,
+    RefusedNotCloser,
+}
+
+impl KeepDecision {
+    pub fn kept(self) -> bool {
+        matches!(self, Self::KeptExact | Self::KeptCloser | Self::KeptFirst)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::KeptExact => "kept_exact",
+            Self::KeptCloser => "kept_closer",
+            Self::KeptFirst => "kept_first",
+            Self::RefusedAlreadyExact => "refused_already_exact",
+            Self::RefusedNotCloser => "refused_not_closer",
+        }
+    }
+}
+
+/// Structured result of recording or evaluating a keep candidate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeepOutcome {
+    pub task: String,
+    pub decision: KeepDecision,
+    pub kept: bool,
+    pub old_distance: Option<WorkDistance>,
+    pub new_distance: WorkDistance,
+    pub old_exact: bool,
+    pub new_exact: bool,
+    pub old_line: Option<String>,
+    pub new_line: String,
+}
+
+/// One kept non-exact task returned by [`score_open_keeps`] or [`get_keep_state`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeepScoreEntry {
+    pub task: String,
+    pub distance: WorkDistance,
+    pub display: String,
+    pub source_sha256: Option<String>,
+    pub evidence: Option<String>,
+    pub agent: String,
+    pub updated_at: i64,
+}
+
+/// Pure ratchet evaluation helper (never overwrites an existing `exact` entry).
+pub fn evaluate_keep(
+    old_distance: Option<WorkDistance>,
+    old_exact: bool,
+    new_distance: WorkDistance,
+) -> KeepDecision {
+    if old_exact {
+        return KeepDecision::RefusedAlreadyExact;
+    }
+    if new_distance.is_exact() {
+        return KeepDecision::KeptExact;
+    }
+    match old_distance {
+        None => KeepDecision::KeptFirst,
+        Some(old) if new_distance < old => KeepDecision::KeptCloser,
+        Some(_) => KeepDecision::RefusedNotCloser,
+    }
+}
+
+fn read_keep_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<(KeepScoreEntry, bool)> {
+    let distance = WorkDistance {
+        order: row.get(1)?,
+        size: row.get(2)?,
+        slots: row.get(3)?,
+        regs_local: row.get(4)?,
+        regs_eval: row.get(5)?,
+        bytes: row.get(6)?,
+    };
+    let exact: i64 = row.get(7)?;
+    let display = distance.display_line();
+    Ok((
+        KeepScoreEntry {
+            task: row.get(0)?,
+            distance,
+            display,
+            source_sha256: row.get(8)?,
+            evidence: row.get(9)?,
+            agent: row.get(10)?,
+            updated_at: row.get(11)?,
+        },
+        exact != 0,
+    ))
+}
+
+fn has_work_keep_table(db: &Connection) -> Result<bool, DbError> {
+    let exists: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_keep')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(exists)
+}
+
+fn task_is_accepted_exact(db: &Connection, now: i64, version: i64, task: &str) -> Result<bool, DbError> {
+    if version != 3 {
+        return Ok(false);
+    }
+    let exact: bool = db
+        .query_row(
+            &format!("{STATE} SELECT coalesce(max(exact), 0) = 1 FROM state WHERE task = ?2"),
+            params![now, task],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(exact)
+}
+
+/// Evaluate and persist a candidate distance inside the queue DB's optional `work_keep` table.
+///
+/// Creates `work_keep` lazily if absent without altering existing queue tables or `user_version`.
+/// Never overwrites a task already marked `exact` in `work_keep` or accepted exact in the queue.
+pub fn record_keep_candidate(
+    path: &Path,
+    task: &str,
+    agent: &str,
+    new_distance: WorkDistance,
+    source_sha256: Option<&str>,
+    evidence: Option<&str>,
+    guard: Option<&MemoryGuard>,
+) -> Result<KeepOutcome, DbError> {
+    if !identifier(task) {
+        return Err(error("invalid --task identifier"));
+    }
+    let actor = agent.to_ascii_lowercase();
+    if !identifier(&actor) {
+        return Err(error("a valid --agent identifier is required"));
+    }
+    if let Some(sha) = source_sha256 {
+        if !hex(sha, 64) {
+            return Err(error("source_sha256 must be 64 lowercase hex characters"));
+        }
+    }
+    if let Some(ev) = evidence {
+        if !text(ev, 1024) {
+            return Err(error("evidence must be one line of 1 to 1024 bytes"));
+        }
+    }
+    with_queue(path, false, false, guard, |db, now, version| {
+        db.execute_batch(WORK_KEEP)?;
+        let prior = db
+            .query_row(
+                "SELECT task, order_d, size_d, slots_d, regs_local_d, regs_eval_d, bytes_d,
+                        exact, source_sha256, evidence, agent, updated_at
+                 FROM work_keep WHERE task=?1",
+                [task],
+                read_keep_entry,
+            )
+            .optional()?;
+        let (old_distance, mut old_exact) = match &prior {
+            Some((entry, is_exact)) => (Some(entry.distance), *is_exact),
+            None => (None, false),
+        };
+        if !old_exact && task_is_accepted_exact(db, now, version, task)? {
+            old_exact = true;
+        }
+        let decision = evaluate_keep(old_distance, old_exact, new_distance);
+        let kept = decision.kept();
+        let new_exact = if kept { new_distance.is_exact() } else { old_exact };
+        if kept {
+            db.execute(
+                "INSERT INTO work_keep(
+                    task, order_d, size_d, slots_d, regs_local_d, regs_eval_d, bytes_d,
+                    exact, source_sha256, evidence, agent, updated_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
+                 ON CONFLICT(task) DO UPDATE SET
+                    order_d=excluded.order_d,
+                    size_d=excluded.size_d,
+                    slots_d=excluded.slots_d,
+                    regs_local_d=excluded.regs_local_d,
+                    regs_eval_d=excluded.regs_eval_d,
+                    bytes_d=excluded.bytes_d,
+                    exact=excluded.exact,
+                    source_sha256=excluded.source_sha256,
+                    evidence=excluded.evidence,
+                    agent=excluded.agent,
+                    updated_at=excluded.updated_at",
+                params![
+                    task,
+                    new_distance.order,
+                    new_distance.size,
+                    new_distance.slots,
+                    new_distance.regs_local,
+                    new_distance.regs_eval,
+                    new_distance.bytes,
+                    i64::from(new_exact),
+                    source_sha256,
+                    evidence,
+                    actor,
+                    now,
+                ],
+            )?;
+        }
+        Ok(KeepOutcome {
+            task: task.to_owned(),
+            decision,
+            kept,
+            old_distance,
+            new_distance,
+            old_exact,
+            new_exact,
+            old_line: old_distance.map(|d| d.display_line()),
+            new_line: new_distance.display_line(),
+        })
+    })
+}
+
+/// Inspect the stored keep entry for a single task (read-only; returns `None` if absent).
+pub fn get_keep_state(
+    path: &Path,
+    task: &str,
+    guard: Option<&MemoryGuard>,
+) -> Result<Option<KeepScoreEntry>, DbError> {
+    if !identifier(task) {
+        return Err(error("invalid --task identifier"));
+    }
+    with_queue(path, true, false, guard, |db, _, _| {
+        if !has_work_keep_table(db)? {
+            return Ok(None);
+        }
+        let row = db
+            .query_row(
+                "SELECT task, order_d, size_d, slots_d, regs_local_d, regs_eval_d, bytes_d,
+                        exact, source_sha256, evidence, agent, updated_at
+                 FROM work_keep WHERE task=?1",
+                [task],
+                read_keep_entry,
+            )
+            .optional()?;
+        Ok(row.map(|(entry, _)| entry))
+    })
+}
+
+/// Return kept non-exact tasks sorted nearest-first by [`WorkDistance`].
+pub fn score_open_keeps(
+    path: &Path,
+    limit: Option<usize>,
+    guard: Option<&MemoryGuard>,
+) -> Result<Vec<KeepScoreEntry>, DbError> {
+    with_queue(path, true, false, guard, |db, _, _| {
+        if !has_work_keep_table(db)? {
+            return Ok(Vec::new());
+        }
+        let cap = limit.unwrap_or(usize::MAX).min(i64::MAX as usize) as i64;
+        let mut stmt = db.prepare(
+            "SELECT task, order_d, size_d, slots_d, regs_local_d, regs_eval_d, bytes_d,
+                    exact, source_sha256, evidence, agent, updated_at
+             FROM work_keep
+             WHERE exact = 0
+             ORDER BY order_d, size_d, slots_d, regs_local_d, regs_eval_d, bytes_d, task
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([cap], read_keep_entry)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?.0);
+        }
+        Ok(out)
     })
 }
 
@@ -891,6 +1228,122 @@ mod tests {
             find_duplicate_request(&path, &key, &src_c, &comp, None, &chk, &adp, &["/O2", "/GS-"], &guard).unwrap(),
             None
         );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn keep_ratchet_keeps_first_and_closer_refuses_equal_worse_and_exact_overwrite() {
+        let (path, guard, f) = fixture("keep-ratchet");
+        seed_functions(&path, "lead", std::slice::from_ref(&f), &guard).unwrap();
+        let key = f.key();
+        assert_eq!(score_open_keeps(&path, None, Some(&guard)).unwrap(), vec![]);
+
+        let d_far = WorkDistance { order: 2, size: 4, slots: 1, regs_local: 0, regs_eval: 1, bytes: 8 };
+        let d_mid = WorkDistance { order: 1, size: 0, slots: 0, regs_local: 0, regs_eval: 2, bytes: 3 };
+        let d_near = WorkDistance { order: 0, size: 0, slots: 0, regs_local: 0, regs_eval: 1, bytes: 1 };
+        let sha_a = pe64::sha256_hex(b"a");
+        let sha_b = pe64::sha256_hex(b"b");
+
+        // First candidate kept.
+        let r1 = record_keep_candidate(&path, &key, "alice", d_far, Some(&sha_a), Some("ev/1"), Some(&guard)).unwrap();
+        assert_eq!(r1.decision, KeepDecision::KeptFirst);
+        assert!(r1.kept);
+        assert_eq!(r1.old_distance, None);
+        assert_eq!(r1.new_line, "DISTANCE order=2 size=4 slots=1 regs_local=0 regs_eval=1 bytes=8");
+
+        // Equal and worse refused.
+        let r_eq = record_keep_candidate(&path, &key, "alice", d_far, Some(&sha_b), Some("ev/eq"), Some(&guard)).unwrap();
+        assert_eq!(r_eq.decision, KeepDecision::RefusedNotCloser);
+        assert!(!r_eq.kept);
+        let d_worse = WorkDistance { order: 3, size: 0, slots: 0, regs_local: 0, regs_eval: 0, bytes: 0 };
+        let r_worse = record_keep_candidate(&path, &key, "alice", d_worse, Some(&sha_b), Some("ev/w"), Some(&guard)).unwrap();
+        assert_eq!(r_worse.decision, KeepDecision::RefusedNotCloser);
+        assert!(!r_worse.kept);
+
+        // Strictly closer kept.
+        let r2 = record_keep_candidate(&path, &key, "bob", d_mid, Some(&sha_b), Some("ev/2"), Some(&guard)).unwrap();
+        assert_eq!(r2.decision, KeepDecision::KeptCloser);
+        assert!(r2.kept);
+        assert_eq!(r2.old_distance, Some(d_far));
+        assert_eq!(r2.new_distance, d_mid);
+
+        // Second task for score ordering.
+        execute(&path, Some("other"), Some("lead"), Action::Add { brief: "other" }, Some(&guard)).unwrap();
+        record_keep_candidate(&path, "other", "bob", d_near, None, None, Some(&guard)).unwrap();
+        let scored = score_open_keeps(&path, None, Some(&guard)).unwrap();
+        assert_eq!(scored.len(), 2);
+        assert_eq!(scored[0].task, "other");
+        assert_eq!(scored[1].task, key);
+        assert_eq!(scored[0].distance, d_near);
+        assert_eq!(scored[1].distance, d_mid);
+
+        // Mark exact.
+        let r_exact = record_keep_candidate(&path, &key, "bob", WorkDistance::ZERO, Some(&sha_b), Some("ev/exact"), Some(&guard)).unwrap();
+        assert_eq!(r_exact.decision, KeepDecision::KeptExact);
+        assert!(r_exact.kept);
+        assert!(r_exact.new_exact);
+
+        // Exact task excluded from open scores.
+        let open_after = score_open_keeps(&path, None, Some(&guard)).unwrap();
+        assert_eq!(open_after.len(), 1);
+        assert_eq!(open_after[0].task, "other");
+
+        // Exact can never be overwritten by non-exact OR another exact draft.
+        let r_over_non = record_keep_candidate(&path, &key, "carol", d_near, Some(&sha_a), Some("ev/no"), Some(&guard)).unwrap();
+        assert_eq!(r_over_non.decision, KeepDecision::RefusedAlreadyExact);
+        assert!(!r_over_non.kept);
+        assert!(r_over_non.old_exact && r_over_non.new_exact);
+
+        let r_over_exact = record_keep_candidate(&path, &key, "carol", WorkDistance::ZERO, Some(&sha_a), Some("ev/dup"), Some(&guard)).unwrap();
+        assert_eq!(r_over_exact.decision, KeepDecision::RefusedAlreadyExact);
+        assert!(!r_over_exact.kept);
+
+        // Original exact metadata preserved intact.
+        let saved = get_keep_state(&path, &key, Some(&guard)).unwrap().unwrap();
+        assert_eq!(saved.distance, WorkDistance::ZERO);
+        assert_eq!(saved.source_sha256.as_deref(), Some(sha_b.as_str()));
+        assert_eq!(saved.agent, "bob");
+
+        // Existing board reads still succeed cleanly with work_keep present.
+        let snap = board(&path, &BoardQuery::default(), &guard).unwrap();
+        assert_eq!(snap["queue_version"], 3);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn keep_refuses_to_overwrite_queue_accepted_exact_task() {
+        let (path, guard, f) = fixture("keep-queue-exact");
+        seed_functions(&path, "lead", std::slice::from_ref(&f), &guard).unwrap();
+        let key = f.key();
+        let tok = claim(&path, &key);
+        let hash = pe64::sha256_hex(b"accepted");
+        exact(&path, &guard, &f, tok, &hash).unwrap();
+        execute_with_source(
+            &path,
+            Some(&key),
+            Some("author"),
+            Action::Submit { token: tok, evidence: "ev/sub", note: None },
+            Some(&guard),
+            Some(&hash),
+        ).unwrap();
+        let (_, source) = replay_target(&path, &key, "reviewer", tok, &guard).unwrap();
+        let mut replay = source.clone();
+        replay["agent"] = json!("reviewer");
+        record_replay(&path, "reviewer", &source, &replay, &guard).unwrap();
+        execute_with_source(
+            &path,
+            Some(&key),
+            Some("reviewer"),
+            Action::Accept { token: tok, note: None },
+            Some(&guard),
+            Some(&hash),
+        ).unwrap();
+
+        let d = WorkDistance { order: 0, size: 0, slots: 0, regs_local: 0, regs_eval: 0, bytes: 1 };
+        let res = record_keep_candidate(&path, &key, "alice", d, Some(&hash), Some("ev/late"), Some(&guard)).unwrap();
+        assert_eq!(res.decision, KeepDecision::RefusedAlreadyExact);
+        assert!(!res.kept);
+        assert!(res.old_exact);
         fs::remove_file(path).unwrap();
     }
 }
